@@ -98,13 +98,24 @@ _FORBIDDEN_TIE_ORDER_PATTERNS = (
 
 
 def _server_source() -> str:
-    """Read ``server.py`` as text.
+    """Read every module under ``src/engrava_mcp/`` as one concatenated text.
+
+    ``server.py`` used to hold the whole surface this sweeps; the module is
+    now split across ``constants.py``, ``errors.py``, ``provider.py``,
+    ``tools/``, ``registration.py``, ``resources.py``, ``prompts.py`` and
+    ``server.py`` itself, so a sweep reading only ``server.py`` would miss
+    whatever moved. Concatenating every ``.py`` file, in sorted path order,
+    keeps the forbidden- and required-phrase sweeps below covering the whole
+    package regardless of which module a phrase now lives in.
 
     Returns:
-        The full source of ``src/engrava_mcp/server.py``.
+        The concatenated source of every ``.py`` file under
+        ``src/engrava_mcp/``, in sorted path order.
 
     """
-    return (REPO_ROOT / "src" / "engrava_mcp" / "server.py").read_text(encoding="utf-8")
+    package_dir = REPO_ROOT / "src" / "engrava_mcp"
+    paths = sorted(package_dir.rglob("*.py"))
+    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
 
 def _readme_text() -> str:

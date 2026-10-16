@@ -1,0 +1,390 @@
+"""Thought read and write tool implementations: fetch, list, store, update, and delete."""
+
+from __future__ import annotations
+
+import uuid
+from typing import TYPE_CHECKING, Any
+
+from engrava import LifecycleStatus, Priority, ThoughtRecord, ThoughtType
+
+from engrava_mcp.constants import (
+    DEFAULT_LIST_LIMIT,
+    DEFAULT_RECENT_LIMIT,
+    INITIAL_CYCLE,
+    MAX_PAGE_LIMIT,
+    SQLITE_MAX_BOUND_INT,
+    SQLITE_MIN_BOUND_INT,
+)
+from engrava_mcp.errors import (
+    _DELETE_BUSY_MESSAGE,
+    _busy_guard,
+    _check_bound,
+    _residual_write_guard,
+)
+
+if TYPE_CHECKING:
+    from engrava import SqliteEngravaCore
+
+    from engrava_mcp.read_only import ReadOnlyMcpStore
+
+
+async def get_thought_impl(store: ReadOnlyMcpStore, thought_id: str) -> dict[str, Any]:
+    """Fetch a single thought by identifier.
+
+    Args:
+        store: The store to query.
+        thought_id: Identifier of the thought to retrieve.
+
+    Returns:
+        A dict with a ``found`` flag and a ``thought`` entry.  ``thought``
+        is the JSON-serialisable thought when it exists, otherwise
+        ``None``.
+
+    """
+    thought = await store.get_thought(thought_id)
+    if thought is None:
+        return {"found": False, "thought": None}
+    return {"found": True, "thought": thought.model_dump(mode="json")}
+
+
+async def memory_stats_impl(store: ReadOnlyMcpStore) -> dict[str, Any]:
+    """Return aggregate counts and store-health metrics.
+
+    Args:
+        store: The store to inspect.
+
+    Returns:
+        A dict with the live ``thought_count`` plus a ``metrics`` block
+        carrying thought/edge counts, a storage-byte total, and a
+        ``measured`` flag. When ``measured`` is ``False`` the store's
+        metrics collection is disabled and the counts are zero-filled
+        placeholders, not a real measurement.
+
+    """
+    thought_count = await store.count_thoughts()
+    metrics = await store.metrics()
+    return {
+        "thought_count": thought_count,
+        "metrics": {
+            "thoughts": {
+                "total": metrics.thoughts.total,
+                "by_type": metrics.thoughts.by_type,
+                "by_status": metrics.thoughts.by_status,
+            },
+            "edges": {
+                "total": metrics.edges.total,
+                "by_type": metrics.edges.by_type,
+            },
+            "storage_total_bytes": metrics.storage.total_bytes,
+            "measured": metrics.measured,
+        },
+    }
+
+
+async def recent_thoughts_impl(
+    store: ReadOnlyMcpStore,
+    *,
+    limit: int = DEFAULT_RECENT_LIMIT,
+) -> dict[str, Any]:
+    """Return the thoughts with the highest cognitive cycle.
+
+    Wraps the public :meth:`~engrava.SqliteEngravaCore.list_thoughts`,
+    which orders by descending ``updated_cycle``.  Cognitive cycles are a
+    signal the consuming application supplies; every thought this server
+    writes stamps ``created_cycle = updated_cycle = 0`` and no update
+    advances it, so for thoughts written through this server the first
+    entry is not "the one touched most recently" — the query carries no
+    tiebreaker, so SQLite guarantees nothing about which tied row comes
+    first, and this call's result order among them is unspecified.
+
+    Args:
+        store: The store to query.
+        limit: Maximum number of thoughts to return, highest cognitive
+            cycle first (:data:`_CYCLE_ORDERING_NOTE`).
+
+    Returns:
+        A dict with a ``thoughts`` list of JSON-serialisable thoughts
+        (highest cognitive cycle first) and the ``limit`` that was applied.
+
+    Raises:
+        OutOfRangeBoundError: If ``limit`` is outside its accepted range.
+
+    """
+    _check_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
+    thoughts = await store.list_thoughts(limit=limit)
+    return {
+        "thoughts": [thought.model_dump(mode="json") for thought in thoughts],
+        "limit": limit,
+    }
+
+
+async def list_memory_impl(
+    store: ReadOnlyMcpStore,
+    *,
+    thought_type: ThoughtType | None = None,
+    lifecycle_status: LifecycleStatus | None = None,
+    priority: Priority | None = None,
+    min_cycle: int | None = None,
+    max_cycle: int | None = None,
+    include_expired: bool = False,
+    limit: int = DEFAULT_LIST_LIMIT,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """List thoughts with filters and pagination.
+
+    A direct pass-through to the public
+    :meth:`~engrava.SqliteEngravaCore.list_thoughts`, which orders by
+    descending ``updated_cycle`` (highest cognitive cycle first;
+    :data:`_CYCLE_ORDERING_NOTE`) and applies every filter server-side.
+    Unlike :func:`search_memory_impl` this is a plain
+    browse: there is no relevance ranking and therefore no score.  It is
+    the right tool when a caller wants an exhaustive, paginated slice of
+    memory narrowed by structured fields rather than the best matches for
+    a query.
+
+    Args:
+        store: The store to query.
+        thought_type: When set, keep only thoughts of this type.
+        lifecycle_status: When set, keep only thoughts in this state.
+        priority: When set, keep only thoughts at this priority level.
+        min_cycle: Inclusive lower bound on ``updated_cycle``.
+        max_cycle: Inclusive upper bound on ``updated_cycle``.
+        include_expired: When ``True``, expired thoughts are included.
+            Defaults to ``False`` so expired thoughts stay hidden.
+        limit: Maximum number of thoughts to return (page size).
+        offset: Number of leading thoughts to skip (page start).
+
+    Returns:
+        A dict with a ``thoughts`` list of JSON-serialisable thoughts
+        (highest cognitive cycle first), the ``count`` of thoughts on this
+        page, and the ``limit`` / ``offset`` that were applied so the
+        caller can drive pagination.
+
+    Raises:
+        OutOfRangeBoundError: If ``limit``, ``offset``, ``min_cycle``, or
+            ``max_cycle`` is outside its accepted range.
+
+    """
+    _check_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
+    _check_bound("offset", offset, minimum=0, maximum=SQLITE_MAX_BOUND_INT)
+    if min_cycle is not None:
+        _check_bound(
+            "min_cycle", min_cycle, minimum=SQLITE_MIN_BOUND_INT, maximum=SQLITE_MAX_BOUND_INT
+        )
+    if max_cycle is not None:
+        _check_bound(
+            "max_cycle", max_cycle, minimum=SQLITE_MIN_BOUND_INT, maximum=SQLITE_MAX_BOUND_INT
+        )
+    thoughts = await store.list_thoughts(
+        thought_type=thought_type.value if thought_type is not None else None,
+        lifecycle_status=lifecycle_status.value if lifecycle_status is not None else None,
+        priority=priority.value if priority is not None else None,
+        min_cycle=min_cycle,
+        max_cycle=max_cycle,
+        include_expired=include_expired,
+        limit=limit,
+        offset=offset,
+    )
+    serialised = [thought.model_dump(mode="json") for thought in thoughts]
+    return {
+        "thoughts": serialised,
+        "count": len(serialised),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+async def store_thought_impl(
+    store: SqliteEngravaCore,
+    essence: str,
+    content: str,
+    *,
+    thought_type: ThoughtType = ThoughtType.NOTE,
+    priority: Priority = Priority.P3,
+    source: str = "agent",
+    confidence: float | None = None,
+    thought_id: str | None = None,
+    deduplicate: bool = False,
+) -> dict[str, Any]:
+    """Create a new thought node in the store.
+
+    A :class:`~engrava.ThoughtRecord` is constructed from the supplied
+    fields and persisted.  The remaining record fields take their model
+    defaults.  New thoughts start in the ``CREATED`` lifecycle state at
+    the origin cycle.
+
+    Args:
+        store: The store to write to.
+        essence: Compact canonical text used in prompts (1-200 chars).
+        content: Full stored content (non-empty).
+        thought_type: Classification of the thought content.
+        priority: Urgency level (``P1`` highest).
+        source: Origin label for the thought (e.g. ``"agent"``, ``"human"``).
+        confidence: Optional reliability estimate in ``[0.0, 1.0]``.
+        thought_id: Optional caller-supplied identifier.  When omitted a
+            fresh UUID4 is generated.
+        deduplicate: When ``True``, an existing thought whose content hash
+            matches has its confirmation count incremented and is returned
+            instead of inserting a duplicate.
+
+    Returns:
+        A dict with a ``thought`` entry carrying the persisted thought's
+        ``thought_id``, ``essence``, ``thought_type``, ``priority`` and
+        ``lifecycle_status``.  When deduplication collapses onto an
+        existing record, its identifier is returned.
+
+    Raises:
+        ValidationError: If a supplied field fails domain validation while
+            :class:`~engrava.ThoughtRecord` is constructed -- before the
+            guarded store call, so this propagates unchanged, never reshaped
+            by :func:`_residual_write_guard`.
+        ToolError: If ``store.create_thought`` raises an exception
+            :func:`_tool_errors`'s own chain curates -- a caller-supplied
+            ``thought_id`` colliding with an existing thought, an
+            embedding-model mismatch, a required embedding's provider
+            failing, or a rejected derived record, among others -- reached
+            through :func:`_residual_write_guard`'s classification, carrying
+            that branch's own curated message. Also raised directly by
+            :func:`_residual_write_guard`, without reaching that chain, when
+            ``store.create_thought`` raises a busy ``sqlite3.OperationalError``
+            -- see :func:`_store_thought_busy_message`.
+        _ResidualWriteError: If ``store.create_thought`` fails and
+            classifying that failure through the :func:`_tool_errors` chain
+            does not yield a curated message -- the chain re-raised it, or
+            raised something else while classifying it. Whether the thought
+            was stored could not be confirmed (see
+            :func:`_residual_write_guard`).
+
+    """
+    record = ThoughtRecord(
+        thought_id=thought_id if thought_id is not None else str(uuid.uuid4()),
+        thought_type=thought_type,
+        essence=essence,
+        content=content,
+        priority=priority,
+        lifecycle_status=LifecycleStatus.CREATED,
+        created_cycle=INITIAL_CYCLE,
+        updated_cycle=INITIAL_CYCLE,
+        source=source,
+        confidence=confidence,
+    )
+    async with _residual_write_guard(
+        store=store, tool="store_thought", thought_id=record.thought_id, deduplicate=deduplicate
+    ):
+        created = await store.create_thought(record, deduplicate=deduplicate)
+    return {
+        "thought": {
+            "thought_id": created.thought_id,
+            "essence": created.essence,
+            "thought_type": created.thought_type.value,
+            "priority": created.priority.value,
+            "lifecycle_status": created.lifecycle_status.value,
+        }
+    }
+
+
+async def update_thought_impl(
+    store: SqliteEngravaCore,
+    thought_id: str,
+    *,
+    essence: str | None = None,
+    content: str | None = None,
+    priority: Priority | None = None,
+    lifecycle_status: LifecycleStatus | None = None,
+    confidence: float | None = None,
+) -> dict[str, Any]:
+    """Update selected fields of an existing thought.
+
+    Only the fields the caller supplies are changed; every omitted
+    argument leaves its stored value untouched.  Field changes are
+    applied with the store's optimistic-concurrency guard.
+
+    Args:
+        store: The store to write to.
+        thought_id: Identifier of the thought to update.
+        essence: New compact canonical text, if changing.
+        content: New full content, if changing.
+        priority: New urgency level, if changing.
+        lifecycle_status: New lifecycle state, if changing. Supplied as the
+            string name of a :class:`~engrava.LifecycleStatus` member; the
+            store validates that the transition is allowed.
+        confidence: New reliability estimate in ``[0.0, 1.0]``, if changing.
+
+    Returns:
+        A dict with a ``thought`` entry carrying the updated thought's
+        ``thought_id``, ``essence``, ``priority`` and ``lifecycle_status``.
+
+    Raises:
+        ToolError: If ``store.update_thought`` raises an exception
+            :func:`_tool_errors`'s own chain curates -- a missing thought, a
+            concurrent-write conflict, an illegal lifecycle transition, an
+            embedding-model mismatch, or a required embedding's provider
+            failing, among others -- reached through
+            :func:`_residual_write_guard`'s classification, carrying that
+            branch's own curated message.
+        _ResidualWriteError: If ``store.update_thought`` fails and
+            classifying that failure through the :func:`_tool_errors` chain
+            does not yield a curated message -- the chain re-raised it, or
+            raised something else while classifying it. Whether the update
+            was applied could not be confirmed (see
+            :func:`_residual_write_guard`).
+
+    """
+    changes: dict[str, object] = {}
+    if essence is not None:
+        changes["essence"] = essence
+    if content is not None:
+        changes["content"] = content
+    if priority is not None:
+        changes["priority"] = priority
+    if lifecycle_status is not None:
+        changes["lifecycle_status"] = lifecycle_status
+    if confidence is not None:
+        changes["confidence"] = confidence
+
+    async with _residual_write_guard(store=store, tool="update_thought", thought_id=thought_id):
+        updated = await store.update_thought(thought_id, **changes)
+    return {
+        "thought": {
+            "thought_id": updated.thought_id,
+            "essence": updated.essence,
+            "priority": updated.priority.value,
+            "lifecycle_status": updated.lifecycle_status.value,
+        }
+    }
+
+
+async def delete_thought_impl(store: SqliteEngravaCore, thought_id: str) -> dict[str, Any]:
+    """Delete a thought by identifier.
+
+    This cascades: engrava deletes the thought's edges, embeddings, and
+    action records in the same operation.  Deleting an identifier that is
+    not present is a no-op rather than an error: the call simply reports
+    that nothing was removed.
+
+    Args:
+        store: The store to write to.
+        thought_id: Identifier of the thought to delete.
+
+    Returns:
+        A dict with a ``deleted`` flag: ``True`` when a thought was
+        removed, ``False`` when no thought had the given identifier.
+
+    Raises:
+        ToolError: If ``store.delete_thought`` raises a busy
+            ``sqlite3.OperationalError`` (:func:`_is_busy_error`), carrying
+            :data:`_DELETE_BUSY_MESSAGE`. Raised by :func:`_busy_guard`,
+            wrapped around this one call only -- never around this
+            function's own argument handling.
+
+    """
+    # delete_thought, when it opens its own transaction, takes the write lock
+    # (BEGIN IMMEDIATE) before its reads and writes. A failure in its write
+    # unit (the delete, the vector purge, the journal append) or in its commit
+    # is rolled back, or the connection quarantined, and nothing is written
+    # after the commit. And a plain ROLLBACK cannot report SQLITE_BUSY. So a
+    # busy error here means nothing was deleted; anything else propagates
+    # unchanged to the caller's own _tool_errors.
+    async with _busy_guard(_DELETE_BUSY_MESSAGE):
+        deleted = await store.delete_thought(thought_id)
+    return {"deleted": deleted}

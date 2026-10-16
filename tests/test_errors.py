@@ -2952,10 +2952,14 @@ def _handled_public_exception_names(public_types: dict[str, type[EngravaError]])
     """Names from ``public_types`` that ``_tool_errors`` actually maps.
 
     A name is "handled" only when it is both named in one of
-    ``_tool_errors``'s own ``except`` clauses AND bound, in
-    :mod:`engrava_mcp.server`'s own module namespace, to the exact class
-    object ``public_types`` gives it -- not merely text-matched -- so an
-    unrelated same-named symbol cannot pass as coverage.
+    ``_tool_errors``'s own ``except`` clauses AND bound, in the namespace
+    ``_tool_errors`` is defined in, to the exact class object ``public_types``
+    gives it -- not merely text-matched -- so an unrelated same-named symbol
+    cannot pass as coverage. ``_tool_errors`` now lives in
+    :mod:`engrava_mcp.errors`, not :mod:`engrava_mcp.server`, so the lookup
+    resolves names through its own module globals rather than the server
+    module's. ``inspect.unwrap`` is needed because ``_tool_errors`` is wrapped
+    by ``@asynccontextmanager``, whose own ``__globals__`` are ``contextlib``'s.
 
     Args:
         public_types: The mapping from :func:`_engrava_public_exception_types`.
@@ -2965,10 +2969,11 @@ def _handled_public_exception_names(public_types: dict[str, type[EngravaError]])
 
     """
     named = _except_clause_type_names(server_module._tool_errors)
+    tool_errors_globals = inspect.unwrap(server_module._tool_errors).__globals__
     return {
         name
         for name in named
-        if name in public_types and getattr(server_module, name, None) is public_types[name]
+        if name in public_types and tool_errors_globals.get(name) is public_types[name]
     }
 
 
@@ -3060,11 +3065,13 @@ class TestExceptionSurfaceSweep:
         assert _unaccounted_exception_types(public_types, handled_narrow, excused) == []
 
     def test_every_currently_mapped_type_is_reachable_through_the_import(self) -> None:
-        # The identity check in _handled_public_exception_names depends on
-        # engrava_mcp.server importing each mapped type by its real name; this
-        # pins that precondition so a future refactor (e.g. importing under an
-        # alias) fails here with a clear reason rather than silently reopening
-        # every type it renamed as "unmapped".
+        # The identity check in _handled_public_exception_names depends on each
+        # mapped type being imported by its real name into the namespace
+        # _tool_errors is defined in (today, engrava_mcp.errors's own module
+        # globals -- see inspect.unwrap(server_module._tool_errors).__globals__);
+        # this pins that precondition so a future refactor (e.g. importing under
+        # an alias) fails here with a clear reason rather than silently
+        # reopening every type it renamed as "unmapped".
         public_types = _engrava_public_exception_types()
         handled = _handled_public_exception_names(public_types)
         assert "ThoughtNotFoundError" in handled

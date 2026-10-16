@@ -1,0 +1,411 @@
+"""Registers the MCP tools on a server."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from engrava import EdgeType, KnowledgeSource, LifecycleStatus, Priority, ThoughtType
+from mcp.types import ToolAnnotations
+
+from engrava_mcp.constants import (
+    _CYCLE_ORDERING_NOTE,
+    DEFAULT_EDGE_LIST_LIMIT,
+    DEFAULT_EDGE_WEIGHT,
+    DEFAULT_LIST_LIMIT,
+    DEFAULT_TOP_K,
+    MAX_PAGE_LIMIT,
+    CycleFilterBound,
+    EdgeDirection,
+    JsonScalar,
+    PageLimit,
+    PageOffset,
+    TopK,
+)
+from engrava_mcp.errors import _tool_errors
+from engrava_mcp.provider import StoreProvider
+from engrava_mcp.tools.edges import (
+    delete_edge_impl,
+    get_edges_impl,
+    link_thoughts_impl,
+    list_edges_impl,
+)
+from engrava_mcp.tools.query import query_memory_impl
+from engrava_mcp.tools.search import search_keywords_impl, search_memory_impl
+from engrava_mcp.tools.thoughts import (
+    delete_thought_impl,
+    get_thought_impl,
+    list_memory_impl,
+    memory_stats_impl,
+    store_thought_impl,
+    update_thought_impl,
+)
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+
+_READ_ONLY = ToolAnnotations(read_only_hint=True)
+
+
+#: Annotation for a non-idempotent, non-destructive write.  Covers creating
+#: a new thought node (repeating the call creates another node), creating a
+#: typed edge (an edge is unique per source/target/type, so repeating an
+#: identical link is rejected rather than converging), and updating a
+#: thought (every call refreshes ``updated_at`` and, on a journal-enabled
+#: store, appends a journal entry, so a retried identical call has
+#: observable effects even though the visible fields converge on the same
+#: values) — none of these is safe for a client to blindly retry.
+_WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False)
+
+
+#: Annotation for a destructive but idempotent write (deleting a thought or
+#: edge).  It is marked idempotent because deleting an already-absent
+#: identifier is a no-op that returns ``deleted=False`` and leaves the same
+#: end state — the record is gone either way — so a client may safely retry a
+#: delete that appeared to fail.
+_WRITE_DESTRUCTIVE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True
+)
+
+
+# C901: the mccabe count is inflated by the nested ``@server.tool`` handler
+# definitions (one trivial delegating wrapper per tool), not by branching logic
+# — this function has a single branch, the read-only guard. Splitting the flat
+# registration list would hurt readability, so the complexity cap is waived here
+# deliberately.
+def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: bool) -> None:  # noqa: C901
+    """Register the MCP tools on a server.
+
+    The eight read tools (``get_thought``, ``search_memory``,
+    ``search_keywords``, ``list_memory``, ``query_memory``,
+    ``memory_stats``, ``get_edges``, ``list_edges``) are always
+    registered.  The five write tools are registered only when ``read_only``
+    is ``False``; in read-only mode they are never advertised to clients.
+
+    Args:
+        server: The server to register tools on.
+        provider: Supplies the active store to each tool at call time.
+        read_only: Whether this deployment is read-only. Callers should pass
+            the same value used to decide the store ``provider`` was given
+            (see :func:`build_server`), rather than re-reading
+            :func:`_read_only_enabled` independently — reading it twice
+            lets registration and store-wrapping disagree if the
+            environment changes in between.
+
+    """
+
+    @server.tool(
+        name="get_thought",
+        description="Fetch a single thought by its identifier.",
+        annotations=_READ_ONLY,
+    )
+    async def get_thought(thought_id: str) -> dict[str, Any]:
+        async with _tool_errors():
+            return await get_thought_impl(provider.require_read(), thought_id)
+
+    @server.tool(
+        name="search_memory",
+        description=(
+            "Hybrid ranked search (lexical + vector + recency) over stored "
+            "memory. Returns ranked thought identifiers with scores and the "
+            "search backends that were available. Optionally narrow the "
+            "ranked hits by thought type, lifecycle status, or priority; "
+            "these filters are applied after ranking, so a filtered call may "
+            "return fewer than top_k results and reports how many ranked hits "
+            "were dropped. Archived thoughts are excluded from ranking by "
+            "default; set lifecycle_status=ARCHIVED to search them instead. "
+            "For an exhaustive, unranked, paginated listing by "
+            "those same fields, use list_memory instead. Recency takes part in "
+            "the ranking only when you pass recency_now: an ISO-8601 timestamp "
+            "giving the moment to measure age against (transaction time)."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def search_memory(
+        query_text: str,
+        top_k: TopK = DEFAULT_TOP_K,
+        *,
+        include_reflections: bool = True,
+        thought_type: ThoughtType | None = None,
+        lifecycle_status: LifecycleStatus | None = None,
+        priority: Priority | None = None,
+        recency_now: str | None = None,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await search_memory_impl(
+                provider.require_read(),
+                query_text,
+                top_k=top_k,
+                include_reflections=include_reflections,
+                thought_type=thought_type,
+                lifecycle_status=lifecycle_status,
+                priority=priority,
+                recency_now=recency_now,
+            )
+
+    @server.tool(
+        name="list_memory",
+        description=(
+            "List stored thoughts with optional filters and "
+            "pagination. Unlike search_memory this does no relevance ranking "
+            f"and returns no scores: it is a plain browse over memory, "
+            f"{_CYCLE_ORDERING_NOTE}. Filter by thought type, lifecycle status, "
+            "priority, and an updated-cycle range; page through results with "
+            "limit and offset. Use this to enumerate memory by structured "
+            "fields; use search_memory when you want the best matches for a "
+            "query."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def list_memory(
+        thought_type: ThoughtType | None = None,
+        lifecycle_status: LifecycleStatus | None = None,
+        priority: Priority | None = None,
+        *,
+        min_cycle: CycleFilterBound | None = None,
+        max_cycle: CycleFilterBound | None = None,
+        include_expired: bool = False,
+        limit: PageLimit = DEFAULT_LIST_LIMIT,
+        offset: PageOffset = 0,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await list_memory_impl(
+                provider.require_read(),
+                thought_type=thought_type,
+                lifecycle_status=lifecycle_status,
+                priority=priority,
+                min_cycle=min_cycle,
+                max_cycle=max_cycle,
+                include_expired=include_expired,
+                limit=limit,
+                offset=offset,
+            )
+
+    @server.tool(
+        name="search_keywords",
+        description=(
+            "Full-text BM25 keyword search over stored memory. Returns ranked "
+            "thought identifiers with scores. Archived thoughts are never "
+            "returned; this tool has no filter to widen that."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def search_keywords(query: str, top_k: TopK = DEFAULT_TOP_K) -> dict[str, Any]:
+        async with _tool_errors():
+            return await search_keywords_impl(provider.require_read(), query, top_k=top_k)
+
+    @server.tool(
+        name="query_memory",
+        description=(
+            "Run a structured MindQL FIND query over stored memory, e.g. "
+            "\"FIND thoughts WHERE lifecycle_status = 'ACTIVE' LIMIT 10\". "
+            "Only the FIND command is supported, and only against thoughts, "
+            "edges, or actions — FIND embeddings is refused, since a stored "
+            "embedding is raw vector bytes with no JSON representation. "
+            "Results are capped at "
+            f"{MAX_PAGE_LIMIT} rows: a query with no LIMIT clause gets this "
+            "cap injected, and a LIMIT above it is refused rather than "
+            "truncated. The limit argument, if given, always replaces any "
+            "LIMIT already in the query text — the two are never combined."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def query_memory(query: str, limit: PageLimit | None = None) -> dict[str, Any]:
+        async with _tool_errors():
+            return await query_memory_impl(provider.require_read(), query, limit=limit)
+
+    @server.tool(
+        name="memory_stats",
+        description=(
+            "Return aggregate statistics about the memory store: thought and "
+            "edge counts and total storage size. If the store's metrics "
+            "collection is disabled, the counts in this response are "
+            "zero-filled placeholders rather than a real measurement — check "
+            "the 'measured' flag to tell the two cases apart."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def memory_stats() -> dict[str, Any]:
+        async with _tool_errors():
+            return await memory_stats_impl(provider.require_read())
+
+    @server.tool(
+        name="get_edges",
+        description=(
+            "Fetch the edges connected to a thought by its identifier. Choose "
+            "the direction: OUT for edges leaving the thought, IN for edges "
+            "arriving at it, or BOTH (the default) for either. Returns full edge "
+            "records including their metadata, and a count. With limit, it "
+            "returns at most that many edges, the highest-weight ones first; "
+            "without it, it returns every edge. This is the read "
+            "companion to link_thoughts and delete_edge."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def get_edges(
+        thought_id: str,
+        direction: EdgeDirection = "BOTH",
+        limit: PageLimit | None = None,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await get_edges_impl(
+                provider.require_read(), thought_id, direction=direction, limit=limit
+            )
+
+    @server.tool(
+        name="list_edges",
+        description=(
+            "List stored edges with optional filters. Filter by edge type, by "
+            "knowledge source, and by edge metadata: metadata_equals takes a "
+            "mapping of field name to a required value (exact match on every "
+            "pair), and metadata_in takes a mapping of field name to a list of "
+            "allowed values (the field must equal one of them). Metadata keys "
+            "are simple field names and values are JSON scalars. Returns full "
+            "edge records including their metadata, and a count."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def list_edges(
+        edge_type: EdgeType | None = None,
+        source: KnowledgeSource | None = None,
+        metadata_equals: dict[str, JsonScalar] | None = None,
+        metadata_in: dict[str, list[JsonScalar]] | None = None,
+        limit: PageLimit = DEFAULT_EDGE_LIST_LIMIT,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await list_edges_impl(
+                provider.require_read(),
+                edge_type=edge_type,
+                source=source,
+                metadata_equals=metadata_equals,
+                metadata_in=metadata_in,
+                limit=limit,
+            )
+
+    if read_only:
+        return
+
+    @server.tool(
+        name="store_thought",
+        description=(
+            "Create a new thought node. Provide its essence (short canonical "
+            "text) and full content; optionally set the thought type, "
+            "priority, source, and confidence. Returns the created thought's "
+            "identifier and key fields."
+        ),
+        annotations=_WRITE,
+    )
+    async def store_thought(
+        essence: str,
+        content: str,
+        thought_type: ThoughtType = ThoughtType.NOTE,
+        priority: Priority = Priority.P3,
+        source: str = "agent",
+        *,
+        confidence: float | None = None,
+        thought_id: str | None = None,
+        deduplicate: bool = False,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await store_thought_impl(
+                provider.require(),
+                essence,
+                content,
+                thought_type=thought_type,
+                priority=priority,
+                source=source,
+                confidence=confidence,
+                thought_id=thought_id,
+                deduplicate=deduplicate,
+            )
+
+    @server.tool(
+        name="update_thought",
+        description=(
+            "Update fields of an existing thought by identifier. Only the "
+            "fields you supply change; omit the rest. Can change essence, "
+            "content, priority, lifecycle status, and confidence."
+        ),
+        annotations=_WRITE,
+    )
+    async def update_thought(
+        thought_id: str,
+        essence: str | None = None,
+        content: str | None = None,
+        priority: Priority | None = None,
+        lifecycle_status: LifecycleStatus | None = None,
+        *,
+        confidence: float | None = None,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await update_thought_impl(
+                provider.require(),
+                thought_id,
+                essence=essence,
+                content=content,
+                priority=priority,
+                lifecycle_status=lifecycle_status,
+                confidence=confidence,
+            )
+
+    @server.tool(
+        name="link_thoughts",
+        description=(
+            "Create a typed edge between two existing thoughts, identified by "
+            "their identifiers. Choose the edge type and optionally a weight "
+            "in [0.0, 1.0]. Optionally attach a metadata object (simple field "
+            "names to JSON scalars) that list_edges can later filter on. Both "
+            "endpoints must already exist. An edge is unique per (source, "
+            "target, type): linking the same pair with the same type twice is "
+            "rejected rather than ignored."
+        ),
+        annotations=_WRITE,
+    )
+    async def link_thoughts(
+        from_thought_id: str,
+        to_thought_id: str,
+        edge_type: EdgeType,
+        weight: float = DEFAULT_EDGE_WEIGHT,
+        *,
+        edge_id: str | None = None,
+        metadata: dict[str, JsonScalar] | None = None,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await link_thoughts_impl(
+                provider.require(),
+                from_thought_id,
+                to_thought_id,
+                edge_type,
+                weight=weight,
+                edge_id=edge_id,
+                metadata=metadata,
+            )
+
+    @server.tool(
+        name="delete_thought",
+        description=(
+            "Delete a thought by its identifier. Use this to remove a memory "
+            "that is wrong or no longer wanted. This cascades: the thought's "
+            "edges, embeddings, and action records are deleted with it. "
+            "Returns whether a thought was removed; deleting an identifier "
+            "that does not exist is not an error and simply reports that "
+            "nothing was removed."
+        ),
+        annotations=_WRITE_DESTRUCTIVE,
+    )
+    async def delete_thought(thought_id: str) -> dict[str, Any]:
+        async with _tool_errors():
+            return await delete_thought_impl(provider.require(), thought_id)
+
+    @server.tool(
+        name="delete_edge",
+        description=(
+            "Delete an edge between two thoughts by its identifier. Use this to "
+            "remove a relationship that is wrong or no longer wanted. Returns "
+            "whether an edge was removed; deleting an identifier that does not "
+            "exist is not an error and simply reports that nothing was removed."
+        ),
+        annotations=_WRITE_DESTRUCTIVE,
+    )
+    async def delete_edge(edge_id: str) -> dict[str, Any]:
+        async with _tool_errors():
+            return await delete_edge_impl(provider.require(), edge_id)

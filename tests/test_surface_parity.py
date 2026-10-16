@@ -20,10 +20,110 @@ from pathlib import Path
 
 import pytest
 
+import engrava_mcp.server as server_module
 from engrava_mcp import build_server
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
 from engrava_mcp.server import READ_ONLY_ENV_VAR, main
 from tests.inprocess_client import connect_client
+
+#: Every name ``engrava_mcp.server`` re-exports, now that its implementation is
+#: split across ``constants.py``, ``errors.py``, ``provider.py``, ``tools/``,
+#: ``registration.py``, ``resources.py`` and ``prompts.py``. Pinned as a literal
+#: rather than derived from the split modules themselves: the split modules are
+#: exactly what this list exists to hide the location of, so deriving the
+#: expectation from them would make the test agree with whatever the source
+#: already does instead of catching a name silently dropped or renamed.
+EXPECTED_SERVER_ALL = frozenset(
+    {
+        "CycleFilterBound",
+        "DEFAULT_EDGE_LIST_LIMIT",
+        "DEFAULT_EDGE_WEIGHT",
+        "DEFAULT_LIST_LIMIT",
+        "DEFAULT_RECENT_LIMIT",
+        "DEFAULT_SUMMARY_LIMIT",
+        "DEFAULT_TOP_K",
+        "DUPLICATE_EDGE_MESSAGE",
+        "EDGE_ID_COLLISION_MESSAGE",
+        "EdgeDirection",
+        "EmbeddingQueryNotSupportedError",
+        "FIND_QUERY_EXAMPLE",
+        "INITIAL_CYCLE",
+        "JsonScalar",
+        "MAX_PAGE_LIMIT",
+        "MAX_TOP_K",
+        "METADATA_FIELD_NAME_PATTERN",
+        "MalformedFindError",
+        "OutOfRangeBoundError",
+        "PageLimit",
+        "PageOffset",
+        "READ_ONLY_ENV_VAR",
+        "READ_ONLY_TRUTHY_VALUES",
+        "RESOURCE_MIME_TYPE",
+        "SERVER_NAME",
+        "SQLITE_MAX_BOUND_INT",
+        "SQLITE_MIN_BOUND_INT",
+        "StoreNotReadyError",
+        "StoreProvider",
+        "TopK",
+        "UnexecutableQueryError",
+        "UnsupportedQueryError",
+        "_BUSY_ERRORCODES",
+        "_CYCLE_ORDERING_NOTE",
+        "_DELETE_BUSY_MESSAGE",
+        "_DISTRIBUTION_NAME",
+        "_EXPLAIN_PREFIX_RE",
+        "_FORCED_EXIT_CODE",
+        "_FORCED_EXIT_WARNING",
+        "_LINK_THOUGHTS_BUSY_MESSAGE",
+        "_METADATA_SIZE_PATTERN",
+        "_PromptBoundError",
+        "_READ_ONLY",
+        "_ResidualWriteError",
+        "_SQLITE_CONSTRAINT_PRIMARYKEY",
+        "_UNKNOWN_VERSION",
+        "_WRITE",
+        "_WRITE_DESTRUCTIVE",
+        "_busy_guard",
+        "_check_bound",
+        "_check_prompt_bound",
+        "_filter_criteria",
+        "_find_related_prompt",
+        "_forced_exit_is_warranted",
+        "_is_busy_error",
+        "_metadata_filter",
+        "_metadata_path",
+        "_query_declares_find",
+        "_read_only_enabled",
+        "_reflect_on_topic_prompt",
+        "_residual_write_guard",
+        "_server_version",
+        "_store_thought_busy_message",
+        "_summarize_recent_prompt",
+        "_thought_matches",
+        "_tool_errors",
+        "_with_limit",
+        "build_server",
+        "delete_edge_impl",
+        "delete_thought_impl",
+        "get_edges_impl",
+        "get_thought_impl",
+        "link_thoughts_impl",
+        "list_edges_impl",
+        "list_memory_impl",
+        "logger",
+        "main",
+        "memory_stats_impl",
+        "query_memory_impl",
+        "recent_thoughts_impl",
+        "register_prompts",
+        "register_resources",
+        "register_tools",
+        "search_keywords_impl",
+        "search_memory_impl",
+        "store_thought_impl",
+        "update_thought_impl",
+    }
+)
 
 #: Every tool the default deployment must advertise (8 read + 5 write = 13).
 EXPECTED_READ_TOOLS = frozenset(
@@ -159,3 +259,21 @@ def test_no_private_engrava_imports() -> None:
         "engrava_mcp must consume only engrava's public API; private-module "
         f"imports found: {offenders}"
     )
+
+
+def test_server_module_reexports_every_name_its_implementation_used_to_hold() -> None:
+    """``engrava_mcp.server`` still re-exports every name it did before the split.
+
+    The implementation moved into ``constants.py``, ``errors.py``,
+    ``provider.py``, ``tools/``, ``registration.py``, ``resources.py`` and
+    ``prompts.py``, but every name a caller or test could previously reach as
+    ``engrava_mcp.server.<name>`` must still resolve there. Two independent
+    checks: ``__all__`` itself has not drifted from the pinned set (catching a
+    name silently dropped, renamed, or added without updating this pin), and
+    every one of those names is actually a live attribute of the module (catching
+    a name listed in ``__all__`` whose import was mistyped, removed, or never
+    added) -- neither check alone would catch the other's failure mode.
+    """
+    assert set(server_module.__all__) == EXPECTED_SERVER_ALL
+    missing = [name for name in server_module.__all__ if not hasattr(server_module, name)]
+    assert not missing, f"listed in __all__ but not a real attribute of the module: {missing}"

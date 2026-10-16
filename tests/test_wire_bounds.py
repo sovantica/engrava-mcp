@@ -30,7 +30,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 
+import engrava_mcp.prompts as prompts_module
 import engrava_mcp.server as server_module
+import engrava_mcp.tools.query as query_module
 from engrava_mcp.server import (
     MAX_PAGE_LIMIT,
     MAX_TOP_K,
@@ -261,7 +263,9 @@ class TestQueryMemoryOwnLimitIsBounded:
     ) -> None:
         # bulk_store holds more CREATED rows than this lowered cap, so an
         # injected LIMIT is observable without building a 5000+ row store.
-        monkeypatch.setattr(server_module, "MAX_PAGE_LIMIT", 5)
+        # query_memory_impl now reads MAX_PAGE_LIMIT from its own module
+        # (engrava_mcp.tools.query), not from engrava_mcp.server.
+        monkeypatch.setattr(query_module, "MAX_PAGE_LIMIT", 5)
 
         # FIND_ALL carries no LIMIT clause and no `limit` argument is passed:
         # without injection this returns every CREATED row (CREATED_ROWS),
@@ -582,7 +586,9 @@ class TestBoundErrorsAreCleanAtTheBoundary:
             reached_the_body.append(limit)
             return await real_recent_thoughts(store, limit=limit)
 
-        monkeypatch.setattr(server_module, "recent_thoughts_impl", _recording_recent_thoughts)
+        # summarize_recent_memory calls recent_thoughts_impl through
+        # engrava_mcp.prompts, which holds its own imported reference now.
+        monkeypatch.setattr(prompts_module, "recent_thoughts_impl", _recording_recent_thoughts)
 
         async with _client_for(store) as client:
             with pytest.raises(MCPError) as excinfo:

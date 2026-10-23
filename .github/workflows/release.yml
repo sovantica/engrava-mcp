@@ -50,6 +50,90 @@ jobs:
             exit 1
           fi
           echo "OK: tag, pyproject.toml, and server.json all agree on ${TAG_VERSION}."
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install packaging
+        run: python -m pip install "packaging>=22"
+      - name: Assert the release minor matches the engrava range
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          from packaging.requirements import InvalidRequirement, Requirement
+          from packaging.utils import canonicalize_name
+          from packaging.version import InvalidVersion, Version
+
+          with open("pyproject.toml", "rb") as handle:
+              pyproject = tomllib.load(handle)
+
+          dependencies = pyproject.get("project", {}).get("dependencies", [])
+
+          # Parsed with packaging -- the same library tests/test_version_lockstep.py
+          # uses to compare engrava requirements, not a textual form of our own.
+          requirements = []
+          for dependency in dependencies:
+              try:
+                  requirements.append(Requirement(dependency))
+              except InvalidRequirement as exc:
+                  print(f"::error::could not parse dependency {dependency!r} with packaging: {exc}")
+                  sys.exit(1)
+
+          candidates = [
+              requirement
+              for requirement in requirements
+              if canonicalize_name(requirement.name) == "engrava"
+              and not requirement.extras
+              and requirement.marker is None
+          ]
+          if len(candidates) != 1:
+              print(
+                  f"::error::expected exactly one bare 'engrava' dependency (no extras, "
+                  f"no marker) in pyproject.toml, found {len(candidates)}: "
+                  f"{[str(requirement) for requirement in candidates]}"
+              )
+              sys.exit(1)
+
+          requirement = candidates[0]
+
+          # The requirement must carry exactly one ">=" clause and one "<" clause,
+          # in either order; any other operator (~=, ==, !=, <=, >, ===), a missing
+          # clause, or a third clause fails the release. Parentheses, whitespace,
+          # leading zeros, 4+ segment versions, and pre-release lower bounds are
+          # whatever packaging itself accepts -- not re-validated here.
+          specs = list(requirement.specifier)
+          lower_specs = [spec for spec in specs if spec.operator == ">="]
+          upper_specs = [spec for spec in specs if spec.operator == "<"]
+          if len(specs) != 2 or len(lower_specs) != 1 or len(upper_specs) != 1:
+              print(
+                  f"::error::the engrava requirement {str(requirement)!r} is not in the "
+                  f"form '>=X.Y,<A.B' this guard supports"
+              )
+              sys.exit(1)
+
+          lower = Version(lower_specs[0].version)
+
+          tag_version = os.environ["GITHUB_REF"].removeprefix("refs/tags/v")
+          try:
+              tag = Version(tag_version)
+          except InvalidVersion as exc:
+              print(f"::error::could not read the tag {tag_version!r} as a version: {exc}")
+              sys.exit(1)
+
+          range_lower = f"{lower.major}.{lower.minor}"
+          tag_minor = f"{tag.major}.{tag.minor}"
+
+          print(f"tag={tag_version} (minor {tag_minor}) engrava range lower bound={range_lower}")
+          if (tag.major, tag.minor) != (lower.major, lower.minor):
+              print(
+                  f"::error::release v{tag_version}'s minor ({tag_minor}) does not match "
+                  f"the engrava range's lower-bound minor ({range_lower}) in pyproject.toml"
+              )
+              sys.exit(1)
+          print(f"OK: release minor {tag_minor} matches the engrava range lower bound {range_lower}.")
+          PY
       - name: Fetch main
         run: git fetch origin refs/heads/main:refs/remotes/origin/main
       - name: Assert the tagged commit is reachable from main

@@ -29,6 +29,8 @@ for the `[local]` extra, where the download is largest.
 Installing `engrava-mcp` pulls in `engrava` transitively, so you also get the
 `import engrava` library in the same environment.
 
+Full documentation: [docs.engrava.ai/guides/mcp](https://docs.engrava.ai/guides/mcp/).
+
 ## Compatibility
 
 `engrava-mcp` follows Engrava's version: **`engrava-mcp X.Y.z` targets `engrava X.Y`**
@@ -47,6 +49,35 @@ The dependency range is the source of truth. Normal installs resolve a compatibl
 matching `engrava-mcp` exists yet for an `engrava` newer than the table's last row, that
 pairing is **not yet verified/supported** — not broken; stay on a supported pair until a
 matching `engrava-mcp` ships.
+
+## Taking a new engrava release
+
+`engrava-mcp` pins a *range* on `engrava` (the table above), not an exact version, so a new
+`engrava` patch release inside that range does not reach an existing install by itself. Each
+install route needs its own command:
+
+| Install route | Command |
+|---|---|
+| `pip` | `pip install -U --upgrade-strategy eager engrava-mcp` |
+| `uv tool install` | `uv tool upgrade engrava-mcp` |
+| `uvx` | `uvx --refresh engrava-mcp` |
+
+**Not `pip install -U engrava`:** pip does not weigh the requirements of packages already
+installed, so that command can take an `engrava` *outside* the range `engrava-mcp` declares,
+and `pip check` then reports the conflict. Plain `pip install -U engrava-mcp`, without
+`--upgrade-strategy eager`, keeps the old `engrava` too — pip's default strategy upgrades only
+what is otherwise unsatisfied, and the already-installed `engrava` still satisfies the range.
+`--upgrade-strategy eager` takes the newest `engrava` inside the range instead, and also
+refreshes `engrava-mcp` itself and its other dependencies within their own ranges.
+
+After `uv tool install engrava-mcp`, a bare `uvx engrava-mcp` — refreshed or not — keeps running
+that tool install's own environment rather than resolving again; `uv tool upgrade engrava-mcp`
+is the command for that route. For plain `uvx` with no prior `uv tool install`, `uvx --refresh
+engrava-mcp` is only needed once, while its cached environment is stale; a later plain run
+reuses what the refresh resolved. Run with no store configured (neither `ENGRAVA_DB_PATH` nor
+`ENGRAVA_MCP_CONFIG` set), a bare `uvx --refresh engrava-mcp` exits 1 with a store-resolution
+error — the refresh itself has already happened by then, so that exit code is not a sign the
+upgrade failed.
 
 ## Which package do I want?
 
@@ -144,13 +175,31 @@ which the MCP client chooses, not against the yaml's folder.
 
 ## Client setup
 
-Point your MCP client at the server over stdio. For example, a typical
-`mcp.json` entry:
+Point your MCP client at the server over stdio. The portable `mcpServers` shape below is read
+by Claude Desktop, Cursor, and a workspace `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "engrava": {
+      "command": "engrava-mcp",
+      "env": {
+        "ENGRAVA_MCP_CONFIG": "/absolute/path/to/engrava.yaml"
+      }
+    }
+  }
+}
+```
+
+VS Code is different: `.vscode/mcp.json` (or the profile-level `mcp.json`) holds a top-level
+`servers` object instead of `mcpServers`, and each entry needs a `"type": "stdio"` field, which
+VS Code's MCP configuration reference marks as required:
+
+```json
+{
+  "servers": {
+    "engrava": {
+      "type": "stdio",
       "command": "engrava-mcp",
       "env": {
         "ENGRAVA_MCP_CONFIG": "/absolute/path/to/engrava.yaml"
@@ -203,6 +252,32 @@ can add several gigabytes. A first start on a cold `uvx` cache waits for that
 download; later starts reuse the cache. `uv tool install "engrava-mcp[local]"`
 pays the download once, at install time. A model that is not already in the
 local model cache is downloaded when it is first loaded.
+
+### CPU-only `[local]` install
+
+Without an NVIDIA GPU, most of that download is wasted: the default PyPI `torch` build on Linux
+brings in the NVIDIA CUDA libraries behind it. See
+[engrava's configuration guide](https://docs.engrava.ai/guides/configuration/#no-nvidia-gpu-install-the-cpu-only-build)
+for the measured sizes. Each route above has its own command for the CPU-only build instead, run
+in a fresh environment before `torch` is pulled in any other way:
+
+```bash
+# pip, in a fresh virtual environment
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install 'engrava-mcp[local]'
+
+# uv tool install (uv 0.9.19 or newer)
+uv tool install "engrava-mcp[local]" --torch-backend cpu
+
+# uvx --from (uv 0.9.19 or newer)
+uvx --torch-backend cpu --from "engrava-mcp[local]" engrava-mcp
+```
+
+uv marks `--torch-backend` as experimental and may change it without warning, so if that
+happens the pip route above still works on any uv version.
+
+With an NVIDIA GPU, skip this and use the plain commands above, or pick the index matching your
+GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-started/locally/).
 
 ## The surface
 

@@ -1,5 +1,10 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+# PEP 639 (SPDX `license` string below) needs setuptools' own support for it. setuptools 77.0.0
+# added that support; the first version pip can actually install is 77.0.1 (77.0.0 and 77.0.2
+# carry no PyPI file; verified against the PyPI JSON API 2026-10-16). A setuptools below that line
+# rejects a string `license` outright: "project.license must be valid exactly by one definition",
+# still expecting the old {text = ...}/{file = ...} table.
+requires = ["setuptools>=77.0.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +12,12 @@ name = "engrava-mcp"
 version = "0.7.0"
 description = "Model Context Protocol server for Engrava - expose an agent memory database to any MCP client over stdio."
 readme = "README.md"
-license = {text = "MIT"}
+# SPDX license expression (PEP 639), not the deprecated {text = "MIT"} table: setuptools marks
+# that table form deprecated with a 2027-02-18 removal target, which is not a guaranteed cutoff --
+# past that date setuptools still only warns unless SETUPTOOLS_ENFORCE_DEPRECATION is set, it does
+# not reject the table form on its own. No classifier alongside it -- PEP 639 deprecates the
+# "License :: OSI Approved :: ..." classifiers in favor of this expression.
+license = "MIT"
 requires-python = ">=3.11"
 authors = [{name = "Sovantica", email = "hello@sovantica.ai"}]
 keywords = [
@@ -17,7 +27,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -91,7 +100,7 @@ engrava-mcp = "engrava_mcp.server:main"
 
 [project.urls]
 Homepage = "https://engrava.ai"
-Documentation = "https://engrava.ai/docs/guides/mcp/"
+Documentation = "https://docs.engrava.ai/guides/mcp/"
 Repository = "https://github.com/sovantica/engrava-mcp"
 Issues = "https://github.com/sovantica/engrava-mcp/issues"
 

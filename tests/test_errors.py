@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, NoReturn
 import aiosqlite
 import pytest
 from engrava import (
+    ActionStatus,
     ConnectionQuarantinedError,
     DefaultEngravaHooks,
     DerivedRecord,
@@ -59,6 +60,8 @@ from engrava import (
     EmbeddingGenerationError,
     EmbeddingModelMismatchError,
     EmbeddingQueryPrefixMismatchError,
+    InvalidTransitionError,
+    LifecycleStatus,
     Priority,
     SqliteEngravaCore,
     StaleDataError,
@@ -126,10 +129,11 @@ _LEAK_MARKERS = (
     "ThoughtRecord",
     "pydantic",
     "errors.pydantic.dev",
-    # Lifecycle-transition internals: the raw InvalidTransitionError message
-    # names the internal status type.
+    # Lifecycle- and action-transition internals: the raw InvalidTransitionError
+    # message names the internal status type.
     "InvalidTransitionError",
     "Invalid LifecycleStatus transition",
+    "Invalid ActionStatus transition",
     # StaleDataError's raw message names the internal entity-type symbol.
     "StaleDataError",
     "Stale data:",
@@ -794,6 +798,15 @@ class TestIllegalTransition:
         assert "ACTIVE" in text
         assert "CREATED" in text
         assert "not allowed" in text.lower() or "cannot" in text.lower()
+        # ... and names what IS allowed from ACTIVE (ARCHIVED, DONE) instead of
+        # restating a fixed chain -- the chain this message used to state
+        # ("cannot move backwards or skip ahead") is false in general: ARCHIVED
+        # -> ACTIVE moves backwards and ACTIVE -> ARCHIVED skips DONE, and both
+        # are allowed by LifecycleStatus.allowed_transitions().
+        assert "ARCHIVED" in text
+        assert "DONE" in text
+        assert "skip" not in text.lower()
+        assert "backwards" not in text.lower()
         # ... and leaks neither the raw "Invalid LifecycleStatus transition"
         # phrasing nor the exception class name.
         _assert_no_leak(text)
@@ -815,6 +828,95 @@ class TestIllegalTransition:
         assert after.is_error is False
         assert after.structured_content is not None
         assert after.structured_content["thought"]["lifecycle_status"] == "ACTIVE"
+
+
+class TestTransitionMessageMatchesAllowedTransitions:
+    """The curated message never asserts a rule ``allowed_transitions()`` contradicts.
+
+    Swept for every state of both state-machine enums ``InvalidTransitionError``
+    can carry — including ``ActionStatus``, not reachable through any tool this
+    server exposes today, because ``entity_type`` alone decides the branch and a
+    future tool must not inherit a stale message. ``LifecycleStatus`` and
+    ``ActionStatus`` share no state-value strings, so a swept assertion that a
+    non-allowed value is absent cannot pass by accident on the other enum's
+    value of the same name.
+    """
+
+    @staticmethod
+    async def _raise_invalid_transition(exc: InvalidTransitionError) -> ToolError:
+        """Run ``exc`` through ``_tool_errors`` and return the curated ``ToolError``."""
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise exc
+        return excinfo.value
+
+    @pytest.mark.parametrize("current", list(LifecycleStatus))
+    async def test_lifecycle_status_names_only_actually_allowed_targets(
+        self, current: LifecycleStatus
+    ) -> None:
+        exc = InvalidTransitionError(
+            entity_type="LifecycleStatus", current_state=current.value, target_state="X"
+        )
+        tool_error = await self._raise_invalid_transition(exc)
+        text = str(tool_error)
+
+        assert current.value in text
+        allowed = current.allowed_transitions()
+        if allowed:
+            for target in allowed:
+                assert target.value in text
+            for other in LifecycleStatus:
+                if other not in allowed and other is not current:
+                    assert other.value not in text
+        else:
+            assert "terminal" in text.lower()
+            for other in LifecycleStatus:
+                if other is not current:
+                    assert other.value not in text
+        assert "skip" not in text.lower()
+        assert "backwards" not in text.lower()
+        _assert_no_leak(text)
+
+    @pytest.mark.parametrize("current", list(ActionStatus))
+    async def test_action_status_names_only_actually_allowed_targets(
+        self, current: ActionStatus
+    ) -> None:
+        exc = InvalidTransitionError(
+            entity_type="ActionStatus", current_state=current.value, target_state="X"
+        )
+        tool_error = await self._raise_invalid_transition(exc)
+        text = str(tool_error)
+
+        assert current.value in text
+        allowed = current.allowed_transitions()
+        if allowed:
+            for target in allowed:
+                assert target.value in text
+            for other in ActionStatus:
+                if other not in allowed and other is not current:
+                    assert other.value not in text
+        else:
+            assert "terminal" in text.lower()
+            for other in ActionStatus:
+                if other is not current:
+                    assert other.value not in text
+        _assert_no_leak(text)
+
+    async def test_unrecognised_entity_type_states_no_specific_rule(self) -> None:
+        # A future engrava release could raise InvalidTransitionError for some
+        # other entity_type; the message must not guess at a chain for it, and
+        # must not crash trying.
+        exc = InvalidTransitionError(
+            entity_type="SomeFutureEntity", current_state="A", target_state="B"
+        )
+        tool_error = await self._raise_invalid_transition(exc)
+        text = str(tool_error)
+
+        assert "A" in text
+        assert "B" in text
+        assert "allowed transitions" not in text.lower()
+        assert "terminal" not in text.lower()
+        _assert_no_leak(text)
 
 
 class TestSuccessPathUnchanged:

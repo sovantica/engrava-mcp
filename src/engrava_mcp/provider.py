@@ -1,4 +1,10 @@
-"""Holds the active store for a running server, and the read-only-mode environment switch."""
+"""Holds the active store for a running server, and its environment switches.
+
+Two independent environment switches live here, both booleans parsed the same
+way (:func:`_env_var_enabled`): :data:`READ_ONLY_ENV_VAR`, which governs which
+tools register, and :data:`DEBUG_ENV_VAR`, which governs how much detail a
+startup failure prints (see :mod:`engrava_mcp.config`).
+"""
 
 from __future__ import annotations
 
@@ -17,9 +23,16 @@ if TYPE_CHECKING:
 READ_ONLY_ENV_VAR = "ENGRAVA_MCP_READ_ONLY"
 
 
-#: Values that enable read-only mode (compared case-insensitively after
-#: stripping surrounding whitespace).  Any other value — including unset
-#: or empty — leaves the full read and write surface enabled.
+#: Environment variable that, when truthy, adds the resolved path and the
+#: full traceback to a configuration-resolution failure's startup message
+#: (see :mod:`engrava_mcp.config`).  Unset or falsy by default, so a path that
+#: may carry a secret is never shown unless the operator opts in.
+DEBUG_ENV_VAR = "ENGRAVA_MCP_DEBUG"
+
+
+#: Values that enable read-only mode or debug mode (compared
+#: case-insensitively after stripping surrounding whitespace).  Any other
+#: value — including unset or empty — leaves the corresponding switch off.
 READ_ONLY_TRUTHY_VALUES = frozenset({"1", "true", "yes"})
 
 
@@ -89,18 +102,44 @@ class StoreProvider:
         return self._read_store
 
 
+def _env_var_enabled(name: str) -> bool:
+    """Report whether the environment variable ``name`` is set to a truthy value.
+
+    Reads ``name`` and compares it against :data:`READ_ONLY_TRUTHY_VALUES`
+    after stripping surrounding whitespace and lower-casing.  An unset or
+    empty value compares ``False``.  Shared by :func:`_read_only_enabled` and
+    :func:`_debug_enabled` so the two switches can never parse their value
+    differently.
+
+    Args:
+        name: The environment variable to read.
+
+    Returns:
+        ``True`` when ``name`` is set to one of :data:`READ_ONLY_TRUTHY_VALUES`,
+        otherwise ``False``.
+
+    """
+    raw = os.environ.get(name, "")
+    return raw.strip().lower() in READ_ONLY_TRUTHY_VALUES
+
+
 def _read_only_enabled() -> bool:
     """Report whether the server should expose a read-only surface.
-
-    Reads :data:`READ_ONLY_ENV_VAR` and compares it against
-    :data:`READ_ONLY_TRUTHY_VALUES` after stripping surrounding whitespace
-    and lower-casing.  An unset or empty value is treated as not
-    read-only.
 
     Returns:
         ``True`` when the environment requests a read-only surface,
         otherwise ``False``.
 
     """
-    raw = os.environ.get(READ_ONLY_ENV_VAR, "")
-    return raw.strip().lower() in READ_ONLY_TRUTHY_VALUES
+    return _env_var_enabled(READ_ONLY_ENV_VAR)
+
+
+def _debug_enabled() -> bool:
+    """Report whether a startup failure should show its path and traceback.
+
+    Returns:
+        ``True`` when the environment requests debug-level startup
+        diagnostics, otherwise ``False``.
+
+    """
+    return _env_var_enabled(DEBUG_ENV_VAR)

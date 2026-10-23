@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import logging
+import os
+import sqlite3
 from typing import TYPE_CHECKING
 
 import pytest
-from engrava import SqliteEngravaCore
+from engrava import ConfigError, SqliteEngravaCore, load_config
 
 from engrava_mcp import config
 from engrava_mcp.config import (
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
     StoreResolutionError,
+    _active_route,
+    _ActiveRoute,
+    _describe_resolution_failure,
+    _known_database_path,
+    _StartupResolutionError,
     resolve_store,
 )
+from engrava_mcp.provider import DEBUG_ENV_VAR
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -264,3 +272,520 @@ class TestStartupLogging:
             await resolve_store()
 
         assert self._info_records(caplog) == []
+
+
+class TestActiveRoute:
+    """``_active_route`` mirrors ``resolve_store``'s own environment priority."""
+
+    def test_neither_set_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+
+        assert _active_route() is None
+
+    def test_db_path_only_is_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, "/nonexistent/db.sqlite")
+
+        assert _active_route() == (DB_PATH_ENV_VAR, "/nonexistent/db.sqlite")
+
+    def test_config_takes_priority_over_db_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(CONFIG_ENV_VAR, "/nonexistent/engrava.yaml")
+        monkeypatch.setenv(DB_PATH_ENV_VAR, "/nonexistent/db.sqlite")
+
+        assert _active_route() == (CONFIG_ENV_VAR, "/nonexistent/engrava.yaml")
+
+
+def _marked(
+    route: _ActiveRoute | None,
+    cause: BaseException,
+    database_path: str | None = None,
+) -> _StartupResolutionError:
+    """Build a ``_StartupResolutionError`` chained from ``cause``, as ``lifespan`` raises it.
+
+    Args:
+        route: What ``_active_route()`` reported when ``resolve_store`` failed.
+        cause: The underlying failure ``resolve_store`` actually raised.
+        database_path: What ``_known_database_path(cause)`` would have reported.
+
+    Returns:
+        The marker exception, with ``__cause__`` set to ``cause``.
+
+    """
+    marker = _StartupResolutionError(route, database_path)
+    marker.__cause__ = cause
+    return marker
+
+
+class TestStartupResolutionError:
+    """``_StartupResolutionError`` is a marker: its value is its route and its cause."""
+
+    def test_carries_the_route_and_the_cause(self) -> None:
+        cause = sqlite3.OperationalError("unable to open database file")
+        route = _ActiveRoute(DB_PATH_ENV_VAR, "/nonexistent/dir/x.db")
+
+        marker = _marked(route, cause)
+
+        assert marker.route == route
+        assert marker.__cause__ is cause
+
+    def test_carries_no_route_for_a_store_resolution_error(self) -> None:
+        cause = StoreResolutionError("No engrava store configured.")
+
+        marker = _marked(None, cause)
+
+        assert marker.route is None
+        assert marker.__cause__ is cause
+
+
+class TestDescribeResolutionFailure:
+    """``_describe_resolution_failure`` builds the one-line startup summary.
+
+    Recognises only ``_StartupResolutionError`` -- never ``StoreResolutionError``,
+    ``ConfigError`` or ``sqlite3.OperationalError`` directly -- so these tests
+    always wrap the cause in ``_marked(...)`` first, the way ``lifespan`` does,
+    rather than passing the raw cause. A raw cause is covered separately
+    (``TestProvenanceNotType``) to pin that it is *not* recognised unmarked.
+    Every case also wraps in nested ``BaseExceptionGroup`` instances, the way
+    a real lifespan failure always arrives (``anyio`` wraps once per
+    task-group boundary crossed) -- a test against a bare exception would not
+    catch a regression in the unwrapping itself.
+    """
+
+    def test_store_resolution_error_is_echoed(self) -> None:
+        exc = StoreResolutionError(
+            f"No engrava store configured. Set {CONFIG_ENV_VAR} to an engrava.yaml "
+            f"path or {DB_PATH_ENV_VAR} to a SQLite database path."
+        )
+        marker = _marked(None, exc)
+        wrapped = BaseExceptionGroup("outer", [BaseExceptionGroup("inner", [marker])])
+
+        summary = _describe_resolution_failure(wrapped)
+
+        assert summary is not None
+        assert summary.startswith("engrava-mcp: ")
+        assert CONFIG_ENV_VAR in summary
+        assert DB_PATH_ENV_VAR in summary
+
+    def test_db_path_sqlite_error_default_hides_the_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        bad_path = f"/{_SECRET_MARKER}/x.db"
+        route = _ActiveRoute(DB_PATH_ENV_VAR, bad_path)
+        marker = _marked(route, sqlite3.OperationalError("unable to open database file"))
+
+        summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+
+        assert summary is not None
+        assert DB_PATH_ENV_VAR in summary
+        assert "unable to open database file" in summary
+        assert "parent directory" in summary.lower()
+        assert DEBUG_ENV_VAR in summary
+        assert _SECRET_MARKER not in summary
+        assert bad_path not in summary
+
+    def test_db_path_sqlite_error_debug_reveals_the_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        bad_path = f"/{_SECRET_MARKER}/x.db"
+        route = _ActiveRoute(DB_PATH_ENV_VAR, bad_path)
+        marker = _marked(route, sqlite3.OperationalError("unable to open database file"))
+
+        summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+
+        assert summary is not None
+        assert bad_path in summary
+        assert _SECRET_MARKER in summary
+
+    def test_config_error_default_is_fixed_generic_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Not just path-free: engrava's own ConfigError text is withheld
+        # entirely by default, since many of its raise sites echo a value
+        # straight from the yaml, not only a path (see TestConfigErrorSecrets).
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        route = _ActiveRoute(CONFIG_ENV_VAR, f"/{_SECRET_MARKER}/engrava.yaml")
+        marker = _marked(route, ConfigError(f"Config file not found: {route.value}"))
+
+        summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+
+        assert summary is not None
+        assert summary == (
+            f"engrava-mcp: cannot load the configuration named by {CONFIG_ENV_VAR}: "
+            "the file is not a valid engrava configuration. "
+            f"Set {DEBUG_ENV_VAR}=1 to print the reason, the path and the traceback."
+        )
+        assert _SECRET_MARKER not in summary
+
+    def test_config_error_debug_reveals_the_reason_and_the_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        route = _ActiveRoute(CONFIG_ENV_VAR, f"/{_SECRET_MARKER}/engrava.yaml")
+        marker = _marked(route, ConfigError("'database.path' is required"))
+
+        summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+
+        assert summary is not None
+        assert "'database.path' is required" in summary
+        assert route.value in summary
+        assert _SECRET_MARKER in summary
+
+    def test_more_than_one_concurrent_failure_returns_none(self) -> None:
+        group = BaseExceptionGroup("g", [ValueError("a"), TypeError("b")])
+
+        assert _describe_resolution_failure(group) is None
+
+    def test_nested_multi_leaf_group_also_returns_none(self) -> None:
+        # A sub-group nested one level down that itself holds more than one
+        # leaf must stop the whole walk, not just a multi-leaf group at the
+        # top level.
+        inner = BaseExceptionGroup("inner", [ValueError("a"), TypeError("b")])
+        outer = BaseExceptionGroup("outer", [inner, RuntimeError("c")])
+
+        assert _describe_resolution_failure(outer) is None
+
+    def test_unrecognised_exception_type_returns_none(self) -> None:
+        group = BaseExceptionGroup("g", [RuntimeError("something else entirely")])
+
+        assert _describe_resolution_failure(group) is None
+
+    def test_an_unwrapped_marker_is_also_recognised(self) -> None:
+        # Defensive: a recognised marker is described even if it is not, in
+        # fact, wrapped in any BaseExceptionGroup at all.
+        marker = _marked(None, StoreResolutionError("No engrava store configured."))
+
+        assert _describe_resolution_failure(marker) is not None
+
+    def test_marker_with_no_route_and_an_unexpected_cause_returns_none(self) -> None:
+        # Defensive: _active_route() returning None means neither variable
+        # was set, which lifespan can only have reached via StoreResolutionError
+        # (see test_carries_no_route_for_a_store_resolution_error) -- a marker
+        # combining no route with a different cause should not be reachable in
+        # practice, but must not be guessed at if it ever is.
+        marker = _marked(None, ConfigError("'database.path' is required"))
+
+        assert _describe_resolution_failure(marker) is None
+
+    def test_marker_with_a_route_and_a_non_exception_basexception_returns_none(self) -> None:
+        # Defensive: lifespan's except clause catches Exception, never
+        # BaseException, so a marker chained from something that is not an
+        # Exception at all (GeneratorExit, here) should not be reachable in
+        # practice -- but must not be guessed at if it is.
+        route = _ActiveRoute(DB_PATH_ENV_VAR, "/nonexistent/dir/x.db")
+        marker = _marked(route, GeneratorExit())
+
+        assert _describe_resolution_failure(marker) is None
+
+
+class TestProvenanceNotType:
+    """``_describe_resolution_failure`` recognises the marker, never the cause's own type.
+
+    The same three exception types ``resolve_store`` can raise are also
+    reachable from elsewhere (a tool call, the shutdown close) -- an
+    ``sqlite3.OperationalError`` there is not a misconfigured deployment and
+    must not be summarised as one. Only ``lifespan``'s own wrapper around its
+    one call to ``resolve_store`` marks a failure as ``_StartupResolutionError``
+    (see server.py), so a raw, unmarked instance of any of the three types --
+    wherever it came from -- must be reported as unrecognised.
+    """
+
+    def test_raw_sqlite_operational_error_is_not_recognised(self) -> None:
+        group = BaseExceptionGroup("g", [sqlite3.OperationalError("unable to open database file")])
+
+        assert _describe_resolution_failure(group) is None
+
+    def test_raw_config_error_is_not_recognised(self) -> None:
+        group = BaseExceptionGroup("g", [ConfigError("'database.path' is required")])
+
+        assert _describe_resolution_failure(group) is None
+
+    def test_raw_store_resolution_error_is_not_recognised(self) -> None:
+        group = BaseExceptionGroup("g", [StoreResolutionError("No engrava store configured.")])
+
+        assert _describe_resolution_failure(group) is None
+
+
+class TestConfigErrorSecrets:
+    """A secret in the yaml never reaches stderr by default, in every shape it can take.
+
+    engrava's ``ConfigError`` carries only a free-text message, and several of
+    its raise sites echo a value straight from the yaml -- not only a path:
+    a YAML syntax error quotes the offending line, a bad scalar document
+    echoes the whole file, and a bad enum value (``extensions.vector.backend``)
+    names itself. Each is produced here by engrava's own ``load_config``
+    against a real file carrying the marker, not a hand-built ``ConfigError``,
+    so a change to engrava's own wording cannot make this test pass for the
+    wrong reason.
+    """
+
+    @staticmethod
+    def _config_error_from(tmp_path: Path, content: str) -> ConfigError:
+        config_path = tmp_path / "engrava.yaml"
+        config_path.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigError) as excinfo:
+            load_config(str(config_path))
+        return excinfo.value
+
+    def test_scalar_document_marker_absent_by_default_present_with_debug(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        cause = self._config_error_from(tmp_path, f"{_SECRET_MARKER}\n")
+        assert _SECRET_MARKER in str(cause)  # the raw cause really does carry it
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(tmp_path / "engrava.yaml"))
+        marker = _marked(route, cause)
+
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        default_summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+        assert default_summary is not None
+        assert _SECRET_MARKER not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+        assert debug_summary is not None
+        assert _SECRET_MARKER in debug_summary
+
+    def test_yaml_syntax_error_marker_absent_by_default_present_with_debug(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        cause = self._config_error_from(tmp_path, f"database:\n  path: [{_SECRET_MARKER}\n")
+        assert _SECRET_MARKER in str(cause)
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(tmp_path / "engrava.yaml"))
+        marker = _marked(route, cause)
+
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        default_summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+        assert default_summary is not None
+        assert _SECRET_MARKER not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+        assert debug_summary is not None
+        assert _SECRET_MARKER in debug_summary
+
+    def test_bad_enum_value_marker_absent_by_default_present_with_debug(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        cause = self._config_error_from(
+            tmp_path,
+            "database:\n"
+            f"  path: {tmp_path / 'store.sqlite'}\n"
+            "extensions:\n"
+            "  vector:\n"
+            f"    backend: {_SECRET_MARKER}\n",
+        )
+        assert _SECRET_MARKER in str(cause)
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(tmp_path / "engrava.yaml"))
+        marker = _marked(route, cause)
+
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        default_summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+        assert default_summary is not None
+        assert _SECRET_MARKER not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(BaseExceptionGroup("g", [marker]))
+        assert debug_summary is not None
+        assert _SECRET_MARKER in debug_summary
+
+
+class TestAnyFailureIsSummarised:
+    """Every ``resolve_store`` failure is summarised, not only the three best-understood types.
+
+    Each case drives a real ``resolve_store()`` call to get the real
+    exception engrava (or, for the last case, a monkeypatched callee) really
+    raises, marks it exactly as ``lifespan`` does -- including reading back
+    whatever :func:`_known_database_path` reports -- and checks the summary
+    both without and with :data:`DEBUG_ENV_VAR`.
+    """
+
+    async def test_directory_as_config_path_is_path_free_by_default_complete_with_debug(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        config_dir = tmp_path / _SECRET_MARKER / "engrava.yaml"
+        config_dir.mkdir(parents=True)
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_dir))
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(IsADirectoryError) as excinfo:
+            await resolve_store()
+        cause = excinfo.value
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(config_dir))
+        marker = _marked(route, cause, _known_database_path(cause))
+
+        default_summary = _describe_resolution_failure(marker)
+        assert default_summary is not None
+        assert "Is a directory" in default_summary
+        assert _SECRET_MARKER not in default_summary
+        assert str(config_dir) not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert str(config_dir) in debug_summary
+        assert _SECRET_MARKER in debug_summary
+
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root bypasses file permissions, so the read would not fail",
+    )
+    async def test_unreadable_config_file_is_path_free_by_default_complete_with_debug(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        secret_dir = tmp_path / _SECRET_MARKER
+        secret_dir.mkdir()
+        config_path = secret_dir / "engrava.yaml"
+        config_path.write_text("database:\n  path: /nonexistent/x.db\n", encoding="utf-8")
+        config_path.chmod(0o000)
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        try:
+            with pytest.raises(PermissionError) as excinfo:
+                await resolve_store()
+        finally:
+            config_path.chmod(0o644)
+        cause = excinfo.value
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(config_path))
+        marker = _marked(route, cause, _known_database_path(cause))
+
+        default_summary = _describe_resolution_failure(marker)
+        assert default_summary is not None
+        assert "Permission denied" in default_summary
+        assert _SECRET_MARKER not in default_summary
+        assert str(config_path) not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert str(config_path) in debug_summary
+        assert _SECRET_MARKER in debug_summary
+
+    async def test_unexpected_exception_type_is_path_free_by_default_complete_with_debug(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        class _UnexpectedError(RuntimeError):
+            """Stands in for a failure type this module has no specific handling for."""
+
+        secret_path = str(tmp_path / _SECRET_MARKER / "engrava.yaml")
+
+        def _raise_unexpected(path: str) -> ConfigError:  # matches load_config's signature
+            msg = "something went wrong reading the config, with secret detail"
+            raise _UnexpectedError(msg)
+
+        monkeypatch.setattr(config, "load_config", _raise_unexpected)
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, secret_path)
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(_UnexpectedError) as excinfo:
+            await resolve_store()
+        cause = excinfo.value
+        route = _ActiveRoute(CONFIG_ENV_VAR, secret_path)
+        marker = _marked(route, cause, _known_database_path(cause))
+
+        default_summary = _describe_resolution_failure(marker)
+        assert default_summary is not None
+        assert "_UnexpectedError" in default_summary
+        assert "something went wrong" not in default_summary
+        assert _SECRET_MARKER not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert "something went wrong" in debug_summary
+        assert _SECRET_MARKER in debug_summary
+
+
+class TestConfigRouteBothPathsRevealed:
+    """With debug on, a CONFIG-route failure after the yaml loads names both paths.
+
+    ``resolve_store`` reads ``database.path`` out of the yaml before
+    ``SqliteEngravaCore.from_config`` tries (and, here, fails) to open it --
+    so once the yaml has loaded, the config file's own path and the database
+    path inside it can differ, and both are worth showing.
+    """
+
+    async def test_database_path_under_missing_directory(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        config_marker = f"{_SECRET_MARKER}cfg"
+        db_marker = f"{_SECRET_MARKER}db"
+        config_dir = tmp_path / config_marker
+        config_dir.mkdir()
+        config_path = config_dir / "engrava.yaml"
+        db_path = tmp_path / db_marker / "missing" / "x.db"
+        config_path.write_text(f"database:\n  path: {db_path}\n", encoding="utf-8")
+
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
+            await resolve_store()
+        cause = excinfo.value
+        known_db_path = _known_database_path(cause)
+        assert known_db_path == str(db_path)  # resolve_store really did attach it
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(config_path))
+        marker = _marked(route, cause, known_db_path)
+
+        default_summary = _describe_resolution_failure(marker)
+        assert default_summary is not None
+        assert str(config_path) not in default_summary
+        assert str(db_path) not in default_summary
+        assert config_marker not in default_summary
+        assert db_marker not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert str(config_path) in debug_summary
+        assert str(db_path) in debug_summary
+
+    async def test_config_error_from_an_unimportable_hooks_class_also_knows_the_database_path(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # ConfigError is not only raised while the yaml itself loads:
+        # SqliteEngravaCore.from_config raises it again later, while
+        # importing a dotted hooks_class -- by then resolve_store's own
+        # load_config call has already succeeded, so database_path is known
+        # here too, not only for sqlite3.OperationalError.
+        config_marker = f"{_SECRET_MARKER}cfg"
+        db_marker = f"{_SECRET_MARKER}db"
+        config_dir = tmp_path / config_marker
+        config_dir.mkdir()
+        config_path = config_dir / "engrava.yaml"
+        db_dir = tmp_path / db_marker
+        db_dir.mkdir()
+        db_path = db_dir / "x.db"  # the directory exists, so the open itself succeeds
+        config_path.write_text(
+            f"database:\n  path: {db_path}\nhooks:\n  class: not.a.real.module.ClassName\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(ConfigError) as excinfo:
+            await resolve_store()
+        cause = excinfo.value
+        known_db_path = _known_database_path(cause)
+        assert known_db_path == str(db_path)  # known, not None, for this ConfigError
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(config_path))
+        marker = _marked(route, cause, known_db_path)
+
+        default_summary = _describe_resolution_failure(marker)
+        assert default_summary is not None
+        assert str(db_path) not in default_summary
+        assert db_marker not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert str(config_path) in debug_summary
+        assert str(db_path) in debug_summary

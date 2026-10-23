@@ -36,6 +36,7 @@ import contextlib
 import importlib.metadata
 import logging
 import os
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -43,7 +44,15 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import aiosqlite
 import anyio
-from engrava import ConnectionQuarantinedError, SearchConfig, SqliteEngravaCore, load_config
+from engrava import (
+    ConfigError,
+    ConnectionQuarantinedError,
+    SearchConfig,
+    SqliteEngravaCore,
+    load_config,
+)
+
+from engrava_mcp.provider import DEBUG_ENV_VAR, _debug_enabled
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -239,11 +248,46 @@ class ResolvedStore:
             return False
 
 
+class _ActiveRoute(NamedTuple):
+    """Which environment variable supplies :func:`resolve_store`'s store, and its value.
+
+    Attributes:
+        variable: :data:`CONFIG_ENV_VAR` or :data:`DB_PATH_ENV_VAR` --
+            whichever :func:`resolve_store` would honour right now.
+        value: The value read from that variable.
+
+    """
+
+    variable: str
+    value: str
+
+
+def _active_route() -> _ActiveRoute | None:
+    """Report which environment variable :func:`resolve_store` would honour, and its value.
+
+    The single source of truth for the :data:`CONFIG_ENV_VAR`-before-
+    :data:`DB_PATH_ENV_VAR` priority: :func:`resolve_store` itself calls this
+    rather than re-reading the two variables independently, so the priority
+    can never drift between the two.
+
+    Returns:
+        The active variable and its value, or ``None`` when neither is set.
+
+    """
+    config_path = os.environ.get(CONFIG_ENV_VAR)
+    if config_path:
+        return _ActiveRoute(CONFIG_ENV_VAR, config_path)
+    db_path = os.environ.get(DB_PATH_ENV_VAR)
+    if db_path:
+        return _ActiveRoute(DB_PATH_ENV_VAR, db_path)
+    return None
+
+
 async def resolve_store() -> ResolvedStore:
     """Resolve a store from the environment.
 
     Resolution honours :data:`CONFIG_ENV_VAR` first, then
-    :data:`DB_PATH_ENV_VAR`.
+    :data:`DB_PATH_ENV_VAR` (:func:`_active_route`).
 
     Logs two ``INFO`` records on the ``engrava_mcp`` logger for whichever route
     is taken: one immediately after the route is chosen, naming only the
@@ -263,14 +307,24 @@ async def resolve_store() -> ResolvedStore:
         ConfigError: If the configured ``engrava.yaml`` is invalid.
 
     """
-    config_path = os.environ.get(CONFIG_ENV_VAR)
-    if config_path:
+    route = _active_route()
+    if route is not None and route.variable == CONFIG_ENV_VAR:
+        config_path = route.value
         start = monotonic()
         logger.info("opening the store from %s", CONFIG_ENV_VAR)
         config = load_config(config_path)
         if config.embeddings is None or config.embeddings.provider is None:
             _warn_softly(_NO_PROVIDER_WARNING)
-        store = await SqliteEngravaCore.from_config(config_path)
+        try:
+            store = await SqliteEngravaCore.from_config(config_path)
+        except Exception as exc:
+            # Recorded here, on the exception instance itself, because this
+            # function must keep raising its caller's own exception type
+            # unchanged (see _describe_resolution_failure's isinstance
+            # dispatch) -- an attribute is the only place left to carry the
+            # extra context. See _attach_known_database_path.
+            _attach_known_database_path(exc, str(config.database_path))
+            raise
         logger.info("store ready in %.2f s", monotonic() - start)
 
         async def _closer() -> bool:
@@ -310,8 +364,8 @@ async def resolve_store() -> ResolvedStore:
 
         return ResolvedStore(store=store, _closer=_closer)
 
-    db_path = os.environ.get(DB_PATH_ENV_VAR)
-    if db_path:
+    if route is not None and route.variable == DB_PATH_ENV_VAR:
+        db_path = route.value
         start = monotonic()
         logger.info("opening the store from %s", DB_PATH_ENV_VAR)
         resolved = await _resolve_from_db_path(db_path)
@@ -324,6 +378,373 @@ async def resolve_store() -> ResolvedStore:
         f"{DB_PATH_ENV_VAR} to a SQLite database path."
     )
     raise StoreResolutionError(msg)
+
+
+#: Attribute name used by :func:`_attach_known_database_path` /
+#: :func:`_known_database_path` to carry the ``database.path`` a
+#: :data:`CONFIG_ENV_VAR` resolution had already read from the yaml, across
+#: whatever exception :meth:`SqliteEngravaCore.from_config` then raises.
+_KNOWN_DATABASE_PATH_ATTR = "_engrava_mcp_known_database_path"
+
+
+def _attach_known_database_path(exc: Exception, database_path: str) -> None:
+    """Record a database path already read from the yaml, on the exception itself.
+
+    :func:`resolve_store` must keep raising whatever type its own callees
+    raise, unchanged -- that is the only thing :func:`_describe_resolution_failure`
+    can still ``isinstance``-check once ``lifespan`` has marked the failure
+    (see :class:`_StartupResolutionError`) -- so the exception instance is
+    the one place left to carry this extra context forward.
+
+    Args:
+        exc: The exception :meth:`SqliteEngravaCore.from_config` raised.
+        database_path: The ``database.path`` :func:`resolve_store` had
+            already read from the yaml before that call failed.
+
+    """
+    setattr(exc, _KNOWN_DATABASE_PATH_ATTR, database_path)
+
+
+def _known_database_path(exc: BaseException) -> str | None:
+    """Read back what :func:`_attach_known_database_path` recorded, if anything.
+
+    Args:
+        exc: The exception to inspect.
+
+    Returns:
+        The database path, or ``None`` if none was attached.
+
+    """
+    value = getattr(exc, _KNOWN_DATABASE_PATH_ATTR, None)
+    return value if isinstance(value, str) else None
+
+
+class _StartupResolutionError(Exception):
+    """Marks a failure of :func:`resolve_store`'s own call, by provenance, not type.
+
+    Raised only by ``lifespan``'s wrapper around its one call to
+    :func:`resolve_store` (see ``build_server`` in ``server.py``), chained
+    ``from`` whatever :func:`resolve_store` actually raised -- any
+    :class:`Exception`, not only the three best-understood cases
+    (:class:`StoreResolutionError`, :class:`~engrava.ConfigError`,
+    :class:`sqlite3.OperationalError`); a bare :class:`Exception` catch,
+    never :class:`BaseException`, so cancellation and
+    :class:`KeyboardInterrupt` pass through unmarked. ``main`` recognises
+    only this type when deciding whether to summarise a startup failure into
+    one line (:func:`_describe_resolution_failure`) -- never the underlying
+    type directly -- so the same underlying type raised anywhere else (a
+    tool call, a shutdown close) keeps its own full traceback instead of
+    being mistaken for a misconfigured deployment.
+
+    Attributes:
+        route: Which variable was active, and its value, when
+            :func:`resolve_store` failed -- captured here, at the point of
+            failure, rather than re-derived later from the environment, which
+            could have changed by the time a caller gets around to asking.
+            ``None`` when neither variable was set (the
+            :class:`StoreResolutionError` case).
+        database_path: The ``database.path`` :func:`resolve_store` had
+            already read from a :data:`CONFIG_ENV_VAR` yaml before failing
+            later, on :meth:`SqliteEngravaCore.from_config` -- see
+            :func:`_known_database_path`. ``None`` whenever that has not
+            happened: the :data:`DB_PATH_ENV_VAR` route (there is no yaml to
+            read), or a :data:`CONFIG_ENV_VAR` failure before the yaml itself
+            was read.
+
+    """
+
+    def __init__(self, route: _ActiveRoute | None, database_path: str | None) -> None:
+        self.route = route
+        self.database_path = database_path
+        super().__init__("engrava-mcp: store resolution failed")
+
+
+#: The client-facing stand-in for engrava's own :class:`~engrava.ConfigError`
+#: text by default: that text is free-form and many of its raise sites echo
+#: a value straight from the yaml -- not only a path: a YAML syntax error
+#: quotes the offending line, a bad scalar document echoes the whole file,
+#: and a bad enum value (e.g. ``extensions.vector.backend``) names itself.
+#: Each is exactly the secret risk :func:`resolve_store`'s own startup
+#: logging already guards. :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` opts
+#: into the real text instead of this stand-in.
+_CONFIG_INVALID_MESSAGE = "the file is not a valid engrava configuration"
+
+#: Debug-opt-in hint for a failure whose reason is already shown by default
+#: (:class:`sqlite3.OperationalError`'s own text never carries a path).
+_DEBUG_HINT_PATH_ONLY = f" Set {DEBUG_ENV_VAR}=1 to print the path and the traceback."
+
+#: Debug-opt-in hint for a failure whose reason is itself withheld by default
+#: (:class:`~engrava.ConfigError`'s own text can carry a value).
+_DEBUG_HINT_REASON_AND_PATH = (
+    f" Set {DEBUG_ENV_VAR}=1 to print the reason, the path and the traceback."
+)
+
+
+def _single_leaf_exception(exc: BaseException) -> BaseException | None:
+    """Return the sole leaf exception nested in ``exc``, or ``None`` if there is not exactly one.
+
+    A lifespan failure always arrives wrapped in at least one
+    :class:`BaseExceptionGroup` -- the MCP SDK's stdio transport runs the
+    lifespan inside an ``anyio`` task group, and a task group that sees one
+    failure still reports it as a group of one. Recurses through every
+    level of nesting and returns the single exception at the bottom, so a
+    caller can describe the real cause rather than the wrapper. Returns
+    ``None``, rather than guessing, when any level holds more than one
+    exception -- a concurrent failure is not this function's to collapse
+    into one line.
+
+    Args:
+        exc: The exception to unwrap.
+
+    Returns:
+        The one leaf exception, or ``None``.
+
+    """
+    if not isinstance(exc, BaseExceptionGroup):
+        return exc
+    leaves: list[BaseException] = []
+    for sub in exc.exceptions:
+        leaf = _single_leaf_exception(sub)
+        if leaf is None:
+            return None
+        leaves.append(leaf)
+    return leaves[0] if len(leaves) == 1 else None
+
+
+def _path_labels(route: _ActiveRoute, database_path: str | None) -> str:
+    """Build the labelled, debug-only path text for a failure summary.
+
+    For :data:`DB_PATH_ENV_VAR` there is only ever the one path. For
+    :data:`CONFIG_ENV_VAR`, :func:`resolve_store` may have read as far as
+    ``database.path`` inside the yaml before failing later, on
+    :meth:`SqliteEngravaCore.from_config`; when it has, both paths are shown,
+    labelled, since they can differ (see :func:`_known_database_path`).
+
+    Args:
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: The database path read from the yaml, if known (see
+            :class:`_StartupResolutionError`).
+
+    Returns:
+        The labelled path text, always starting with a leading space.
+
+    """
+    if route.variable == DB_PATH_ENV_VAR:
+        return f" Path: {route.value}."
+    text = f" Config path: {route.value}."
+    if database_path is not None:
+        text += f" Database path: {database_path}."
+    return text
+
+
+def _describe_config_error(
+    cause: ConfigError, route: _ActiveRoute, database_path: str | None, *, reveal: bool
+) -> str:
+    """Build the one-line summary for a ``ConfigError`` raised by ``resolve_store``.
+
+    engrava's own message is withheld by default (:data:`_CONFIG_INVALID_MESSAGE`'s
+    own docstring explains why) and echoed verbatim, with the path(s)
+    appended, once :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Args:
+        cause: The caught configuration failure.
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: Forwarded to :func:`_path_labels`. Known (not
+            ``None``) whenever :func:`resolve_store`'s own initial
+            ``load_config`` call succeeded -- ``SqliteEngravaCore.from_config``
+            also raises ``ConfigError`` later, while importing a dotted
+            ``hooks_class`` or resolving an embedding provider, and by then
+            the path has already been read.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The one-line message.
+
+    """
+    opener = f"engrava-mcp: cannot load the configuration named by {route.variable}: "
+    if not reveal:
+        return f"{opener}{_CONFIG_INVALID_MESSAGE}.{_DEBUG_HINT_REASON_AND_PATH}"
+    return f"{opener}{_CONFIG_INVALID_MESSAGE}. {cause}{_path_labels(route, database_path)}"
+
+
+def _describe_operational_error(
+    cause: sqlite3.OperationalError, route: _ActiveRoute, database_path: str | None, *, reveal: bool
+) -> str:
+    """Build the one-line summary for a ``sqlite3.OperationalError`` raised by ``resolve_store``.
+
+    Args:
+        cause: The caught database-open failure. Its own text is always safe
+            to echo: verified empirically, none of SQLite's own messages for
+            a database file that cannot be opened embed the path.
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: Forwarded to :func:`_path_labels`.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The one-line message.
+
+    """
+    reason = str(cause)
+    opener = (
+        f"cannot open the database named by {DB_PATH_ENV_VAR}"
+        if route.variable == DB_PATH_ENV_VAR
+        else f"cannot open the database configured by {CONFIG_ENV_VAR}"
+    )
+    advice = (
+        " The parent directory must exist and be writable."
+        if reason == "unable to open database file"
+        else ""
+    )
+    path_note = _path_labels(route, database_path) if reveal else ""
+    hint = "" if reveal else _DEBUG_HINT_PATH_ONLY
+    return f"engrava-mcp: {opener}: {reason}.{advice}{path_note}{hint}"
+
+
+def _describe_os_error(
+    cause: OSError, route: _ActiveRoute, database_path: str | None, *, reveal: bool
+) -> str:
+    """Build the one-line summary for an ``OSError`` raised by ``resolve_store``.
+
+    Covers ``IsADirectoryError``, ``PermissionError`` and the rest of the
+    ``OSError`` family, from reading the configuration file or opening the
+    database. By default only ``strerror`` is shown (for example "Is a
+    directory", "Permission denied") -- never ``filename``, which is exactly
+    the path this function must not leak unasked.
+
+    Args:
+        cause: The caught OS-level failure.
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: Forwarded to :func:`_path_labels`.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The one-line message.
+
+    """
+    opener = f"engrava-mcp: cannot open the store named by {route.variable}: "
+    if not reveal:
+        reason = cause.strerror or type(cause).__name__
+        return f"{opener}{reason}.{_DEBUG_HINT_REASON_AND_PATH}"
+    return f"{opener}{cause}{_path_labels(route, database_path)}"
+
+
+def _describe_unexpected_error(
+    cause: Exception, route: _ActiveRoute, database_path: str | None, *, reveal: bool
+) -> str:
+    """Build the one-line summary for a ``resolve_store`` failure of an unrecognised type.
+
+    Names only the failing type by default -- never the exception's own
+    text, which could say anything, including a path or a configured value.
+
+    Args:
+        cause: The caught failure, of a type this module has no specific
+            handling for.
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: Forwarded to :func:`_path_labels`.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The one-line message.
+
+    """
+    opener = (
+        f"engrava-mcp: could not open the store named by {route.variable} ({type(cause).__name__})"
+    )
+    if not reveal:
+        return f"{opener}.{_DEBUG_HINT_REASON_AND_PATH}"
+    return f"{opener}: {cause}{_path_labels(route, database_path)}"
+
+
+# PLR0911 (too many returns) is waived here, and for the same reason
+# errors.py's _tool_errors waives mccabe complexity: this is a flat
+# translation table from cause type to message, not branching logic -- each
+# early return is a distinct, independently testable case, and collapsing
+# them into one assignment-then-return would not reduce what the function
+# actually does, only how it is laid out.
+def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: PLR0911
+    """Build a one-line, actionable summary for ``resolve_store``'s own failure.
+
+    Recognises only :class:`_StartupResolutionError` -- never any of
+    :func:`resolve_store`'s own exception types directly -- so a failure of
+    one of those types arising from anywhere other than ``lifespan``'s own
+    call to :func:`resolve_store` (a tool call, a shutdown close) is never
+    mistaken for a misconfigured deployment; see
+    :class:`_StartupResolutionError`'s own docstring for why that
+    distinction is the point. More than one concurrent failure is reported
+    as ``None`` so the caller lets it propagate with its full traceback
+    rather than risk an incomplete or misleading summary -- whether the
+    concurrency is at the top level (:func:`_single_leaf_exception` applied
+    to ``exc`` itself) or inside :func:`resolve_store`'s own call (the same
+    function applied again to the marker's ``__cause__``, since a callee
+    such as :meth:`SqliteEngravaCore.from_config` can run its own task group
+    and raise its own multi-leaf group).
+
+    Every cause gets *some* one-line summary by default -- what differs is
+    how much of the cause itself is safe to say without
+    :data:`~engrava_mcp.provider.DEBUG_ENV_VAR`, since a traceback, a path,
+    or a configured value can all carry a secret:
+
+    - :class:`StoreResolutionError`: its own text, already path-free and
+      already naming both variables.
+    - :class:`~engrava.ConfigError`: a fixed, generic line
+      (:data:`_CONFIG_INVALID_MESSAGE`'s own docstring explains why its own
+      text is withheld).
+    - :class:`sqlite3.OperationalError`: its own text, verified never to
+      carry a path.
+    - :class:`OSError`: ``strerror`` only (for example "Is a directory"),
+      never ``filename``.
+    - Anything else: only the exception's class name.
+
+    With debug on, the full reason, the path(s) :func:`_path_labels` can
+    name, and (separately, by the caller) the traceback, all follow.
+
+    Args:
+        exc: The exception caught at the top of the process -- typically a
+            ``BaseExceptionGroup`` nesting the real cause (see
+            :func:`_single_leaf_exception`).
+
+    Returns:
+        The one-line message, or ``None``.
+
+    """
+    leaf = _single_leaf_exception(exc)
+    if not isinstance(leaf, _StartupResolutionError):
+        return None
+
+    cause = leaf.__cause__
+    if cause is not None:
+        # resolve_store's own callees can raise a concurrent failure of their
+        # own (an anyio task group inside SqliteEngravaCore.from_config, for
+        # example) -- unwrap it exactly as the top-level BaseExceptionGroup
+        # already is, so a single real cause is described and a genuinely
+        # concurrent one is not collapsed into one misleading line (it would
+        # otherwise reach the "anything else" branch below, naming only
+        # "ExceptionGroup" and nothing about either real failure).
+        cause = _single_leaf_exception(cause)
+    if cause is None:
+        return None
+
+    if isinstance(cause, StoreResolutionError):
+        # Already path-free and already names both variables.
+        return f"engrava-mcp: {cause}"
+
+    route = leaf.route
+    if route is None:
+        # Neither variable was set when resolve_store failed, so none of the
+        # branches below could have been the cause.
+        return None
+
+    reveal = _debug_enabled()
+    database_path = leaf.database_path
+    if isinstance(cause, ConfigError):
+        return _describe_config_error(cause, route, database_path, reveal=reveal)
+    if isinstance(cause, sqlite3.OperationalError):
+        return _describe_operational_error(cause, route, database_path, reveal=reveal)
+    if isinstance(cause, OSError):
+        return _describe_os_error(cause, route, database_path, reveal=reveal)
+    if isinstance(cause, Exception):
+        return _describe_unexpected_error(cause, route, database_path, reveal=reveal)
+    return None
 
 
 class _ExtensionScan(NamedTuple):

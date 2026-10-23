@@ -36,6 +36,7 @@ from tests.inprocess_client import connect_client
 EXPECTED_SERVER_ALL = frozenset(
     {
         "CycleFilterBound",
+        "DEBUG_ENV_VAR",
         "DEFAULT_EDGE_LIST_LIMIT",
         "DEFAULT_EDGE_WEIGHT",
         "DEFAULT_LIST_LIMIT",
@@ -87,6 +88,7 @@ EXPECTED_SERVER_ALL = frozenset(
         "_busy_guard",
         "_check_bound",
         "_check_prompt_bound",
+        "_debug_enabled",
         "_filter_criteria",
         "_find_related_prompt",
         "_forced_exit_is_warranted",

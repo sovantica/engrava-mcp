@@ -116,6 +116,8 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+import sys
+import traceback
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -123,7 +125,14 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 
 from engrava_mcp._compat import warn_if_engrava_out_of_range
-from engrava_mcp.config import ResolvedStore, resolve_store
+from engrava_mcp.config import (
+    ResolvedStore,
+    _active_route,
+    _describe_resolution_failure,
+    _known_database_path,
+    _StartupResolutionError,
+    resolve_store,
+)
 from engrava_mcp.constants import (
     _CYCLE_ORDERING_NOTE,
     DEFAULT_EDGE_LIST_LIMIT,
@@ -178,9 +187,11 @@ from engrava_mcp.prompts import (
     register_prompts,
 )
 from engrava_mcp.provider import (
+    DEBUG_ENV_VAR,
     READ_ONLY_ENV_VAR,
     READ_ONLY_TRUTHY_VALUES,
     StoreProvider,
+    _debug_enabled,
     _read_only_enabled,
 )
 from engrava_mcp.read_only import ReadOnlyStore
@@ -222,6 +233,7 @@ if TYPE_CHECKING:
     from engrava_mcp.read_only import ReadOnlyMcpStore
 
 __all__ = [
+    "DEBUG_ENV_VAR",
     "DEFAULT_EDGE_LIST_LIMIT",
     "DEFAULT_EDGE_WEIGHT",
     "DEFAULT_LIST_LIMIT",
@@ -274,6 +286,7 @@ __all__ = [
     "_busy_guard",
     "_check_bound",
     "_check_prompt_bound",
+    "_debug_enabled",
     "_filter_criteria",
     "_find_related_prompt",
     "_forced_exit_is_warranted",
@@ -469,7 +482,25 @@ def build_server() -> MCPServer:
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
-        resolved: ResolvedStore = await resolve_store()
+        try:
+            resolved: ResolvedStore = await resolve_store()
+        except Exception as exc:
+            # Marked here, at the point of failure, by provenance rather than
+            # type: main()'s own summary (_describe_resolution_failure)
+            # recognises only _StartupResolutionError, never any of
+            # resolve_store's own exception types directly, so the same type
+            # raised anywhere else in this lifespan (a tool call, the
+            # shutdown close below) is never mistaken for a misconfigured
+            # deployment. Exception, never BaseException, so cancellation and
+            # KeyboardInterrupt pass through unmarked. See
+            # _StartupResolutionError's own docstring.
+            raise _StartupResolutionError(_active_route(), _known_database_path(exc)) from exc
+        # Logged once the store is actually ready, alongside resolve_store's own
+        # two records (see engrava_mcp.config) -- which name the route but never
+        # a path or a config value, since either can carry a secret. Read-only
+        # mode carries no such risk to log unconditionally: it is a fixed
+        # deployment choice, not anything read from the filesystem.
+        logger.info("read-only mode: %s", "on" if read_only else "off")
         # In read-only mode, reads go through a view that never stages a write —
         # not even the deferred access-count update a plain read would buffer on
         # a store with access tracking on — so read_only_hint=True is true on every
@@ -546,9 +577,41 @@ def main() -> None:
     default).  This is the console-script, the ``python -m engrava_mcp``,
     and the ``python -m engrava_mcp.server`` entry point.  A soft warning is
     emitted first if the installed engrava version is outside the tested range.
+
+    A misconfigured deployment -- neither configuration variable set, an
+    invalid ``engrava.yaml``, a database file that cannot be opened, or any
+    other failure ``resolve_store`` raises -- fails inside ``lifespan``'s own
+    call to ``resolve_store``, which marks that failure (whatever its type)
+    as :class:`~engrava_mcp.config._StartupResolutionError` (see that
+    class's docstring for why by provenance, not type), and reaches here
+    wrapped in a ``BaseExceptionGroup``.
+    :func:`~engrava_mcp.config._describe_resolution_failure` recognises
+    exactly that marker and this function prints its one-line summary to
+    stderr instead of the raw nested traceback, then exits with status 1.
+    Only what is known to be safe is printed by default -- never a path, and
+    never a value a traceback could carry; see that function's own docstring
+    for what each recognised cause contributes. Set :data:`DEBUG_ENV_VAR` to
+    also print the full reason, the path(s), and the traceback. An unmarked
+    failure (``resolve_store``'s own type raised anywhere other than that one
+    call), a bug elsewhere, or more than one concurrent failure, is re-raised
+    unchanged, so an unanticipated failure still shows its full detail
+    rather than being silently flattened into a misleading one-liner.
     """
     warn_if_engrava_out_of_range()
-    build_server().run()
+    try:
+        build_server().run()
+    except BaseException as exc:
+        summary = _describe_resolution_failure(exc)
+        if summary is None:
+            raise
+        # A logger's reach depends on the embedding application's own logging
+        # configuration (see resolve_store's own INFO records); a fatal
+        # startup diagnostic the user must see cannot depend on that, so it
+        # is printed directly rather than logged.
+        print(summary, file=sys.stderr)  # noqa: T201 -- see comment above
+        if _debug_enabled():
+            traceback.print_exception(exc, file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":  # pragma: no cover - module-run guard; covered via `python -m`

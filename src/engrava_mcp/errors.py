@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Literal
 
 from engrava import (
+    ActionStatus,
     ConnectionQuarantinedError,
     DerivedRecordError,
     DuplicateEdgeError,
@@ -18,6 +19,7 @@ from engrava import (
     InvalidFilterPathError,
     InvalidRecencyArgumentError,
     InvalidTransitionError,
+    LifecycleStatus,
     MindQLParseError,
     ReferentialIntegrityError,
     StaleDataError,
@@ -629,6 +631,83 @@ async def _residual_write_guard(
             ) from exc
 
 
+#: Human-readable label for each state-machine entity name
+#: :class:`InvalidTransitionError` carries as ``entity_type``. engrava raises
+#: it with exactly ``"LifecycleStatus"`` or ``"ActionStatus"`` -- verified at
+#: the library's own source: ``engrava.domain.models.thought.evolve``,
+#: ``engrava.domain.models.action.evolve``, and
+#: ``SqliteEngravaCore.restore_thought`` are its only three raise sites, and
+#: all three use one of these two strings. A future release raising it for
+#: some other ``entity_type`` is described generically by
+#: :func:`_invalid_transition_message` rather than guessed at here.
+_TRANSITION_ENTITY_LABELS: dict[str, str] = {
+    "LifecycleStatus": "lifecycle status",
+    "ActionStatus": "action status",
+}
+
+
+def _allowed_transition_values(exc: InvalidTransitionError) -> frozenset[str] | None:
+    """Return the state values reachable from ``exc``'s current state.
+
+    Looks up ``exc.entity_type`` against the two state-machine enums engrava
+    defines and asks the matching member's own ``allowed_transitions()`` --
+    never a hand-written chain, so the answer cannot go stale the way the
+    message this replaces did: it named a chain ("CREATED -> ACTIVE -> DONE
+    -> ARCHIVED, never backwards or skip ahead") that
+    ``LifecycleStatus.allowed_transitions()`` itself contradicts for both
+    ``ACTIVE -> ARCHIVED`` (skips ``DONE``) and ``ARCHIVED -> ACTIVE`` (moves
+    backwards).
+
+    Args:
+        exc: The caught transition failure.
+
+    Returns:
+        The allowed target values (each member's own ``.value``) -- an empty
+        ``frozenset`` when the current state is terminal -- or ``None`` when
+        ``exc.entity_type`` names neither enum, which this function cannot
+        describe without guessing.
+
+    """
+    if exc.entity_type == "LifecycleStatus":
+        current_lifecycle = LifecycleStatus(exc.current_state)
+        return frozenset(target.value for target in current_lifecycle.allowed_transitions())
+    if exc.entity_type == "ActionStatus":
+        current_action = ActionStatus(exc.current_state)
+        return frozenset(target.value for target in current_action.allowed_transitions())
+    return None
+
+
+def _invalid_transition_message(exc: InvalidTransitionError) -> str:
+    """Build the client-facing message for an illegal state-machine transition.
+
+    Names the move in plain terms and, instead of restating a fixed chain,
+    states the targets actually allowed from the caller's current state --
+    so the message can never assert a rule ``allowed_transitions()``
+    contradicts, for any state, and does not go stale if that rule changes.
+    See :func:`_allowed_transition_values` for why the chain this replaces
+    was wrong.
+
+    Args:
+        exc: The caught transition failure.
+
+    Returns:
+        The message to pass to :class:`ToolError`.
+
+    """
+    label = _TRANSITION_ENTITY_LABELS.get(exc.entity_type, "status")
+    msg = (
+        f"Cannot change {label} from {exc.current_state} to {exc.target_state}: "
+        "that transition is not allowed."
+    )
+    allowed = _allowed_transition_values(exc)
+    if allowed:
+        targets = ", ".join(sorted(allowed))
+        msg += f" From {exc.current_state}, the allowed transitions are: {targets}."
+    elif allowed is not None:
+        msg += f" {exc.current_state} is a terminal state: no transition out of it is allowed."
+    return msg
+
+
 # C901 (mccabe complexity), PLR0912 (branch count), and PLR0915 (statement
 # count) are all waived here, and for the same reason: this function is a flat
 # translation table, not branching logic. Its "branches" are one ``except``
@@ -915,17 +994,15 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         raise ToolError(msg) from exc
     except InvalidTransitionError as exc:
         # An illegal lifecycle change on update_thought (the wire status is
-        # coerced to the enum, so the state-machine guard fires). The raw
-        # message names the internal status type; surface the move in plain
-        # user terms instead. The state values are the public lifecycle names
-        # (CREATED/ACTIVE/DONE/ARCHIVED), not internal symbols.
-        msg = (
-            f"Cannot change lifecycle status from {exc.current_state} to "
-            f"{exc.target_state}: that transition is not allowed. The lifecycle "
-            "advances CREATED -> ACTIVE -> DONE -> ARCHIVED and cannot move "
-            "backwards or skip ahead."
-        )
-        raise ToolError(msg) from exc
+        # coerced to the enum, so the state-machine guard fires) -- and,
+        # once a tool exposes one, an illegal action-status change too:
+        # entity_type tells _invalid_transition_message which enum's own
+        # allowed_transitions() to consult. The raw message names the
+        # internal status type; the curated one names the move in plain
+        # user terms and the targets actually allowed, never a fixed chain.
+        # The state values are the public status names (e.g.
+        # CREATED/ACTIVE/DONE/ARCHIVED), not internal symbols.
+        raise ToolError(_invalid_transition_message(exc)) from exc
     except WriteContentionError as exc:
         # Another connection or process holds the database's write lock past
         # SQLite's own busy wait. The library guarantees nothing was written and

@@ -1,9 +1,12 @@
-"""Tests for read-only gating of the MCP write tools.
+"""Tests for read-only gating of the MCP write tools, and the debug switch.
 
 The write tools must not be *registered* when the server is in read-only
 mode, so a read-only deployment never advertises them to clients.  These
 tests build a server under each mode and inspect the registered tool list,
 and exercise the truthy parsing of :data:`READ_ONLY_ENV_VAR` directly.
+:data:`DEBUG_ENV_VAR` (which governs how much detail a startup failure
+prints -- see ``engrava_mcp.config``) shares that same truthy parsing, so its
+own values are swept here too rather than in a second copy.
 """
 
 from __future__ import annotations
@@ -11,7 +14,9 @@ from __future__ import annotations
 import pytest
 
 from engrava_mcp.server import (
+    DEBUG_ENV_VAR,
     READ_ONLY_ENV_VAR,
+    _debug_enabled,
     _read_only_enabled,
     build_server,
 )
@@ -95,3 +100,26 @@ def test_read_only_env_var_is_the_documented_name() -> None:
     # green while silently ignoring the variable in every deployed client
     # configuration that names it. The literal is the contract.
     assert READ_ONLY_ENV_VAR == "ENGRAVA_MCP_READ_ONLY"
+
+
+class TestDebugTruthyParsing:
+    """Tests for :func:`_debug_enabled`, sharing :func:`_read_only_enabled`'s parsing."""
+
+    @pytest.mark.parametrize("value", ["1", "true", "yes", "TRUE", "Yes", " true "])
+    def test_truthy_values_enable_debug(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+        monkeypatch.setenv(DEBUG_ENV_VAR, value)
+        assert _debug_enabled() is True
+
+    @pytest.mark.parametrize("value", ["0", "false", "no", "off", "", "  ", "maybe"])
+    def test_falsy_values_keep_debug_off(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+        monkeypatch.setenv(DEBUG_ENV_VAR, value)
+        assert _debug_enabled() is False
+
+    def test_unset_keeps_debug_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        assert _debug_enabled() is False
+
+
+def test_debug_env_var_is_the_documented_name() -> None:
+    # The literal is the contract -- see test_read_only_env_var_is_the_documented_name.
+    assert DEBUG_ENV_VAR == "ENGRAVA_MCP_DEBUG"

@@ -248,6 +248,7 @@ __all__ = [
     "_EXPLAIN_PREFIX_RE",
     "_FORCED_EXIT_CODE",
     "_FORCED_EXIT_WARNING",
+    "_HTTP_CLIENT_LOGGER_NAMES",
     "_LINK_THOUGHTS_BUSY_MESSAGE",
     "_METADATA_SIZE_PATTERN",
     "_READ_ONLY",
@@ -280,6 +281,7 @@ __all__ = [
     "_metadata_filter",
     "_metadata_path",
     "_query_declares_find",
+    "_quiet_http_client_logging",
     "_read_only_enabled",
     "_reflect_on_topic_prompt",
     "_residual_write_guard",
@@ -411,6 +413,31 @@ def _forced_exit_is_warranted(*, connection_close_hit_its_bound: bool) -> bool:
     return connection_close_hit_its_bound
 
 
+#: Loggers of the HTTP client an embedding provider talks through.  Named
+#: directly: ``httpx`` logs its own request line under the logger named
+#: ``"httpx"``, and ``httpcore`` logs under ``"httpcore"`` and its children
+#: (``"httpcore.connection"``, ``"httpcore.http11"``, ...), which inherit a
+#: level set on the parent name unless they set their own.
+_HTTP_CLIENT_LOGGER_NAMES = ("httpx", "httpcore")
+
+
+def _quiet_http_client_logging() -> None:
+    """Raise the ``httpx`` and ``httpcore`` loggers to ``WARNING``.
+
+    ``httpx`` logs an ``INFO`` line for every request it makes (``HTTP
+    Request: POST <url> ...``), and the MCP SDK's own startup logging sets
+    the root logger to ``INFO``. Left alone, every call to an embedding
+    provider -- one per stored thought with auto-embed on, one per search --
+    would write that line to stderr, and the URL it names can carry a
+    credential in its query string. Setting the level directly on each named
+    logger holds regardless of whether this runs before or after the SDK's
+    own logging setup: a named logger's own level, once set, does not depend
+    on the root logger's.
+    """
+    for name in _HTTP_CLIENT_LOGGER_NAMES:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def build_server() -> MCPServer:
     """Build the engrava MCP server with its tools registered.
 
@@ -422,12 +449,16 @@ def build_server() -> MCPServer:
     :meth:`~engrava_mcp.config.ResolvedStore.aclose` for what that bound is
     on either launch route. The read tools, the resources, and the prompts
     are always registered; the write tools are registered unless
-    :func:`_read_only_enabled` reports a read-only deployment.
+    :func:`_read_only_enabled` reports a read-only deployment. Also quiets
+    the ``httpx`` and ``httpcore`` loggers (see
+    :func:`_quiet_http_client_logging`), so an embedding provider's own
+    request logging does not reach stderr.
 
     Returns:
         A configured :class:`MCPServer` server ready to ``run()``.
 
     """
+    _quiet_http_client_logging()
     provider = StoreProvider()
     # Read once and reuse: this decides both which store a read gets (below) and
     # which tools register (in register_tools). Calling _read_only_enabled() twice

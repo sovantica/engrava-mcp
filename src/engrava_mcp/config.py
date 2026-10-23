@@ -116,19 +116,19 @@ _EXTENSION_DISCOVERY_FAILED = (
 def _warn_softly(message: str, *args: object, exc_info: bool = False) -> None:
     """Emit a warning without letting the diagnostic change the outcome.
 
-    Used by the two extension diagnostics and by the shutdown warnings,
-    deliberately.  The extension diagnostics are non-fatal: they report
-    extension wiring or discovery without invalidating a store resolution that
-    has otherwise succeeded.  Neither is worth failing a resolution, and an
-    operator who cannot be told about an unwired extension is better off than
-    one whose server refuses to start over it.  The shutdown warnings are used
-    for the same reason: a diagnostic is not worth changing an outcome.
-    Handlers and filters are supplied by the embedding application and can
-    raise, so emission is attempted rather than assumed.
+    Used by the two extension diagnostics, :data:`_NO_PROVIDER_WARNING`, and
+    the shutdown warnings, deliberately.  All of them are non-fatal: each
+    reports something about a store resolution that has otherwise succeeded,
+    and none is worth failing that resolution over.  An operator who cannot be
+    told about an unwired extension or a missing embedding provider is better
+    off than one whose server refuses to start over the telling.  The shutdown
+    warnings are used for the same reason: a diagnostic is not worth changing
+    an outcome.  Handlers and filters are supplied by the embedding
+    application and can raise, so emission is attempted rather than assumed.
 
-    :data:`_NO_PROVIDER_WARNING` deliberately does **not** go through here: it
-    predates these diagnostics and an embedding application may be relying on
-    its emission failing loudly.  Changing that is not this function's business.
+    :data:`_NO_PROVIDER_WARNING` predates the other two: before it was routed
+    through here, an embedding application could rely on a raising handler or
+    filter failing a launch over it.  That reliance no longer holds.
 
     Delivery is therefore **best effort**.  What this guarantees is narrow and
     worth stating exactly: an :class:`Exception` raised while emitting cannot
@@ -269,7 +269,7 @@ async def resolve_store() -> ResolvedStore:
         logger.info("opening the store from %s", CONFIG_ENV_VAR)
         config = load_config(config_path)
         if config.embeddings is None or config.embeddings.provider is None:
-            logger.warning(_NO_PROVIDER_WARNING)
+            _warn_softly(_NO_PROVIDER_WARNING)
         store = await SqliteEngravaCore.from_config(config_path)
         logger.info("store ready in %.2f s", monotonic() - start)
 
@@ -526,14 +526,15 @@ async def _resolve_from_db_path(db_path: str) -> ResolvedStore:
     except Exception:
         await connection.close()
         raise
-    logger.warning(_NO_PROVIDER_WARNING)
     # Guarded, and guarded here rather than by widening the block above. Between
     # a successful build and the return, the connection exists and no caller can
-    # close it; anything unwinding through this line would strand it. That is a
-    # pre-existing property of this window — the warning above has always sat in
-    # it — and changing that is not this function's business. Not reproducing it
-    # on the line this change adds is.
+    # close it; anything unwinding through either line below would strand it.
+    # An ordinary failure cannot: both lines go through _warn_softly, so an
+    # Exception raised while emitting is absorbed there. A cancellation is not
+    # absorbed, and is caught here instead, so the connection is closed before
+    # it is re-raised.
     try:
+        _warn_softly(_NO_PROVIDER_WARNING)
         _report_extensions(scan)
     except BaseException:
         # An ordinary failure to close is suppressed so it cannot replace the

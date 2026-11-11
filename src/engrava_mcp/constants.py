@@ -50,6 +50,19 @@ _CYCLE_ORDERING_NOTE = (
 )
 
 
+#: The ordering clause for ``list_edges``, stated once for the tool description and
+#: the README.  engrava orders edges by descending ``created_cycle`` and breaks ties
+#: by descending ``edge_id``.  Every edge this server writes has ``created_cycle =
+#: 0``, so its own edges are listed by descending ``edge_id``, a random identifier
+#: that says nothing about when an edge was created.
+_EDGE_ORDERING_NOTE = (
+    "Edges are ordered by highest created_cycle first, and edges with the same "
+    "created_cycle by descending edge_id. Edges written through this server all "
+    "carry cycle 0, so they are listed by descending edge_id, which does not "
+    "represent when they were created"
+)
+
+
 #: Default page size for the ``list_memory`` browse tool.  Matches the
 #: store's own ``list_thoughts`` default so an unpaged listing behaves the
 #: same whether driven through MCP or the core API directly.

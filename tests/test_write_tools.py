@@ -222,6 +222,27 @@ class TestLinkThoughts:
                 EdgeType.ASSOCIATED,
             )
 
+    async def test_supersedes_is_refused_and_nothing_is_written(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # The store writes a SUPERSEDES edge itself when one thought replaces
+        # another, and refuses to replace a thought that already has one, so a
+        # hand-made edge would block that later. The tool refuses before writing.
+        with pytest.raises(ToolError) as excinfo:
+            await link_thoughts_impl(
+                store,
+                "thought-alpha",
+                "thought-beta",
+                EdgeType.SUPERSEDES,
+            )
+
+        text = str(excinfo.value)
+        assert "SUPERSEDES" in text
+        assert "Nothing was written" in text
+        assert "thought-alpha" not in text
+        assert await store.get_edges("thought-alpha", direction="BOTH") == []
+        assert await store.get_edges("thought-beta", direction="BOTH") == []
+
     async def test_duplicate_link_is_rejected_not_idempotent(
         self, store: SqliteEngravaCore
     ) -> None:

@@ -55,14 +55,18 @@ async def memory_stats_impl(store: ReadOnlyMcpStore) -> dict[str, Any]:
 
     Returns:
         A dict with the live ``thought_count`` plus a ``metrics`` block
-        carrying thought/edge counts, a storage-byte total, and a
-        ``measured`` flag. When ``measured`` is ``False`` the store's
-        metrics collection is disabled and the counts are zero-filled
-        placeholders, not a real measurement.
+        carrying thought/edge counts, a storage-byte total, a ``measured``
+        flag, and ``embeddings``: the store's embedding coverage
+        (``eligible``, ``embedded``, ``missing``, ``model_name``,
+        ``dimension``), or ``None`` when the store has no embedding provider
+        and holds no embeddings, or the snapshot is unmeasured. When
+        ``measured`` is ``False`` the store's metrics collection is disabled
+        and the counts are zero-filled placeholders, not a real measurement.
 
     """
     thought_count = await store.count_thoughts()
     metrics = await store.metrics()
+    coverage = metrics.embeddings
     return {
         "thought_count": thought_count,
         "metrics": {
@@ -77,6 +81,15 @@ async def memory_stats_impl(store: ReadOnlyMcpStore) -> dict[str, Any]:
             },
             "storage_total_bytes": metrics.storage.total_bytes,
             "measured": metrics.measured,
+            "embeddings": None
+            if coverage is None
+            else {
+                "eligible": coverage.eligible,
+                "embedded": coverage.embedded,
+                "missing": coverage.missing,
+                "model_name": coverage.model_name,
+                "dimension": coverage.dimension,
+            },
         },
     }
 
@@ -330,7 +343,7 @@ async def update_thought_impl(
             :func:`_residual_write_guard`).
 
     """
-    changes: dict[str, object] = {}
+    changes: dict[str, Any] = {}
     if essence is not None:
         changes["essence"] = essence
     if content is not None:

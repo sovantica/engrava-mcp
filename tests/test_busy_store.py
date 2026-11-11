@@ -743,3 +743,92 @@ class TestStoreThoughtBusyGuard:
         assert "SQLite reported database contention" not in text
         assert "does not recognise" in text.lower()
         _assert_no_leak(text)
+
+
+class TestContentionIsSafeToRetryWhenNoRevisionIsPassed:
+    """The busy message says "retrying the call is safe"; these tests hold it to that.
+
+    ``update_thought`` takes no expected revision, and a deduplicating ``store_thought``
+    opens its probe-and-insert window with the write lock. Both raise the typed
+    contention error only when their write never started, so the message's claim is
+    true for them, and a retry after the other writer is gone applies the call once.
+    """
+
+    async def test_update_thought_held_write_lock_changes_nothing_and_a_retry_applies_once(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "store.db"
+        async with _file_store(db_path) as store:
+            await store.create_thought(
+                make_thought("thought-alpha", essence="Original essence", content="Original.")
+            )
+            before = await store.get_thought("thought-alpha")
+            assert before is not None
+
+            holder = _grab_write_lock(db_path)
+            try:
+                async with _client_for(store) as client:
+                    result = await client.call_tool(
+                        "update_thought",
+                        {"thought_id": "thought-alpha", "essence": "Updated essence"},
+                    )
+            finally:
+                _release(holder)
+
+            # State first: nothing of the refused call was written.
+            unchanged = await store.get_thought("thought-alpha")
+            assert unchanged is not None
+            assert unchanged.essence == "Original essence"
+            assert unchanged.updated_at == before.updated_at
+
+            assert result.is_error is True
+            text = _error_text(result.content)
+            assert "Nothing was changed, and retrying the call is safe" in text
+            _assert_no_leak(text)
+
+            async with _client_for(store) as client:
+                retried = await client.call_tool(
+                    "update_thought",
+                    {"thought_id": "thought-alpha", "essence": "Updated essence"},
+                )
+            assert retried.is_error is False
+            applied = await store.get_thought("thought-alpha")
+            assert applied is not None
+            assert applied.essence == "Updated essence"
+
+    async def test_deduplicating_store_thought_under_a_held_lock_stores_nothing_then_one_on_retry(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "store.db"
+        async with _file_store(db_path) as store:
+            holder = _grab_write_lock(db_path)
+            try:
+                async with _client_for(store) as client:
+                    result = await client.call_tool(
+                        "store_thought",
+                        {
+                            "essence": "A deduplicated note",
+                            "content": "Written under contention.",
+                            "deduplicate": True,
+                        },
+                    )
+            finally:
+                _release(holder)
+
+            assert await store.count_thoughts() == 0
+            assert result.is_error is True
+            text = _error_text(result.content)
+            assert "Nothing was changed, and retrying the call is safe" in text
+            _assert_no_leak(text)
+
+            async with _client_for(store) as client:
+                retried = await client.call_tool(
+                    "store_thought",
+                    {
+                        "essence": "A deduplicated note",
+                        "content": "Written under contention.",
+                        "deduplicate": True,
+                    },
+                )
+            assert retried.is_error is False
+            assert await store.count_thoughts() == 1

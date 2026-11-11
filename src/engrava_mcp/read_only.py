@@ -34,6 +34,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from engrava import MindQLCommand
+
+from engrava_mcp.errors import UnsupportedQueryError
+
+#: The MindQL commands this view hands on. engrava 0.8's ``execute_mindql`` also runs the
+#: four mutation commands (CREATE, UPDATE, DELETE, INVALIDATE), and an extension command
+#: runs whatever handler the caller supplies, which may write. ``query_memory`` sends
+#: only FIND, so the view hands on FIND alone and never an extension map.
+_READ_COMMANDS = frozenset({MindQLCommand.FIND, MindQLCommand.COUNT, MindQLCommand.SELECT})
+
 if TYPE_CHECKING:
     from engrava import (
         EdgeRecord,
@@ -372,6 +382,17 @@ class ReadOnlyStore:
         *,
         extensions: dict[str, MindQLExtension] | None = None,
     ) -> MindQLResult:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
+        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`.
+
+        Raises:
+            UnsupportedQueryError: If ``query`` is a mutation or extension
+                command, or ``extensions`` is not empty. Nothing is handed to the
+                wrapped store.
+
+        """
+        if query.command not in _READ_COMMANDS:
+            raise UnsupportedQueryError(query.command.value)
+        if extensions:
+            raise UnsupportedQueryError(MindQLCommand.EXTENSION.value)
         async with self._inner.suppress_access_tracking():
             return await self._inner.execute_mindql(query, extensions=extensions)

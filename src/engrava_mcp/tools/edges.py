@@ -5,7 +5,15 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from engrava import EdgeRecord, FieldOp, FieldPredicate, InvalidFilterPathError, MetadataFilter
+from engrava import (
+    EdgeRecord,
+    EdgeType,
+    FieldOp,
+    FieldPredicate,
+    InvalidFilterPathError,
+    MetadataFilter,
+)
+from mcp.server.mcpserver.exceptions import ToolError
 
 from engrava_mcp.constants import (
     DEFAULT_EDGE_LIST_LIMIT,
@@ -17,12 +25,13 @@ from engrava_mcp.constants import (
 from engrava_mcp.errors import (
     _DELETE_BUSY_MESSAGE,
     _LINK_THOUGHTS_BUSY_MESSAGE,
+    _SUPERSEDES_LINK_MESSAGE,
     _busy_guard,
     _check_bound,
 )
 
 if TYPE_CHECKING:
-    from engrava import EdgeType, KnowledgeSource, SqliteEngravaCore
+    from engrava import KnowledgeSource, SqliteEngravaCore
 
     from engrava_mcp.constants import EdgeDirection, JsonScalar
     from engrava_mcp.read_only import ReadOnlyMcpStore
@@ -155,11 +164,10 @@ async def list_edges_impl(
     :func:`_metadata_filter`), so the typed predicate machinery and its
     JSONPath grammar never appear on the wire.  ``edge_type`` and
     ``source`` are applied server-side by engrava.  The underlying query
-    orders by descending ``created_cycle`` with no tiebreaker — the same
-    property :data:`_CYCLE_ORDERING_NOTE` documents for thoughts applies
-    here too: every edge created through :func:`link_thoughts_impl` stamps
-    ``created_cycle = 0``, so the relative order among this server's own
-    edges is unspecified.
+    orders by descending ``created_cycle`` and breaks ties by descending
+    ``edge_id`` (:data:`_EDGE_ORDERING_NOTE`): every edge created through
+    :func:`link_thoughts_impl` stamps ``created_cycle = 0``, so this server's
+    own edges come back in descending ``edge_id`` order.
 
     Args:
         store: The store to query.
@@ -173,8 +181,8 @@ async def list_edges_impl(
 
     Returns:
         A dict with an ``edges`` list of JSON-serialisable edge records
-        (each including its ``metadata``, in unspecified relative order
-        among ties) and their ``count``.
+        (each including its ``metadata``, ordered by descending
+        ``created_cycle`` and then descending ``edge_id``) and their ``count``.
 
     Raises:
         OutOfRangeBoundError: If ``limit`` is outside its accepted range.
@@ -236,13 +244,17 @@ async def link_thoughts_impl(
         IntegrityError: If a caller-supplied ``edge_id`` collides with an
             existing edge's primary key.
         ValueError: If ``metadata`` serializes above the store's size limit.
-        ToolError: If ``store.create_edge`` raises a busy
+        ToolError: If ``edge_type`` is ``SUPERSEDES``, carrying
+            :data:`_SUPERSEDES_LINK_MESSAGE`; nothing is written. Or if
+            ``store.create_edge`` raises a busy
             ``sqlite3.OperationalError`` (:func:`_is_busy_error`), carrying
             :data:`_LINK_THOUGHTS_BUSY_MESSAGE`. Raised by :func:`_busy_guard`,
             wrapped around this one call only -- never around this function's
             own argument handling.
 
     """
+    if edge_type is EdgeType.SUPERSEDES:
+        raise ToolError(_SUPERSEDES_LINK_MESSAGE)
     record = EdgeRecord(
         edge_id=edge_id if edge_id is not None else str(uuid.uuid4()),
         from_thought_id=from_thought_id,

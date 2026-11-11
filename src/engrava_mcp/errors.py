@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from engrava import (
     ActionStatus,
     ConnectionQuarantinedError,
+    CorruptRecordError,
     DerivedRecordError,
     DuplicateEdgeError,
     EmbeddingGenerationError,
@@ -346,6 +347,18 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
 #: that commit, so the message never varies.
 _LINK_THOUGHTS_BUSY_MESSAGE = (
     "SQLite reported database contention. Nothing was written, and retrying is safe."
+)
+
+
+#: Client-facing message for ``link_thoughts`` with ``edge_type`` ``SUPERSEDES``.
+#: engrava writes that edge itself when one thought replaces another, together with
+#: the older thought's change of state, and refuses to replace a thought that already
+#: has one. A hand-made edge would carry no change of state and would block that
+#: replacement later, so this server does not write one.
+_SUPERSEDES_LINK_MESSAGE = (
+    "link_thoughts cannot create a SUPERSEDES edge: that edge is written by the "
+    "store itself when one thought replaces another, which this server does not "
+    "offer yet. Nothing was written. Use another edge type, such as ASSOCIATED."
 )
 
 
@@ -885,6 +898,31 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         )
         raise ToolError(msg) from exc
     except VectorDimensionMismatchError as exc:
+        # Two different failures share this type, told apart by thought_id:
+        # a vector refused while being stored for a thought (thought_id set),
+        # and a query vector refused while searching (thought_id None).
+        if exc.thought_id is not None:
+            # store_thought / update_thought with embeddings.auto_embed on: the
+            # provider produced a vector whose length differs from the size
+            # this store declares. The thought row is already committed by the
+            # time auto-embed runs, and the new vector was not written. After an
+            # update the thought's earlier vector stays, so semantic search can
+            # still match the thought by its earlier text.
+            # The raw sizes and the thought's id are not echoed: the sizes are
+            # the store's and the provider's own numbers, and the mismatch
+            # depends only on server configuration, never on tool arguments.
+            msg = (
+                "The thought was stored, but its new embedding could not be "
+                "written: the configured embedding provider produced a vector of "
+                "a different size than this memory's embeddings use. Until the "
+                "mismatch is fixed, semantic search (search_memory) can miss this "
+                "thought, or match it by an earlier embedding that no longer "
+                "reflects its text, and every later write's auto-embed will fail "
+                "the same way. Retrying will not help -- the embedding "
+                "configuration needs to be corrected (or restored) by whoever "
+                "operates this server."
+            )
+            raise ToolError(msg) from exc
         # search_hybrid gathers its lexical (FTS5) arm before its vector arm,
         # so whenever FTS5 is available and query_text is non-empty (the
         # common case) a real keyword pass over the corpus has already run
@@ -1067,6 +1105,31 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
             "the server."
         )
         raise ToolError(msg) from exc
+    except CorruptRecordError as exc:
+        # A stored thought or edge whose payload engrava cannot decode: it
+        # never comes from engrava itself, only from a hand-edited or damaged
+        # database file. The message is chosen by record_kind alone. Neither
+        # the record's id, nor the damaged columns, nor the decoding failures'
+        # type names are echoed: engrava keeps stored text out of its own
+        # message, and this server keeps the rest out of the wire as well.
+        # The message makes no claim about what else the call did: a search
+        # may already have staged access counts before hydration met the
+        # damaged row. Retrying cannot help, since the stored bytes do not
+        # change.
+        if exc.record_kind == "thought":
+            subject = "A stored thought"
+        elif exc.record_kind == "edge":
+            subject = "A stored edge"
+        else:
+            subject = "A stored value"
+        msg = (
+            f"{subject} could not be read: part of its saved data is damaged, "
+            "which can happen when the database file was edited or damaged "
+            "outside engrava. Retrying will not help -- "
+            "the stored record needs to be repaired or restored by whoever "
+            "operates this server."
+        )
+        raise ToolError(msg) from exc
     except _ResidualWriteError as exc:
         # store_thought / update_thought: the write ended with an exception
         # _residual_write_guard's classification (running it once through
@@ -1160,7 +1223,7 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         )
         raise ToolError(msg) from exc
     except ValueError as exc:
-        # Two of engrava's own failure modes reach this surface as a bare
+        # Three of engrava's own failure modes reach this surface as a bare
         # ValueError rather than a dedicated type, so a message prefix is the
         # only discriminator available. This branch MUST stay below every
         # ValueError *subclass* branch above (UnsupportedQueryError,
@@ -1178,6 +1241,16 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
                 "different thought_id, omit it to have one generated "
                 "automatically, or pass deduplicate=True to reuse a matching "
                 "thought instead of failing."
+            )
+            raise ToolError(msg) from exc
+        if text.startswith("An edge cannot connect a thought to itself: "):
+            # link_thoughts with the same thought as both endpoints. engrava's
+            # own message repeats the id the caller supplied; the curated one
+            # states the rule and that nothing was written.
+            msg = (
+                "A thought cannot be linked to itself: from_thought_id and "
+                "to_thought_id must name two different thoughts. Nothing was "
+                "written."
             )
             raise ToolError(msg) from exc
         if text.startswith("metadata serialized size "):

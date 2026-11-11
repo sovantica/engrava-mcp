@@ -55,7 +55,8 @@ def register_resources(server: MCPServer, provider: StoreProvider) -> None:
         name="stats",
         title="Store statistics",
         description=(
-            "Aggregate thought and edge counts and total storage size. Counts "
+            "Aggregate thought and edge counts, total storage size and embedding "
+            "coverage. Counts "
             "are zero-filled placeholders (see 'measured') if metrics "
             "collection is disabled."
         ),

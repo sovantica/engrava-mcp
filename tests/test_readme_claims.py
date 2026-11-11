@@ -42,7 +42,7 @@ ENGRAVA_CANONICAL_NAME = canonicalize_name("engrava")
 #: The heading of the README section that holds the compatibility table.
 _COMPATIBILITY_HEADING = re.compile(r"^## Compatibility[ \t]*$", re.MULTILINE)
 
-#: A row of the compatibility table, e.g. ``| `0.7.x` | `>=0.7,<0.8` |``.
+#: A row of the compatibility table, e.g. ``| `0.7.x` | `>=0.8,<0.9` |``.
 _COMPATIBILITY_ROW = re.compile(
     r"^\|\s*`(?P<major>\d+)\.(?P<minor>\d+)\.x`\s*\|\s*`(?P<range>[^`]+)`\s*\|\s*$",
     re.MULTILINE,

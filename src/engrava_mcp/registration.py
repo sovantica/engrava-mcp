@@ -9,6 +9,7 @@ from mcp.types import ToolAnnotations
 
 from engrava_mcp.constants import (
     _CYCLE_ORDERING_NOTE,
+    _EDGE_ORDERING_NOTE,
     DEFAULT_EDGE_LIST_LIMIT,
     DEFAULT_EDGE_WEIGHT,
     DEFAULT_LIST_LIMIT,
@@ -217,7 +218,12 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         name="memory_stats",
         description=(
             "Return aggregate statistics about the memory store: thought and "
-            "edge counts and total storage size. If the store's metrics "
+            "edge counts, total storage size, and embedding coverage (how many "
+            "thoughts that should have their own embedding have one, how many "
+            "have none, and the recorded embedding model and dimension; null "
+            "when the store has no embedding provider and no stored "
+            "embeddings, or when metrics collection is disabled). If the "
+            "store's metrics "
             "collection is disabled, the counts in this response are "
             "zero-filled placeholders rather than a real measurement — check "
             "the 'measured' flag to tell the two cases apart."
@@ -260,7 +266,8 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "pair), and metadata_in takes a mapping of field name to a list of "
             "allowed values (the field must equal one of them). Metadata keys "
             "are simple field names and values are JSON scalars. Returns full "
-            "edge records including their metadata, and a count."
+            "edge records including their metadata, and a count. "
+            f"{_EDGE_ORDERING_NOTE}."
         ),
         annotations=_READ_ONLY,
     )
@@ -356,7 +363,8 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "names to JSON scalars) that list_edges can later filter on. Both "
             "endpoints must already exist. An edge is unique per (source, "
             "target, type): linking the same pair with the same type twice is "
-            "rejected rather than ignored."
+            "rejected rather than ignored. The SUPERSEDES type is refused: the "
+            "store writes that edge itself when one thought replaces another."
         ),
         annotations=_WRITE,
     )

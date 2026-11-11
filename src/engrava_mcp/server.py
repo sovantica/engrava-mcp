@@ -486,14 +486,14 @@ def build_server() -> MCPServer:
             resolved: ResolvedStore = await resolve_store()
         except Exception as exc:
             # Marked here, at the point of failure, by provenance rather than
-            # type: main()'s own summary (_describe_resolution_failure)
-            # recognises only _StartupResolutionError, never any of
-            # resolve_store's own exception types directly, so the same type
-            # raised anywhere else in this lifespan (a tool call, the
-            # shutdown close below) is never mistaken for a misconfigured
-            # deployment. Exception, never BaseException, so cancellation and
-            # KeyboardInterrupt pass through unmarked. See
-            # _StartupResolutionError's own docstring.
+            # by exception class. main()'s own summary
+            # (_describe_resolution_failure) recognises only
+            # _StartupResolutionError, never any of resolve_store's own
+            # exception types directly, so the same type raised anywhere else
+            # in this lifespan (a tool call, the shutdown close below) is
+            # never mistaken for a misconfigured deployment. Exception, never
+            # BaseException, so cancellation and KeyboardInterrupt pass
+            # through unmarked. See _StartupResolutionError's own docstring.
             raise _StartupResolutionError(_active_route(), _known_database_path(exc)) from exc
         # Logged once the store is actually ready, alongside resolve_store's own
         # two records (see engrava_mcp.config) -- which name the route but never

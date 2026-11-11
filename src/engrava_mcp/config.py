@@ -49,6 +49,7 @@ from engrava import (
     ConnectionQuarantinedError,
     SearchConfig,
     SqliteEngravaCore,
+    WriteContentionError,
     load_config,
 )
 
@@ -600,6 +601,73 @@ def _describe_operational_error(
     return f"engrava-mcp: {opener}: {reason}.{advice}{path_note}{hint}"
 
 
+#: Prefixes of the step names engrava's own open writes itself: its core migration
+#: steps and the sqlite-vec index steps. They name no path or configured value, so
+#: they are shown by default.
+_ENGRAVA_OWN_STEP_PREFIXES = ("core ", "sqlite-vec ")
+
+
+def _shown_open_step(operation: str, *, reveal: bool) -> str:
+    """Return the open step a write-contention summary names.
+
+    An extension migration step carries the extension's manifest name and a
+    migration file name, which come from configuration, so by default it is
+    named only as an extension migration step. Any other step this server does
+    not know is not echoed either.
+
+    Args:
+        operation: ``WriteContentionError.operation``.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The words to show for the step.
+
+    """
+    if reveal or operation.startswith(_ENGRAVA_OWN_STEP_PREFIXES):
+        return operation
+    if operation.startswith("extension migration"):
+        return "an extension migration step"
+    return "a step of opening the store"
+
+
+def _describe_write_contention(
+    cause: WriteContentionError, route: _ActiveRoute, database_path: str | None, *, reveal: bool
+) -> str:
+    """Build the one-line summary for a ``WriteContentionError`` raised while the store opens.
+
+    Opening a store can wait for another connection to the database, in a schema or
+    extension migration step, in the sqlite-vec index setup, or in an index
+    rebuild. The other connection may be writing or, without WAL, only reading:
+    a reader's shared lock also blocks a migration's commit, so the message names
+    no lock type. When that wait is spent the open stops, and engrava names the step
+    it was in. engrava's own core and index step names carry no path or
+    configured value and are shown by default; an extension migration step
+    names configured values, so it is shown in full only with
+    :data:`~engrava_mcp.provider.DEBUG_ENV_VAR`, as is the path.
+
+    Args:
+        cause: The caught open failure.
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: Forwarded to :func:`_path_labels`.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The one-line message.
+
+    """
+    step = _shown_open_step(cause.operation, reveal=reveal)
+    text = (
+        f"engrava-mcp: cannot open the store named by {route.variable}: another "
+        "connection is keeping the database busy, and the wait ran out during "
+        f"{step}. Nothing was lost, and the next start carries on from "
+        "the last step that finished. Wait for the other process to finish, or "
+        "stop it, then start the server again."
+    )
+    if reveal:
+        return f"{text}{_path_labels(route, database_path)}"
+    return f"{text}{_DEBUG_HINT_PATH_ONLY}"
+
+
 def _describe_os_error(
     cause: OSError, route: _ActiveRoute, database_path: str | None, *, reveal: bool
 ) -> str:
@@ -655,13 +723,13 @@ def _describe_unexpected_error(
     return f"{opener}: {cause}{_path_labels(route, database_path)}"
 
 
-# PLR0911 (too many returns) is waived here, and for the same reason
+# PLR0911 (too many returns) and C901 (branch count) are waived here, and for the same reason
 # errors.py's _tool_errors waives mccabe complexity: this is a flat
 # translation table from cause type to message, not branching logic -- each
 # early return is a distinct, independently testable case, and collapsing
 # them into one assignment-then-return would not reduce what the function
 # actually does, only how it is laid out.
-def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: PLR0911
+def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: C901, PLR0911
     """Build a one-line, actionable summary for ``resolve_store``'s own failure.
 
     Recognises only :class:`_StartupResolutionError` -- never any of
@@ -691,6 +759,8 @@ def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: PLR
       text is withheld).
     - :class:`sqlite3.OperationalError`: its own text, verified never to
       carry a path.
+    - :class:`~engrava.WriteContentionError`: the step the open was in, which
+      names a migration or index step and no path or configured value.
     - :class:`OSError`: ``strerror`` only (for example "Is a directory"),
       never ``filename``.
     - Anything else: only the exception's class name.
@@ -740,6 +810,8 @@ def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: PLR
         return _describe_config_error(cause, route, database_path, reveal=reveal)
     if isinstance(cause, sqlite3.OperationalError):
         return _describe_operational_error(cause, route, database_path, reveal=reveal)
+    if isinstance(cause, WriteContentionError):
+        return _describe_write_contention(cause, route, database_path, reveal=reveal)
     if isinstance(cause, OSError):
         return _describe_os_error(cause, route, database_path, reveal=reveal)
     if isinstance(cause, Exception):

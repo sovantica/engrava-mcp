@@ -8,7 +8,13 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 import pytest
-from engrava import ConfigError, SqliteEngravaCore, load_config
+from engrava import (
+    ConfigError,
+    OllamaProvider,
+    SqliteEngravaCore,
+    WriteContentionError,
+    load_config,
+)
 
 from engrava_mcp import config
 from engrava_mcp.config import (
@@ -699,6 +705,194 @@ class TestAnyFailureIsSummarised:
         assert debug_summary is not None
         assert "something went wrong" in debug_summary
         assert _SECRET_MARKER in debug_summary
+
+
+class TestProviderClosedOnce:
+    """The embedding provider is closed once, by whichever side built it.
+
+    A store built from an ``engrava.yaml`` builds its embedding provider and
+    closes it with the store. The ``ENGRAVA_DB_PATH`` launch builds the store
+    around its own connection and passes no provider, so there is nothing to
+    close beyond the store and that connection. This server hands a provider to
+    neither route.
+    """
+
+    async def test_config_route_closes_the_provider_it_built_exactly_once(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        config_path = tmp_path / "engrava.yaml"
+        config_path.write_text(
+            f"database:\n  path: {tmp_path / 'x.db'}\n"
+            "embeddings:\n  provider: ollama\n  model: test-model\n",
+            encoding="utf-8",
+        )
+        closes: list[object] = []
+
+        async def _counting_aclose(self: OllamaProvider) -> None:
+            closes.append(self)
+
+        monkeypatch.setattr(OllamaProvider, "aclose", _counting_aclose)
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+
+        resolved = await resolve_store()
+        provider = resolved.store._embedding_provider
+        assert isinstance(provider, OllamaProvider)
+        assert closes == []
+
+        await resolved.aclose()
+
+        assert closes == [provider]
+
+    async def test_db_path_route_builds_no_provider_so_closes_none(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        closes: list[object] = []
+
+        async def _counting_aclose(self: OllamaProvider) -> None:
+            closes.append(self)
+
+        monkeypatch.setattr(OllamaProvider, "aclose", _counting_aclose)
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "x.db"))
+
+        resolved = await resolve_store()
+        assert resolved.store._embedding_provider is None
+
+        assert await resolved.aclose() is False
+        assert closes == []
+
+
+class TestWriteContentionAtOpen:
+    """A store open that runs out of wait for another process's write lock names its step.
+
+    engrava raises ``WriteContentionError`` from an open when a schema or
+    extension migration, the sqlite-vec index setup or an index rebuild cannot
+    get the write lock within its budget. The summary names that step, says
+    nothing was lost, and keeps the path for the debug opt-in like the other
+    startup errors.
+    """
+
+    _STEPS = (
+        "core migration to schema version 13",
+        "sqlite-vec index setup",
+        "sqlite-vec index rebuild",
+    )
+
+    @pytest.mark.parametrize("step", _STEPS)
+    async def test_config_route_names_the_step(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str
+    ) -> None:
+        config_path = tmp_path / _SECRET_MARKER / "engrava.yaml"
+        config_path.parent.mkdir()
+        config_path.write_text(
+            f"database:\n  path: {config_path.parent / 'x.db'}\n", encoding="utf-8"
+        )
+
+        async def _contended(cls: type[SqliteEngravaCore], path: str) -> SqliteEngravaCore:
+            raise WriteContentionError(operation=step, attempts=4)
+
+        monkeypatch.setattr(SqliteEngravaCore, "from_config", classmethod(_contended))
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(WriteContentionError) as excinfo:
+            await resolve_store()
+        cause = excinfo.value
+        route = _ActiveRoute(CONFIG_ENV_VAR, str(config_path))
+        marker = _marked(route, cause, _known_database_path(cause))
+
+        default_summary = _describe_resolution_failure(marker)
+        assert default_summary is not None
+        assert step in default_summary
+        assert "keeping the database busy" in default_summary
+        # A reader's shared lock can block a migration's commit too, so the
+        # summary must not say the other process is writing.
+        assert "write lock" not in default_summary
+        assert "Nothing was lost" in default_summary
+        assert "WriteContentionError" not in default_summary
+        assert _SECRET_MARKER not in default_summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert step in debug_summary
+        assert str(config_path) in debug_summary
+
+    @pytest.mark.parametrize("step", _STEPS)
+    async def test_db_path_route_names_the_step(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str
+    ) -> None:
+        db_path = str(tmp_path / _SECRET_MARKER / "x.db")
+        (tmp_path / _SECRET_MARKER).mkdir()
+
+        async def _contended(self: SqliteEngravaCore) -> None:
+            raise WriteContentionError(operation=step, attempts=4)
+
+        monkeypatch.setattr(SqliteEngravaCore, "ensure_schema", _contended)
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, db_path)
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(WriteContentionError) as excinfo:
+            await resolve_store()
+        marker = _marked(_ActiveRoute(DB_PATH_ENV_VAR, db_path), excinfo.value)
+
+        summary = _describe_resolution_failure(marker)
+        assert summary is not None
+        assert step in summary
+        assert DB_PATH_ENV_VAR in summary
+        assert _SECRET_MARKER not in summary
+        assert DEBUG_ENV_VAR in summary
+
+
+class TestExtensionStepNamesStayBehindDebug:
+    """An extension migration step names configured values, so only debug shows it."""
+
+    @pytest.mark.parametrize(
+        "step",
+        [
+            f"extension migration setup for '{_SECRET_MARKER}'",
+            f"extension migration '0001_init.sql' of '/private/{_SECRET_MARKER}'",
+        ],
+    )
+    async def test_default_summary_names_the_kind_of_step_only(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str
+    ) -> None:
+        db_path = str(tmp_path / "x.db")
+
+        async def _contended(self: SqliteEngravaCore) -> None:
+            raise WriteContentionError(operation=step, attempts=4)
+
+        monkeypatch.setattr(SqliteEngravaCore, "ensure_schema", _contended)
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, db_path)
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+
+        with pytest.raises(WriteContentionError) as excinfo:
+            await resolve_store()
+        marker = _marked(_ActiveRoute(DB_PATH_ENV_VAR, db_path), excinfo.value)
+
+        summary = _describe_resolution_failure(marker)
+        assert summary is not None
+        assert "an extension migration step" in summary
+        assert _SECRET_MARKER not in summary
+
+        monkeypatch.setenv(DEBUG_ENV_VAR, "1")
+        debug_summary = _describe_resolution_failure(marker)
+        assert debug_summary is not None
+        assert step in debug_summary
+
+    async def test_an_unknown_step_is_not_echoed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        cause = WriteContentionError(operation=f"something new {_SECRET_MARKER}", attempts=1)
+        marker = _marked(_ActiveRoute(DB_PATH_ENV_VAR, "x.db"), cause)
+
+        summary = _describe_resolution_failure(marker)
+        assert summary is not None
+        assert "a step of opening the store" in summary
+        assert _SECRET_MARKER not in summary
 
 
 class TestConfigRouteBothPathsRevealed:

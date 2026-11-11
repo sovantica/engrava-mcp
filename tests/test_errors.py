@@ -45,13 +45,14 @@ import re
 import sqlite3
 import textwrap
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import aiosqlite
 import pytest
 from engrava import (
     ActionStatus,
     ConnectionQuarantinedError,
+    CorruptRecordError,
     DefaultEngravaHooks,
     DerivedRecord,
     DerivedRecordError,
@@ -174,6 +175,11 @@ _LEAK_MARKERS = (
     "max_derived_per_source",
     "identity collides with",
     "[source=",
+    # A damaged stored record's error must not name its own type or the decoding
+    # failure types engrava records for it.
+    "CorruptRecordError",
+    "UnicodeDecodeError",
+    "metadata_json",
     # The residual write guard must not name its own private type, or the
     # exception type/text of whatever it wrapped.
     "_ResidualWriteError",
@@ -2999,6 +3005,39 @@ _OUT_OF_SCOPE: dict[str, str] = {
         "the window itself runs none of the configured hooks (on_store runs after "
         "both of its locks are released)"
     ),
+    "EdgeNotFoundError": (
+        "raised by update_edge, invalidate_edge and a MindQL DELETE EDGE for an "
+        "id that names no edge; this server calls neither method, query_memory "
+        "refuses every mutation command before it reaches the store, and "
+        "delete_edge of an absent id returns False instead of raising it"
+    ),
+    "EmbeddingDimensionUnknownError": (
+        "raised by a provider's dimension before it has embedded anything. Writes "
+        "treat it as no dimension declared, and search embeds the query first, "
+        "which teaches each of the four built-in providers (the only ones a "
+        "configuration can build) their dimension before the vector search reads "
+        "it; only a provider that never learns one, which this server cannot be "
+        "given, can reach it"
+    ),
+    "EngineOwnedFieldError": (
+        "raised when an update names a field the engine owns; update_thought "
+        "forwards only essence, content, priority, lifecycle_status and "
+        "confidence, none of which is engine-owned, and no tool updates an edge"
+    ),
+    "InvalidRevisionTokenError": (
+        "raised for an expected_revision token that cannot belong to the call; "
+        "no tool accepts or forwards a revision token"
+    ),
+    "ReadOnlyOpenError": (
+        "raised only by engrava's read-only opener, which this server does not "
+        "call; the server opens its store from a configuration or from its own "
+        "connection, so this could only be a startup failure, never a tool failure"
+    ),
+    "SupersessionError": (
+        "raised only by the supersession call, which no tool makes; link_thoughts "
+        "refuses the SUPERSEDES edge type before it calls create_edge, which "
+        "applies no supersession rule anyway"
+    ),
 }
 
 
@@ -3182,3 +3221,466 @@ class TestExceptionSurfaceSweep:
         assert "WriteContentionError" in handled
         assert "WriteLockTimeoutError" in handled
         assert "ConnectionQuarantinedError" in handled
+
+
+# ---------------------------------------------------------------------------
+# Damaged stored records, write-side vector width refusals, and the types
+# this server excuses because no tool can reach them.
+# ---------------------------------------------------------------------------
+
+#: Text planted inside a damaged payload. A curated message must never carry it.
+_DAMAGED_BYTES_MARKER = "stored-bytes-marker-7f3a"
+
+
+#: One fixed UPDATE per table, so no statement is built from a name.
+_DAMAGE_STATEMENTS = {
+    "thought": "UPDATE thought SET metadata_json = X'FF' || CAST(? AS BLOB) WHERE thought_id = ?",
+    "edge": "UPDATE edge SET metadata_json = X'FF' || CAST(? AS BLOB) WHERE edge_id = ?",
+}
+
+_THOUGHT_ALPHA_ROW = (
+    "SELECT CAST(metadata_json AS BLOB), essence FROM thought WHERE thought_id = 'thought-alpha'"
+)
+
+
+async def _damage_payload(
+    store: SqliteEngravaCore, table: Literal["thought", "edge"], row_id: str
+) -> None:
+    """Overwrite one row's ``metadata_json`` with bytes engrava cannot decode.
+
+    Args:
+        store: The store whose connection is written through.
+        table: ``"thought"`` or ``"edge"``.
+        row_id: The id of the row to damage.
+
+    """
+    await store._db.execute(_DAMAGE_STATEMENTS[table], (_DAMAGED_BYTES_MARKER, row_id))
+    await store._db.commit()
+
+
+def _assert_damaged_record_message(text: str, *, subject: str) -> None:
+    """Assert the curated damaged-record message, naming no stored text.
+
+    Args:
+        text: The client-facing error message.
+        subject: The leading words the record kind selects.
+
+    """
+    assert subject in text
+    assert "could not be read" in text
+    assert "Nothing was changed" not in text
+    assert _DAMAGED_BYTES_MARKER not in text
+    assert "thought-alpha" not in text
+    assert "thought-beta" not in text
+    _assert_no_leak(text)
+
+
+class TestCorruptRecord:
+    """A stored record engrava cannot decode reaches the client as a curated message.
+
+    The damage never comes from engrava: it is a hand-edited or damaged database
+    file. The message depends on the kind of record alone, and none of the stored
+    bytes, the record's id, the damaged column or the decoding failure's type name
+    reaches the wire.
+    """
+
+    @pytest.mark.parametrize(
+        ("kind", "subject"),
+        [("thought", "A stored thought"), ("edge", "A stored edge"), (None, "A stored value")],
+    )
+    async def test_the_message_is_chosen_by_record_kind(
+        self, kind: Literal["thought", "edge"] | None, subject: str
+    ) -> None:
+        err = CorruptRecordError(
+            kind,
+            f"id-{_DAMAGED_BYTES_MARKER}",
+            ("metadata_json",),
+            ("UnicodeDecodeError",),
+            repair_blocked=True,
+        )
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise err
+
+        text = str(excinfo.value)
+        assert text.startswith(subject)
+        assert _DAMAGED_BYTES_MARKER not in text
+        assert "repair" in text
+        _assert_no_leak(text)
+
+    async def test_get_thought_on_a_damaged_thought(self, store: SqliteEngravaCore) -> None:
+        await _damage_payload(store, "thought", "thought-alpha")
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("get_thought", {"thought_id": "thought-alpha"})
+
+        assert result.is_error is True
+        _assert_damaged_record_message(_error_text(result.content), subject="A stored thought")
+
+    async def test_list_memory_over_a_damaged_thought(self, store: SqliteEngravaCore) -> None:
+        await _damage_payload(store, "thought", "thought-alpha")
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("list_memory", {})
+
+        assert result.is_error is True
+        _assert_damaged_record_message(_error_text(result.content), subject="A stored thought")
+
+    async def test_update_thought_on_a_damaged_thought_writes_nothing(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        await _damage_payload(store, "thought", "thought-alpha")
+        cursor = await store._db.execute(_THOUGHT_ALPHA_ROW)
+        before = tuple(await cursor.fetchone())  # type: ignore[arg-type]
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": "thought-alpha", "essence": "A new essence"}
+            )
+
+        cursor = await store._db.execute(_THOUGHT_ALPHA_ROW)
+        assert tuple(await cursor.fetchone()) == before  # type: ignore[arg-type]
+        assert result.is_error is True
+        text = _error_text(result.content)
+        _assert_damaged_record_message(text, subject="A stored thought")
+        assert "does not recognise" not in text
+
+    @pytest.mark.parametrize("tool", ["get_edges", "list_edges"])
+    async def test_edge_reads_over_a_damaged_edge(
+        self, store: SqliteEngravaCore, tool: str
+    ) -> None:
+        async with _client_for(store) as client:
+            linked = await client.call_tool(
+                "link_thoughts",
+                {
+                    "from_thought_id": "thought-alpha",
+                    "to_thought_id": "thought-beta",
+                    "edge_type": "ASSOCIATED",
+                },
+            )
+            assert linked.structured_content is not None
+            edge_id = linked.structured_content["edge"]["edge_id"]
+            await _damage_payload(store, "edge", edge_id)
+
+            arguments = {"thought_id": "thought-alpha"} if tool == "get_edges" else {}
+            result = await client.call_tool(tool, arguments)
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        _assert_damaged_record_message(text, subject="A stored edge")
+        assert edge_id not in text
+
+    async def test_query_memory_over_an_undecodable_text_value(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # A TEXT value the SQLite driver cannot decode: a raw reader cannot tell
+        # which table it came from, so the record kind is unknown.
+        await store._db.execute(
+            "UPDATE thought SET essence = CAST(X'FF' || CAST(? AS BLOB) AS TEXT) "
+            "WHERE thought_id = 'thought-alpha'",
+            (_DAMAGED_BYTES_MARKER,),
+        )
+        await store._db.commit()
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("query_memory", {"query": "FIND thoughts"})
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        assert "A stored value could not be read" in text
+        assert _DAMAGED_BYTES_MARKER not in text
+        _assert_no_leak(text)
+
+
+class _WidthDriftProvider(_FakeEmbeddingProvider):
+    """A provider whose vectors can be made to differ in length from its declared dimension."""
+
+    def __init__(self) -> None:
+        super().__init__(dimension=3, model_name="width-drift-model")
+        self.vector_length = 3
+
+    async def embed(self, text: str) -> list[float]:
+        del text
+        return [0.1] * self.vector_length
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        return [await self.embed(text) for text in texts]
+
+
+class TestWriteSideVectorWidthRefusal:
+    """A vector the store refuses to write is not reported as a search that could not run.
+
+    ``VectorDimensionMismatchError`` carries the thought's id for a write and
+    ``None`` for a query. The query case keeps its own message (see
+    ``TestVectorDimensionMismatch``); the write case says the thought was
+    stored and only its embedding is missing.
+    """
+
+    async def test_direct_write_refusal_does_not_read_as_a_failed_search(self) -> None:
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise VectorDimensionMismatchError(expected=5, actual=3, thought_id="t-secret-id")
+
+        text = str(excinfo.value)
+        assert "search_memory could not run" not in text
+        assert "thought was stored" in text.lower()
+        assert "embedding could not be written" in text
+        assert "retrying will not help" in text.lower()
+        assert "whoever operates this server" in text
+        assert "t-secret-id" not in text
+        assert "5" not in text
+        assert "3" not in text
+        _assert_no_leak(text)
+
+    async def test_direct_query_refusal_keeps_the_search_message(self) -> None:
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise VectorDimensionMismatchError(expected=5, actual=3)
+
+        assert str(excinfo.value).startswith("search_memory could not run")
+
+    async def test_store_thought_over_the_wire_says_the_thought_was_stored(self) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            provider.vector_length = 2  # every vector is now shorter than the declared width
+
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "store_thought",
+                    {
+                        "essence": "Tea steeping notes",
+                        "content": "Steep gently.",
+                        "thought_id": "drift-1",
+                    },
+                )
+
+            # State first: the thought is committed before auto-embed runs.
+            assert await backend.get_thought("drift-1") is not None
+            assert result.is_error is True
+            text = _error_text(result.content)
+            assert "search_memory could not run" not in text
+            assert "thought was stored" in text.lower()
+            assert "drift-1" not in text
+            _assert_no_leak(text)
+
+    async def test_update_thought_over_the_wire_does_not_promise_the_thought_is_unfindable(
+        self,
+    ) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            async with _client_for(backend) as client:
+                stored = await client.call_tool(
+                    "store_thought",
+                    {
+                        "essence": "Tea steeping notes",
+                        "content": "Steep gently.",
+                        "thought_id": "drift-2",
+                    },
+                )
+                assert stored.is_error is False
+                provider.vector_length = 2  # the re-embed is now shorter than the declared width
+
+                result = await client.call_tool(
+                    "update_thought",
+                    {"thought_id": "drift-2", "content": "Steep for three minutes."},
+                )
+
+            # State first: the update is committed, and the earlier vector stays.
+            updated = await backend.get_thought("drift-2")
+            assert updated is not None
+            assert updated.content == "Steep for three minutes."
+            assert await backend.get_embedding("drift-2") is not None
+            assert result.is_error is True
+            text = _error_text(result.content)
+            assert "new embedding could not be written" in text
+            assert "earlier embedding" in text
+            assert "will not find this thought" not in text
+            assert "drift-2" not in text
+            _assert_no_leak(text)
+
+
+class TestMemoryStatsEmbeddingCoverage:
+    """``memory_stats`` and ``engrava://stats`` carry the store's embedding coverage."""
+
+    async def test_embedded_thoughts_are_counted_with_their_model(self) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            async with _client_for(backend) as client:
+                for thought_id in ("cov-1", "cov-2"):
+                    stored = await client.call_tool(
+                        "store_thought",
+                        {"essence": "Tea notes", "content": "Steep.", "thought_id": thought_id},
+                    )
+                    assert stored.is_error is False
+                result = await client.call_tool("memory_stats", {})
+
+            assert result.is_error is False
+            coverage = result.structured_content["metrics"]["embeddings"]  # type: ignore[index]
+            assert coverage == {
+                "eligible": 2,
+                "embedded": 2,
+                "missing": 0,
+                "model_name": "width-drift-model",
+                "dimension": 3,
+            }
+
+    async def test_a_thought_whose_embedding_failed_counts_as_missing(self) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            async with _client_for(backend) as client:
+                await client.call_tool(
+                    "store_thought",
+                    {"essence": "Tea notes", "content": "Steep.", "thought_id": "cov-ok"},
+                )
+                provider.vector_length = 2
+                await client.call_tool(
+                    "store_thought",
+                    {"essence": "Coffee notes", "content": "Grind.", "thought_id": "cov-gap"},
+                )
+                result = await client.call_tool("memory_stats", {})
+
+            coverage = result.structured_content["metrics"]["embeddings"]  # type: ignore[index]
+            assert coverage["eligible"] == 2
+            assert coverage["embedded"] == 1
+            assert coverage["missing"] == 1
+
+    async def test_a_store_without_embeddings_reports_none(self, store: SqliteEngravaCore) -> None:
+        async with _client_for(store) as client:
+            result = await client.call_tool("memory_stats", {})
+
+        assert result.structured_content["metrics"]["embeddings"] is None  # type: ignore[index]
+
+
+class TestExcusedTypesAreUnreachable:
+    """What the excuses in ``_OUT_OF_SCOPE`` rest on, pinned where a tool could change it."""
+
+    async def test_the_tool_surface_the_excuses_were_probed_on(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # Several excuses say "no tool calls X". A tool added later can make one
+        # reachable, so a change to this set is the moment to re-run the census
+        # and re-read every entry that names what no tool does.
+        async with _client_for(store) as client:
+            names = sorted(tool.name for tool in (await client.list_tools()).tools)
+
+        assert names == sorted(
+            [
+                "delete_edge",
+                "delete_thought",
+                "get_edges",
+                "get_thought",
+                "link_thoughts",
+                "list_edges",
+                "list_memory",
+                "memory_stats",
+                "query_memory",
+                "search_keywords",
+                "search_memory",
+                "store_thought",
+                "update_thought",
+            ]
+        )
+
+    async def test_deleting_an_absent_edge_returns_false_instead_of_raising(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        async with _client_for(store) as client:
+            result = await client.call_tool("delete_edge", {"edge_id": "no-such-edge"})
+
+        assert result.is_error is False
+        assert result.structured_content == {"deleted": False}
+
+    async def test_no_tool_forwards_an_engine_owned_field_or_a_revision_token(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: dict[str, dict[str, object]] = {}
+
+        def _spy(name: str) -> None:
+            original = getattr(store, name)
+
+            async def _recorded(*args: object, **kwargs: object) -> object:
+                seen[name] = dict(kwargs)
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(store, name, _recorded)
+
+        for name in ("update_thought", "create_thought", "delete_thought", "create_edge"):
+            _spy(name)
+
+        async with _client_for(store) as client:
+            await client.call_tool(
+                "update_thought",
+                {
+                    "thought_id": "thought-alpha",
+                    "essence": "Coffee grinding notes",
+                    "content": "Grind just before brewing.",
+                    "priority": "P1",
+                    "lifecycle_status": "ACTIVE",
+                    "confidence": 0.5,
+                    "confirmation_count": 9,
+                    "expected_revision": "r1",
+                },
+            )
+            await client.call_tool("store_thought", {"essence": "Another note", "content": "x"})
+            await client.call_tool(
+                "link_thoughts",
+                {
+                    "from_thought_id": "thought-alpha",
+                    "to_thought_id": "thought-beta",
+                    "edge_type": "ASSOCIATED",
+                },
+            )
+            await client.call_tool("delete_thought", {"thought_id": "thought-beta"})
+
+        engine_owned = {
+            "confirmation_count",
+            "access_count",
+            "last_accessed_at",
+            "action_outcome_score",
+        }
+        assert set(seen["update_thought"]) == {
+            "essence",
+            "content",
+            "priority",
+            "lifecycle_status",
+            "confidence",
+        }
+        assert not engine_owned & set(seen["update_thought"])
+        assert set(seen) == {"update_thought", "create_thought", "create_edge", "delete_thought"}
+        for kwargs in seen.values():
+            assert "expected_revision" not in kwargs
+
+    async def test_search_succeeds_on_a_provider_that_learns_its_dimension_while_embedding(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The four built-in providers a configuration can build learn their
+        # dimension from their first embedding. Search embeds the query before the
+        # vector search reads the dimension, so the unknown-dimension error never
+        # reaches the client through them.
+        class _LearnsOnFirstEmbed:
+            model_name = "learns-on-first-embed"
+
+            def __init__(self) -> None:
+                self._dimension: int | None = None
+
+            @property
+            def dimension(self) -> int:
+                if self._dimension is None:
+                    msg = "Dimension not yet known."
+                    raise engrava_exceptions.EmbeddingDimensionUnknownError(msg)
+                return self._dimension
+
+            async def embed(self, text: str) -> list[float]:
+                del text
+                self._dimension = 4
+                return [0.1] * 4
+
+            async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+                return [await self.embed(text) for text in texts]
+
+        monkeypatch.setattr(store, "_embedding_provider", _LearnsOnFirstEmbed())
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("search_memory", {"query_text": "coffee"})
+
+        assert result.is_error is False

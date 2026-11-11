@@ -43,6 +43,7 @@ are independent.
 | `0.5.x` | `>=0.5,<0.6` |
 | `0.6.x` | `>=0.6,<0.7` |
 | `0.7.x` | `>=0.7,<0.8` |
+| `0.8.x` | `>=0.8,<0.9` |
 
 The dependency range is the source of truth. Normal installs resolve a compatible
 `engrava` automatically; if you pin `engrava` yourself, keep it within that range. If no
@@ -297,12 +298,19 @@ the query's own `LIMIT`; without one, a `LIMIT` outside 1–5000 is refused.
 `get_edges` traverses a thought's edges by direction (`IN` / `OUT` / `BOTH`);
 with `limit`, at most that many edges, the highest-weight ones first, and
 without it, every edge. `list_edges` browses edges filtered by type, source,
-or metadata.
+or metadata, ordered by descending `created_cycle` and, among edges that tie, by
+descending `edge_id`; every edge written through this server has `created_cycle`
+0, so they come back in descending `edge_id` order, which says nothing about
+when they were created.
 
 `link_thoughts` accepts optional edge `metadata` (JSON fields that `list_edges`
-can filter on). `search_memory` accepts an optional `recency_now` (ISO-8601
-timestamp) giving the moment to measure age against (transaction time); recency
-takes part in the ranking only when you pass it.
+can filter on). It refuses the `SUPERSEDES` edge type, which the store writes
+itself when one thought replaces another. `memory_stats` and `engrava://stats`
+report embedding coverage: how many thoughts that should have an embedding have
+one, how many have none, and the recorded model and dimension. `search_memory`
+accepts an optional `recency_now` (ISO-8601 timestamp) giving the moment to
+measure age against (transaction time); recency takes part in the ranking only
+when you pass it.
 
 ## Development
 

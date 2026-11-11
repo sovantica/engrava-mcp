@@ -15,9 +15,9 @@ Four classes of false self-description are covered:
   Records, which live in the library and the CLI only.
 * Every description of cycle-ordered output says so honestly: highest
   cognitive cycle first, never "newest" or "most recently updated" — and,
-  since every MCP-created thought or edge ties at cycle 0 and the
-  underlying queries carry no tiebreaker, never a promise about what that
-  tied order *is* either (not "insertion order", not "deterministic", not
+  since every MCP-created thought ties at cycle 0 and the underlying query
+  carries no tiebreaker, never a promise about what that tied order *is*
+  either (not "insertion order", not "deterministic", not
   "stable", not "write order") or about it representing recency (not
   "latest").
 * ``delete_thought`` states its cascade, and ``update_thought`` is not
@@ -77,12 +77,13 @@ _FORBIDDEN_RECENCY_PATTERNS = (
 #: only the ``query_memory`` tool exposes no separate ``offset`` argument.
 _FALSE_GRAMMAR_OFFSET_CLAIM = re.compile(r"grammar has no ``?OFFSET``?", re.IGNORECASE)
 
-#: Phrases that promise a specific order *among cycle ties* (thoughts or
-#: edges sharing the same ``updated_cycle`` / ``created_cycle``). The
-#: underlying queries are ``ORDER BY <cycle column> DESC`` with no
-#: tiebreaker, so SQLite guarantees nothing about the relative order of
-#: equal values — observing one order in a probe is one execution, not a
-#: contract. ``insertion order`` names such an order outright.
+#: Phrases that promise a specific order *among cycle ties* of thoughts (rows
+#: sharing the same ``updated_cycle``). That underlying query is ``ORDER BY
+#: updated_cycle DESC`` with no tiebreaker, so SQLite guarantees nothing about
+#: the relative order of equal values. (``list_edges`` is different: engrava
+#: breaks its ties by descending ``edge_id``, and its description says so.)
+#: Observing one order in a probe is one execution, not a contract.
+#: ``insertion order`` names such an order outright.
 #: ``deterministic`` states the same guarantee as a property of the browse
 #: itself ("Deterministic, unranked browse...") rather than of a named
 #: order — a paraphrase, not a repeat, which is exactly what a

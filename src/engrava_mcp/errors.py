@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Literal
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 from engrava import (
     ActionStatus,
@@ -28,6 +29,7 @@ from engrava import (
     VectorDimensionMismatchError,
     WriteContentionError,
     WriteLockTimeoutError,
+    parse,
 )
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
@@ -37,7 +39,7 @@ from pydantic import ValidationError
 from engrava_mcp.constants import FIND_QUERY_EXAMPLE, SQLITE_MAX_BOUND_INT, SQLITE_MIN_BOUND_INT
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
     from engrava import SqliteEngravaCore
 
@@ -114,10 +116,11 @@ class EmbeddingQueryNotSupportedError(ValueError):
     The embedding table's ``vector_blob`` column holds the raw stored
     embedding as bytes.  ``SELECT *`` (what the executor runs for every
     ``FIND``) returns it verbatim, and a tool result crosses the wire as
-    JSON — bytes have no JSON representation, so a successful, in-range query
-    against this table cannot be returned at all; without this guard it fails
-    only after ``query_memory_impl`` has already returned, deep inside
-    MCPServer's own response serialisation, as a raw, unmapped ``TypeError``
+    JSON — bytes have no JSON representation, so a query against this table
+    whose result contains vector blobs cannot be returned (an empty result
+    serialises); without this guard that query fails only after
+    ``query_memory_impl`` has already returned, deep inside MCPServer's own
+    response serialisation, as a raw, unmapped ``TypeError``
     that :func:`_tool_errors` never sees (its ``try``/``except`` has already
     exited by the time serialisation runs). Refusing the table outright, at
     the query boundary, converts that unreachable-message crash into an
@@ -376,33 +379,298 @@ _DELETE_BUSY_MESSAGE = (
 )
 
 
+#: Client-facing message for ``delete_thought`` when the database itself
+#: refuses the delete outright -- a constraint, or an installed trigger
+#: (for example a ``BEFORE DELETE`` trigger issuing ``RAISE(ROLLBACK)``)
+#: raising a non-busy ``sqlite3.IntegrityError``. A ``RAISE(ROLLBACK)``
+#: trigger ends the whole transaction itself, before engrava's own savepoint
+#: unwind ever runs -- ``self._db.in_transaction`` is already ``False`` by
+#: the time it would, so the unwind is skipped entirely (there is nothing
+#: left to roll back or release) and never fails. The store therefore stays
+#: usable afterwards -- pinned by ``TestDeleteThoughtTriggerVeto`` (a read
+#: succeeds, and a second guarded write reaches the trigger and receives its
+#: refusal). That test shows it for ``RAISE(ROLLBACK)``. For another
+#: refusal (``RAISE(ABORT)``, ``RAISE(FAIL)``, a constraint) the store is
+#: usable only if engrava's savepoint unwind succeeded; if it failed, the
+#: connection is quarantined and the original ``IntegrityError`` is still
+#: raised. The guard therefore reads once before using this message: a read
+#: that raises ``ConnectionQuarantinedError`` gets
+#: :data:`_DELETE_VETO_QUARANTINED_MESSAGE`, and any other failed read gets
+#: :data:`_DELETE_VETO_UNCONFIRMED_MESSAGE`; neither promises a retry outcome.
+#: The raw message, which can be arbitrary text the trigger's author chose, is
+#: never echoed.
+_DELETE_VETO_MESSAGE = (
+    "delete_thought was refused: a database constraint or an installed trigger "
+    "vetoed the delete. Nothing was deleted. Retrying will raise the same "
+    "refusal unless whatever that guard enforces changes -- report this to "
+    "whoever operates the server if the delete is expected to succeed."
+)
+
+
+#: Client-facing message for a ``delete_thought`` veto when the read afterwards
+#: raised ``ConnectionQuarantinedError``. A failed savepoint unwind quarantines
+#: the connection and leaves the original ``IntegrityError`` in place, so a
+#: retry meets the unusable-store message instead of the same refusal. It
+#: promises no retry outcome and does not say whether anything was deleted.
+_DELETE_VETO_QUARANTINED_MESSAGE = (
+    "delete_thought was refused: a database constraint or an installed trigger "
+    "vetoed the delete, and the store is now unusable, so whether the thought "
+    "was deleted could not be confirmed. The server needs to be restarted -- "
+    "report this to whoever operates the server."
+)
+
+#: Client-facing message for a ``delete_thought`` veto when the read afterwards
+#: failed for a reason other than quarantine (a damaged stored record, say).
+#: Whether a restart would help is not known, so it gives no restart advice,
+#: and it promises no retry outcome.
+_DELETE_VETO_UNCONFIRMED_MESSAGE = (
+    "delete_thought was refused: a database constraint or an installed trigger "
+    "vetoed the delete, and a read afterwards failed, so whether the thought "
+    "was deleted could not be confirmed. Read it back with get_thought before "
+    "retrying."
+)
+
+
+async def _read_after_veto(
+    store: SqliteEngravaCore, thought_id: str
+) -> Literal["readable", "quarantined", "failed"]:
+    """Read once through ``store`` after a ``delete_thought`` veto and classify the result.
+
+    engrava quarantines a connection when a failed write's own recovery fails,
+    and every later operation then raises ``ConnectionQuarantinedError``; one
+    read shows whether that happened. Any other failure of the read (a damaged
+    record, say) says nothing about the connection. The read runs with access
+    tracking suppressed, like this module's other diagnostic reads.
+    Cancellation propagates.
+
+    Args:
+        store: The store to read through.
+        thought_id: The id to read; its presence is not examined.
+
+    Returns:
+        ``"readable"`` when the read returned, ``"quarantined"`` when it raised
+        ``ConnectionQuarantinedError``, ``"failed"`` for any other ``Exception``.
+
+    """
+    try:
+        async with store.suppress_access_tracking():
+            await store.get_thought(thought_id)
+    except ConnectionQuarantinedError:
+        return "quarantined"
+    except Exception:  # noqa: BLE001 -- any other failure leaves the connection state unknown
+        return "failed"
+    return "readable"
+
+
+async def _delete_thought_residual_message(store: SqliteEngravaCore, thought_id: str) -> str:
+    """Build the client-facing message for an unrecognised ``delete_thought`` failure.
+
+    Covers what this module does not otherwise classify -- a failed journal
+    append, or a failure while unwinding one. ``delete_thought``'s own delete
+    and its journal append are one
+    failure-atomic unit (``SqliteEngravaCore._write_readback_savepoint``), so
+    a failure in either unwinds both and leaves the thought exactly as it
+    was. But when the unwind's own ``ROLLBACK TO`` / ``RELEASE`` also fails,
+    engrava can no longer prove that, and quarantines the connection instead
+    of guessing -- every later call then fails fast with
+    ``ConnectionQuarantinedError``. This function cannot always tell the two
+    cases apart from here, so -- mirroring :func:`_store_thought_busy_message`'s
+    shape -- it reads the attempted id back once and reports only what that
+    one read found, never a durability claim the read cannot support. The
+    read runs with access tracking suppressed, for the same reason that
+    function's own read does.
+
+    Args:
+        store: The store to read ``thought_id`` back from.
+        thought_id: The id ``store.delete_thought`` attempted.
+
+    Returns:
+        The message text, unprefixed by MCPServer's own
+        ``"Error executing tool <name>: "`` wrapper.
+
+    """
+    try:
+        async with store.suppress_access_tracking():
+            found = await store.get_thought(thought_id)
+    except Exception:  # noqa: BLE001 -- the read-back itself can fail for any reason
+        return (
+            "delete_thought ended with an error this server does not recognise, "
+            "so whether the thought was deleted could not be confirmed. Read it "
+            "back with get_thought before retrying."
+        )
+    if found is None:
+        return (
+            "delete_thought ended with an error this server does not recognise, "
+            "so whether the thought was deleted could not be confirmed. A read "
+            "just now found no thought with this id."
+        )
+    return (
+        "delete_thought ended with an error this server does not recognise. A "
+        "read just now found the thought is still present, so nothing was "
+        "deleted, and retrying is safe."
+    )
+
+
+@asynccontextmanager
+async def _delete_thought_guard(store: SqliteEngravaCore, thought_id: str) -> AsyncIterator[None]:
+    """Map every ``store.delete_thought`` failure this server recognises to a curated message.
+
+    Wraps only the ``store.delete_thought`` call itself, never
+    :func:`delete_thought_impl`'s own argument handling. Three classes are
+    curated here, each reached before :func:`_tool_errors`'s own chain ever
+    sees the exception:
+
+    * a busy ``sqlite3.OperationalError`` (:func:`_is_busy_error`) --
+      :data:`_DELETE_BUSY_MESSAGE`, the same text :func:`_busy_guard` raises
+      for ``delete_edge``'s busy case;
+    * a non-busy ``sqlite3.IntegrityError`` -- a database constraint or an
+      installed trigger (a ``BEFORE DELETE`` trigger issuing
+      ``RAISE(ROLLBACK)``, for one) vetoing the delete outright --
+      :data:`_DELETE_VETO_MESSAGE` when one read through the store then
+      succeeds, :data:`_DELETE_VETO_QUARANTINED_MESSAGE` when it raises
+      ``ConnectionQuarantinedError`` (a failed unwind), and
+      :data:`_DELETE_VETO_UNCONFIRMED_MESSAGE` for any other read failure;
+    * anything else -- a failed journal append, a failure unwinding one, or a
+      non-busy ``sqlite3.OperationalError`` from the driver itself -- is
+      classified exactly once through :func:`_tool_errors`'s own ordered
+      chain (the same ``async with _tool_errors(): raise`` dispatch
+      :func:`_residual_write_guard` uses): a typed engrava error that chain
+      already curates (``WriteContentionError``, ``WriteLockTimeoutError``,
+      a derived-record failure, and so on) keeps its own, accurate message
+      unchanged, never the read-back's "does not recognise" wording. Only
+      what that chain does *not* curate falls through to
+      :func:`_delete_thought_residual_message`'s read-back. A non-busy
+      ``OperationalError`` is one example that reaches the read-back this
+      way (unless some future ``_tool_errors`` branch comes to curate it
+      too): a non-busy ``OperationalError`` raised by the driver itself
+      during the delete (the driver's own "statement failed" report).
+      :func:`_tool_errors` has no branch for a raw
+      ``OperationalError``, so classifying it changes nothing -- it is
+      deliberately *not* re-raised unchanged the way :func:`_busy_guard`
+      leaves it for ``create_edge`` / ``delete_edge``, because leaving it raw
+      here would reproduce, for that type, the same generic-SDK-error gap
+      this guard exists to close.
+
+    A ``ConnectionQuarantinedError`` that ``store.delete_thought`` itself
+    raises passes through unchanged: :func:`_tool_errors`'s own,
+    already-curated branch for that type handles it, and re-classifying it
+    here would only risk masking it behind the generic residual message.
+    When a failure's own recovery quarantines the connection (the savepoint
+    unwind also fails), ``store.delete_thought`` preserves and raises the
+    original failure (a failed journal append stays a ``RuntimeError``, chained
+    from the unwind's ``OperationalError``), not the quarantine. That failure is
+    then classified like any other: an ``IntegrityError`` takes the first
+    branch, whose read meets the quarantine and gets
+    :data:`_DELETE_VETO_QUARANTINED_MESSAGE`; anything else this module does not
+    recognise takes the residual branch, whose read-back meets the quarantine,
+    fails, and reports the conservative "could not be confirmed" text.
+
+    Args:
+        store: The store ``store.delete_thought`` writes through. Used only
+            by the residual read-back.
+        thought_id: The id ``store.delete_thought`` attempted -- forwarded to
+            the residual read-back.
+
+    Yields:
+        ``None``; the caller runs the guarded ``store.delete_thought`` call
+        inside the ``with``.
+
+    Raises:
+        ToolError: When the guarded call raises a busy ``sqlite3.OperationalError``,
+            a non-busy ``sqlite3.IntegrityError``, a typed engrava error
+            :func:`_tool_errors` curates, or any other exception this module
+            does not otherwise recognise.
+
+    """
+    try:
+        yield
+    except sqlite3.IntegrityError as exc:
+        outcome = await _read_after_veto(store, thought_id)
+        if outcome == "quarantined":
+            raise ToolError(_DELETE_VETO_QUARANTINED_MESSAGE) from exc
+        if outcome == "failed":
+            raise ToolError(_DELETE_VETO_UNCONFIRMED_MESSAGE) from exc
+        raise ToolError(_DELETE_VETO_MESSAGE) from exc
+    except ConnectionQuarantinedError:
+        raise
+    except sqlite3.OperationalError as exc:
+        if _is_busy_error(exc):
+            raise ToolError(_DELETE_BUSY_MESSAGE) from exc
+        await _raise_delete_thought_residual(store, thought_id, exc)
+    except Exception as exc:  # noqa: BLE001 -- the residual classifier handles any type
+        await _raise_delete_thought_residual(store, thought_id, exc)
+
+
+async def _raise_delete_thought_residual(
+    store: SqliteEngravaCore, thought_id: str, exc: Exception
+) -> NoReturn:
+    """Classify an unrecognised ``delete_thought`` failure once, then raise.
+
+    Shared tail of :func:`_delete_thought_guard`'s last two ``except``
+    clauses: runs :func:`_tool_errors`'s own ordered chain exactly once, by
+    re-raising ``exc`` inside a nested ``async with _tool_errors():`` --
+    mirroring :func:`_residual_write_guard`'s identical dispatch. Every
+    current mapping branch there raises ``ToolError(msg) from exc``, so a
+    caught :class:`ToolError` whose ``__cause__ is exc`` is a curated result:
+    re-raised unchanged. Anything else -- the same exception re-raised
+    because no branch names its type, or a new exception raised while a
+    branch was composing its message -- is residual, and gets
+    :func:`_delete_thought_residual_message`'s read-back instead.
+
+    Args:
+        store: The store ``store.delete_thought`` writes through, forwarded
+            to the residual read-back.
+        thought_id: The id ``store.delete_thought`` attempted, forwarded to
+            the residual read-back.
+        exc: The exception :func:`_delete_thought_guard` caught.
+
+    Raises:
+        ToolError: ``exc`` re-raised with its own curated message when
+            :func:`_tool_errors` recognises it, otherwise with
+            :func:`_delete_thought_residual_message`'s read-back text.
+
+    """
+    try:
+        async with _tool_errors():
+            raise exc  # noqa: TRY301 -- deliberate: dispatches exc through _tool_errors' own chain
+    except ToolError as out:
+        if out.__cause__ is exc:
+            raise
+        message = await _delete_thought_residual_message(store, thought_id)
+        raise ToolError(message) from exc
+    except Exception:  # noqa: BLE001 -- anything _tool_errors itself raised is also residual
+        message = await _delete_thought_residual_message(store, thought_id)
+        raise ToolError(message) from exc
+
+
 @asynccontextmanager
 async def _busy_guard(message: str) -> AsyncIterator[None]:
     """Map a busy ``sqlite3.OperationalError`` from one store call to a curated ``ToolError``.
 
-    Shared by :func:`link_thoughts_impl` (around ``store.create_edge``),
-    :func:`delete_thought_impl` (around ``store.delete_thought``) and
+    Shared by :func:`link_thoughts_impl` (around ``store.create_edge``) and
     :func:`delete_edge_impl` (around ``store.delete_edge``) -- one guard,
-    parameterised by *message*, rather than three copies. The ``with`` wraps
-    that single store call only, never the surrounding tool body, so a
+    parameterised by *message*, rather than two copies. ``delete_thought``
+    has its own guard, :func:`_delete_thought_guard`, which curates two
+    further failure classes a plain busy check does not cover. The ``with``
+    wraps that single store call only, never the surrounding tool body, so a
     failure in this module's own argument handling is never mistaken for a
     store failure.
 
-    Each of the three guarded calls, when it opens its own transaction,
+    Each of the two guarded calls, when it opens its own transaction,
     takes the write lock (``BEGIN IMMEDIATE``) before its database reads
     and writes. A failure in its write unit (the write and its journal
-    append -- and, for ``delete_thought``, the vector purge) or in its
-    commit is rolled back, or the connection quarantined if that rollback
-    itself fails, and nothing is written after the commit. And a plain
-    ``ROLLBACK`` cannot report ``SQLITE_BUSY``. So a busy error from any
-    of the three calls means that call's own write did not happen, and
+    append) or in its commit is rolled back, or the connection quarantined
+    if that rollback itself fails, and nothing is written after the commit.
+    And a plain ``ROLLBACK`` cannot report ``SQLITE_BUSY``. So a busy error
+    from either call means that call's own write did not happen, and
     retrying is safe.
 
     Args:
         message: The client-facing text to raise when the guarded call fails
             with a busy error -- :data:`_LINK_THOUGHTS_BUSY_MESSAGE` for
-            ``create_edge``, :data:`_DELETE_BUSY_MESSAGE` for the two delete
-            calls.
+            ``create_edge``, :data:`_DELETE_BUSY_MESSAGE` for
+            ``delete_edge`` (``delete_thought``'s busy case raises the same
+            text through :func:`_delete_thought_guard` instead).
 
     Yields:
         ``None``; the caller runs the guarded store call inside the ``with``.
@@ -424,27 +692,26 @@ async def _busy_guard(message: str) -> AsyncIterator[None]:
 
 
 class _ResidualWriteError(Exception):
-    """Wraps a write-path exception :func:`_tool_errors`'s own chain does not curate.
+    """Wraps a ``store_thought`` write-path exception :func:`_tool_errors` does not curate.
 
-    :func:`_residual_write_guard` wraps both ``store.create_thought`` (in
-    :func:`store_thought_impl`) and ``store.update_thought`` (in
-    :func:`update_thought_impl`) -- one guard, phase-agnostic: nothing here
-    distinguishes which of a call's several post-commit steps raised, or
-    whether the exception fired before the write's own commit or after it.
-    "Residual" is defined by what :func:`_tool_errors`'s own chain does with
-    the exception, not by a hand-maintained list of types: the chain re-raised
-    it unchanged (its type is unnamed, or it is a named type no branch
-    curates -- a bare ``ValueError`` matching neither recognised prefix, an
-    unrecognised ``sqlite3.IntegrityError``, an unbranched
+    :func:`_residual_write_guard` wraps ``store.create_thought`` (in
+    :func:`store_thought_impl`). ``store.update_thought`` is answered by
+    :func:`_update_thought_post_write_message` and never reaches this type.
+    "Residual" is defined by what :func:`_tool_errors`'s own chain
+    does with the exception, not by a hand-maintained list of types: the
+    chain re-raised it unchanged (its type is unnamed, or it is a named type
+    no branch curates -- a bare ``ValueError`` matching neither recognised
+    prefix, an unrecognised ``sqlite3.IntegrityError``, an unbranched
     :class:`~engrava.EngravaError` subclass), or classifying it raised
     something new (an extension's ``__str__`` that itself raises, say), or the
     guarded call raised a :class:`ToolError` itself, which the chain has no
     branch for and so passes through unchanged. See
     :func:`_residual_write_guard` for how that is decided. A busy
-    ``sqlite3.OperationalError`` from ``store.create_thought`` is a known
-    category, not a residual one: :func:`_residual_write_guard` recognises
-    and answers it before this classification ever runs, so it never becomes
-    a :class:`_ResidualWriteError`.
+    ``sqlite3.OperationalError``, or a typed ``WriteContentionError``, from
+    ``store.create_thought`` is a known category, not a residual one:
+    :func:`_residual_write_guard` recognises and answers both before this
+    classification ever runs, so neither ever becomes a
+    :class:`_ResidualWriteError`.
 
     Because a residual exception may have fired either before or after the
     write's own commit, and this guard cannot tell which, the message this
@@ -459,24 +726,22 @@ class _ResidualWriteError(Exception):
     not a diagnostic string engrava wrote.
 
     Args:
-        tool: Which tool's write raised -- ``"store_thought"`` or
-            ``"update_thought"`` -- so :func:`_tool_errors` states the right
-            fact (stored, or applied) as unconfirmed.
-        thought_id: The identifier the write attempted: the caller-supplied
-            or server-generated id for ``store_thought``, or the caller's own
-            id for ``update_thought``. Not an internal value, so it is safe
-            to hand back as the id to check.
+        tool: Always ``"store_thought"``. It is a field because it names the
+            tool in this exception's own message (see ``__init__`` below), and because
+            :func:`_residual_write_guard` builds this exception the same
+            way for its one remaining call site, which only ever reaches
+            here when ``tool`` is ``"store_thought"``.
+        thought_id: The caller-supplied or server-generated identifier the
+            write attempted. Not an internal value, so it is safe to hand
+            back as the id to check.
         deduplicate: The ``store_thought`` call's own ``deduplicate`` value.
-            Unused for ``update_thought``, which has no such argument: the
-            asymmetry in what reading ``thought_id`` back can prove applies
-            only to ``store_thought``.
 
     """
 
     def __init__(
         self,
         *,
-        tool: Literal["store_thought", "update_thought"],
+        tool: Literal["store_thought"],
         thought_id: str,
         deduplicate: bool = False,
     ) -> None:
@@ -489,19 +754,29 @@ class _ResidualWriteError(Exception):
 async def _store_thought_busy_message(
     store: SqliteEngravaCore, thought_id: str, *, deduplicate: bool
 ) -> str:
-    """Build the client-facing message for a busy ``create_thought``.
+    """Build the client-facing message for a contended ``create_thought``.
 
-    Unlike ``create_edge`` (:data:`_LINK_THOUGHTS_BUSY_MESSAGE`),
-    ``create_thought``'s commit is followed by several steps that can each
-    still raise (auto-embed, hygiene cleanup, the configured hooks class,
-    derived-record dispatch), so a busy error here establishes nothing about
-    whether the thought was stored: it can come from before that commit or
-    from any of those later steps. This reads the attempted id back once,
-    with :meth:`~engrava.SqliteEngravaCore.get_thought`, and reports only
-    what that one read found -- never what this call did, and never a
-    durability or retry-safety claim the read cannot support: a present
-    thought could equally be a pre-existing one this call never touched, and
-    a read-then-report is a snapshot, not proof of what a retry would do.
+    Shared by two callers in :func:`_residual_write_guard`: a busy
+    ``sqlite3.OperationalError`` from ``store.create_thought`` itself, and a
+    typed ``WriteContentionError`` raised by a later step of the same call
+    (an ``on_store`` hook's own guarded write, say) -- see that function for
+    why both reach this helper rather than :func:`_tool_errors`'s generic
+    ``WriteContentionError`` branch. Unlike ``create_edge``
+    (:data:`_LINK_THOUGHTS_BUSY_MESSAGE`), ``create_thought``'s commit is
+    followed by several steps that can each still raise (auto-embed, hygiene
+    cleanup, the configured hooks class, derived-record dispatch), so
+    contention here establishes nothing about whether the thought was
+    stored: it can come from before that commit or from any of those later
+    steps. This reads the attempted id back once, with
+    :meth:`~engrava.SqliteEngravaCore.get_thought`, and reports only what
+    that one read found -- never what this call did, and never a durability
+    or retry-safety claim the read cannot support: a present thought could
+    equally be a pre-existing one this call never touched, and a
+    read-then-report is a snapshot, not proof of what a retry would do. The
+    read runs with access tracking suppressed (the same mechanism
+    ``read_only.py`` uses): it is this module's own diagnostic machinery, not
+    a caller retrieval, and must not feed the store's access-frequency
+    signal.
 
     Args:
         store: The store to read the attempted id back from.
@@ -519,7 +794,8 @@ async def _store_thought_busy_message(
 
     """
     try:
-        found = await store.get_thought(thought_id)
+        async with store.suppress_access_tracking():
+            found = await store.get_thought(thought_id)
     except Exception:  # noqa: BLE001 -- the read-back itself can fail for any reason
         if deduplicate:
             return (
@@ -550,6 +826,259 @@ async def _store_thought_busy_message(
     )
 
 
+class _PostWriteOutcome(Enum):
+    """Which outcome a failed write's single confirming read landed in."""
+
+    #: The confirming read itself raised.
+    READ_FAILED = auto()
+    #: The confirming read met a stored thought engrava cannot decode.
+    DAMAGED = auto()
+    #: The read succeeded and found no thought with the id at all.
+    NOT_FOUND = auto()
+    #: The read succeeded and the thought holds every value ``expected`` named.
+    MATCHES = auto()
+    #: The read succeeded but at least one field in ``expected`` does not match.
+    MISMATCH = auto()
+
+
+async def _post_write_read_back(
+    store: SqliteEngravaCore, thought_id: str, expected: Mapping[str, object]
+) -> _PostWriteOutcome:
+    """Read ``thought_id`` back once and classify which outcome applies.
+
+    ``update_thought`` commits, then re-embeds when essence or
+    content changed (``_auto_embed_thought``), re-binds a consolidated
+    reflection that summarised the member whose vector just moved
+    (``_rebind_after_write``, after that re-embed only), and runs the TTL
+    cleanup of other records (``_maybe_auto_cleanup``, on its cadence) -- each
+    when the store's own configuration enables it, all of them *after* the
+    guarded ``UPDATE`` has already committed and the write lock has been
+    released.
+    Each of those can itself write and fail (a ``ValueError`` or a pydantic
+    ``ValidationError`` about a different record, a typed
+    ``WriteContentionError`` taking a write lock of its own, an embedding
+    error) -- and post-commit auto-embedding can pass a provider's own
+    exception through unchanged, whatever its type, so even
+    ``ThoughtNotFoundError``,
+    ``InvalidTransitionError`` and ``StaleDataError`` are reachable this way,
+    not only before the guarded write. With ``require_embedding`` on, engrava
+    converts an ordinary failure of the guarded embedding call to
+    ``EmbeddingGenerationError``; a
+    ``CorruptRecordError`` propagates unchanged, and a failure reading the
+    provider's ``model_name`` is not converted. No exception
+    type, and no class of types, can say which case applies. This reads the
+    row back once, with access tracking suppressed
+    (the same mechanism ``read_only.py`` uses, since this read is this
+    module's own diagnostic machinery, never a caller retrieval), and
+    compares it against what the call asked to set -- the only way left to
+    tell them apart. The read is a MindQL ``FIND`` through
+    ``store.execute_mindql``, which returns the stored columns and runs no
+    ``on_retrieve`` hook; ``get_thought`` returns the record a configured
+    hook produced, which can differ from what is stored. A ``FIND`` returns
+    raw column values, so it does not detect a payload that is valid text but
+    malformed JSON; a column that is not valid UTF-8 makes it raise
+    ``CorruptRecordError``, which this read reports as a damaged record. A
+    ``CorruptRecordError`` raised by the write itself is answered before this
+    read is made. A read is a snapshot: another writer can change the
+    thought between the call and this read, and a value found in place may
+    have been there before the call, not because of it -- callers using
+    :data:`_PostWriteOutcome.MATCHES` must not claim this call made the
+    change.
+
+    Reused as-is by a future write tool with the same post-commit shape
+    (``invalidate_thought``, which writes through ``update_thought``):
+    nothing here is specific to ``update_thought``'s own field names, and
+    building the final message from the returned outcome -- including any
+    per-exception-type detail for :data:`_PostWriteOutcome.MISMATCH` -- is
+    the caller's job, not this function's, for the same reason.
+
+    Args:
+        store: The store to read ``thought_id`` back from.
+        thought_id: The id the guarded write targeted.
+        expected: The field name -> value mapping the call asked to set.
+            Compared field by field against the thought read back; decides
+            only between :data:`_PostWriteOutcome.MATCHES` and
+            :data:`_PostWriteOutcome.MISMATCH`.
+
+    Returns:
+        The outcome that applies. A read that raises is an outcome, not an
+        exception, except cancellation, which propagates.
+
+    """
+    quoted = thought_id.replace("'", "''")
+    try:
+        query = parse(f"FIND thoughts WHERE thought_id = '{quoted}'")
+        async with store.suppress_access_tracking():
+            result = await store.execute_mindql(query)
+    except CorruptRecordError:
+        return _PostWriteOutcome.DAMAGED
+    except Exception:  # noqa: BLE001 -- the read-back itself can fail for any reason
+        return _PostWriteOutcome.READ_FAILED
+    if not result.rows:
+        return _PostWriteOutcome.NOT_FOUND
+    stored = result.rows[0]
+    if all(stored[field] == value for field, value in expected.items()):
+        return _PostWriteOutcome.MATCHES
+    return _PostWriteOutcome.MISMATCH
+
+
+#: Per-exception-type detail sentence for :data:`_PostWriteOutcome.MISMATCH`,
+#: appended to the base "does not show the requested values" text. Covers a
+#: named set of types for ``update_thought``; any other type gets
+#: no detail sentence at all, never a guess. Phrased as a plain report, true
+#: whatever this call actually wrote -- never "this call failed because" or
+#: a retry-safety claim, since a type here can also mean the write landed
+#: and a later step is what actually raised. ``InvalidTransitionError`` is
+#: deliberately not a row here: its own report comes from
+#: :func:`_invalid_transition_message` instead (see :func:`_mismatch_detail`),
+#: so the transition rule has exactly one owner rather than a second,
+#: hand-written copy that ``allowed_transitions()`` could contradict again.
+_MISMATCH_DETAIL_BY_TYPE: tuple[tuple[type[Exception], str], ...] = (
+    (WriteContentionError, "The store was busy."),
+    (WriteLockTimeoutError, "The store was busy."),
+    (StaleDataError, "Another write changed the thought."),
+)
+
+
+def _mismatch_detail(exc: Exception) -> str | None:
+    """Return the one-sentence report :data:`_PostWriteOutcome.MISMATCH` adds for ``exc``.
+
+    Args:
+        exc: The exception the guarded write raised.
+
+    Returns:
+        For ``InvalidTransitionError``, :func:`_invalid_transition_message`'s
+        own text (the one place that rule is built, from
+        ``allowed_transitions()``, never a second, hand-written copy). For a
+        type :data:`_MISMATCH_DETAIL_BY_TYPE` or :class:`~pydantic.ValidationError`
+        names, their own detail sentence. Otherwise ``None`` (no detail at
+        all -- never a guess at what an unrecognised type means).
+
+    """
+    if isinstance(exc, InvalidTransitionError):
+        return _invalid_transition_message(exc)
+    if isinstance(exc, ValidationError):
+        fields = ", ".join(
+            ".".join(str(part) for part in err.get("loc", ())) for err in exc.errors()
+        )
+        return f"The store reported invalid fields (check: {fields})." if fields else None
+    for exc_type, detail in _MISMATCH_DETAIL_BY_TYPE:
+        if isinstance(exc, exc_type):
+            return detail
+    return None
+
+
+def _damaged_record_message(record_kind: str | None) -> str:
+    """Return the message for a stored record engrava cannot decode.
+
+    The text is chosen by ``record_kind`` alone and echoes no stored data. It
+    makes no claim about what else the call did.
+
+    Args:
+        record_kind: ``CorruptRecordError.record_kind``: ``"thought"``,
+            ``"edge"`` or ``None``; ``None`` reads as a stored value.
+
+    Returns:
+        The client-facing message.
+
+    """
+    if record_kind == "thought":
+        subject = "A stored thought"
+    elif record_kind == "edge":
+        subject = "A stored edge"
+    else:
+        subject = "A stored value"
+    return (
+        f"{subject} could not be read: part of its saved data is damaged, "
+        "which can happen when the database file was edited or damaged "
+        "outside engrava. Retrying will not help -- "
+        "the stored record needs to be repaired or restored by whoever "
+        "operates this server."
+    )
+
+
+#: What is known when engrava refuses an embedding for its size: the refused
+#: vector is not the size this memory's embeddings use. It does not say which
+#: thought's embedding it was (a reflection re-binding after an update can be
+#: the one refused), and a provider can fail once, so it predicts nothing.
+_WIDTH_REFUSED_SENTENCE = (
+    "An embedding was refused because its size differs from the size this "
+    "memory's embeddings use. The embedding configuration may need to be "
+    "corrected by whoever operates this server."
+)
+
+
+async def _update_thought_post_write_message(
+    store: SqliteEngravaCore, thought_id: str, expected: Mapping[str, object], exc: Exception
+) -> str:
+    """Build the client-facing message for an ``update_thought`` failure.
+
+    A ``CorruptRecordError`` is answered with the damaged-record message and
+    no read. Any other ``Exception`` is answered from one read of the thought
+    (cancellation is not an ``Exception`` and is never answered here). No
+    outcome states what the call itself did, which step failed, that
+    nothing changed, or that retrying is safe -- a read-back is a snapshot,
+    and this module cannot know, from here, which of those happened.
+
+    Args:
+        store: The store ``store.update_thought`` writes through, forwarded
+            to :func:`_post_write_read_back`.
+        thought_id: The id the guarded write targeted.
+        expected: The field name -> value mapping the call asked to set,
+            forwarded to :func:`_post_write_read_back`.
+        exc: The exception ``store.update_thought`` raised. A
+            ``CorruptRecordError`` is answered with the damaged-record message
+            and no read. Otherwise it is consulted for
+            :data:`_PostWriteOutcome.MISMATCH`'s detail sentence
+            (:func:`_mismatch_detail`), and a ``VectorDimensionMismatchError``
+            with a ``thought_id`` adds the width sentence to the read-failed,
+            values-in-place and mismatch messages. The not-found and
+            damaged-read messages do not depend on it.
+
+    Returns:
+        The message text, unprefixed by MCPServer's own
+        ``"Error executing tool <name>: "`` wrapper.
+
+    """
+    if isinstance(exc, CorruptRecordError):
+        # engrava raises it before any write when the target is damaged, and a
+        # provider or a later step can raise it after the commit. The curated
+        # message makes no claim about what the call did, so it is true for both.
+        return _damaged_record_message(exc.record_kind)
+    outcome = await _post_write_read_back(store, thought_id, expected)
+    if outcome is _PostWriteOutcome.DAMAGED:
+        return _damaged_record_message("thought")
+    width = (
+        f" {_WIDTH_REFUSED_SENTENCE}"
+        if isinstance(exc, VectorDimensionMismatchError) and exc.thought_id is not None
+        else ""
+    )
+    if outcome is _PostWriteOutcome.READ_FAILED:
+        return (
+            f"Whether the change to {thought_id!r} is in place could not be confirmed, "
+            "because the confirming read failed too. Read the thought back with "
+            f"get_thought before retrying.{width}"
+        )
+    if outcome is _PostWriteOutcome.NOT_FOUND:
+        return (
+            f"No thought exists with id {thought_id!r}. Check the identifier, or use "
+            "search_memory or list_memory to find it."
+        )
+    if outcome is _PostWriteOutcome.MATCHES:
+        return (
+            f"A read just now found the requested values in place for {thought_id!r}, "
+            "so the call need not be repeated. The call itself still reported an "
+            f"error.{width}"
+        )
+    detail = _mismatch_detail(exc)
+    tail = f" {detail}" if detail else ""
+    return (
+        f"A read just now does not show the requested values for {thought_id!r}, and "
+        f"whether this call applied them could not be confirmed.{tail} Read the thought "
+        f"with get_thought before retrying.{width}"
+    )
+
+
 @asynccontextmanager
 async def _residual_write_guard(
     *,
@@ -557,28 +1086,59 @@ async def _residual_write_guard(
     tool: Literal["store_thought", "update_thought"],
     thought_id: str,
     deduplicate: bool = False,
+    expected: Mapping[str, object] | None = None,
 ) -> AsyncIterator[None]:
-    """Classify a write failure once, and wrap it only if nothing curates it.
+    """Classify a ``create_thought`` failure once; answer an ``update_thought`` failure from a read.
 
     Wraps only the ``store.create_thought`` / ``store.update_thought`` call
     itself -- not :func:`_tool_errors`'s own ``try`` block, which also covers
     this module's own argument handling and would turn a genuine bug in this
     server's own code into a misleading write-failure message.
 
-    A busy ``sqlite3.OperationalError`` (:func:`_is_busy_error`) from
+    **``store_thought``.** A busy ``sqlite3.OperationalError``
+    (:func:`_is_busy_error`), or a typed ``WriteContentionError``, from
     ``store.create_thought`` is handled first, **before** anything reaches
-    :func:`_tool_errors`'s own ordered chain: it is a known category, not an
-    unrecognised one, so there is nothing to classify -- see
+    :func:`_tool_errors`'s own ordered chain: both are a known category, not
+    an unrecognised one, so there is nothing to classify -- see
     :func:`_store_thought_busy_message` for why the answer still cannot say
-    whether the thought was stored. A busy error from ``store.update_thought``
-    is not special-cased here: engrava raises its own typed
-    ``WriteContentionError`` for that path's contention (kept by
-    :func:`_tool_errors`'s existing branch), and a raw busy
-    ``sqlite3.OperationalError`` there falls through to the same
-    classify-once handling as any other residual exception, unchanged from
-    before.
+    whether the thought was stored either way. A found id does not prove
+    this call stored it: with ``deduplicate=True``, engrava can raise
+    ``WriteContentionError`` while taking the write lock, before it checks
+    or writes anything, so a caller-supplied id may already exist from an
+    earlier write -- and even without dedup, ``create_thought``'s commit is
+    followed by steps (auto-embed, hygiene cleanup, the configured hooks
+    class, derived-record dispatch) that can themselves raise
+    ``WriteContentionError`` *after* the thought is already durable, which is
+    exactly why a busy error and a typed one get the same conservative
+    read-back rather than this type's own "nothing was changed, retrying is
+    safe" claim. Anything else from ``store.create_thought`` falls through to
+    the classify-once dispatch below, unchanged.
 
-    Anything else is classified with no list of its own. It runs
+    **``update_thought``.** engrava's ``update_thought`` *also*
+    commits, then re-embeds when essence or content changed, re-binds a
+    consolidated reflection, and runs the TTL cleanup of other records --
+    each of which can itself write and fail, with this call's own change
+    already durable by the time it does. Post-commit auto-embedding can pass
+    a provider's own exception through unchanged, whatever its type, so even
+    ``ThoughtNotFoundError``,
+    ``InvalidTransitionError`` and ``StaleDataError`` are reachable this way,
+    not only from before the guarded write. With ``require_embedding`` on, engrava
+    converts an ordinary failure of the guarded embedding call to
+    ``EmbeddingGenerationError``; a
+    ``CorruptRecordError`` propagates unchanged, and a failure reading the
+    provider's ``model_name`` is not converted. So no ``Exception`` type other
+    than ``CorruptRecordError`` (below), and no class of types, can say which
+    case applies. Every ``Exception`` from ``store.update_thought`` is
+    therefore answered by :func:`_update_thought_post_write_message`, and
+    never reaches the classify-once dispatch below -- that dispatch, and
+    :class:`_ResidualWriteError`, exist for ``store_thought`` only. A
+    ``CorruptRecordError`` is answered there with the damaged-record message
+    and no read, whether it was raised before the write or after the commit
+    (the message makes no claim about what the call did). Cancellation is not
+    an ``Exception``: it propagates, with no read.
+
+    For ``store_thought``, anything the busy/contention check above did not
+    already answer is classified with no list of its own. It runs
     :func:`_tool_errors`'s own ordered chain exactly once, by re-raising the
     caught exception (``exc``) inside a nested ``async with
     _tool_errors():``. Every current mapping branch there raises
@@ -597,37 +1157,54 @@ async def _residual_write_guard(
 
     Args:
         store: The store the guarded call writes through. Used only to read
-            a ``store_thought`` busy error's attempted id back -- unused for
-            ``update_thought`` and for every non-busy exception.
-        tool: Forwarded to :class:`_ResidualWriteError`.
-        thought_id: Forwarded to :class:`_ResidualWriteError`, and -- for
-            ``store_thought`` -- the id a busy error's own read-back checks.
+            a ``store_thought`` contention error's attempted id back, or to
+            read an ``update_thought`` failure's thought back (not made for a
+            ``CorruptRecordError``).
+        tool: ``"store_thought"`` forwards to :class:`_ResidualWriteError`
+            when unclassified; ``"update_thought"`` never reaches it.
+        thought_id: Forwarded to :class:`_ResidualWriteError`
+            (``store_thought`` only), and -- for both tools -- the id a
+            read-back checks.
         deduplicate: Forwarded to :class:`_ResidualWriteError`, and -- for
             ``store_thought`` -- forwarded again to
             :func:`_store_thought_busy_message`.
+        expected: For ``update_thought`` only: the field name -> value
+            mapping the call asked to set, forwarded to
+            :func:`_update_thought_post_write_message`. Unused for
+            ``store_thought``.
 
     Yields:
         ``None``; the caller runs the guarded store call inside the ``with``.
 
     Raises:
         ToolError: When ``store.create_thought`` raises a busy
-            ``sqlite3.OperationalError`` (``tool="store_thought"`` only),
-            carrying :func:`_store_thought_busy_message`'s text.
-        _ResidualWriteError: When the guarded call raises anything else
-            :func:`_tool_errors`'s own chain does not curate.
+            ``sqlite3.OperationalError`` or a typed ``WriteContentionError``
+            (``tool="store_thought"`` only), carrying
+            :func:`_store_thought_busy_message`'s text; or, for
+            ``tool="update_thought"``, when the call raises an ``Exception``,
+            carrying :func:`_update_thought_post_write_message`'s text.
+            Cancellation propagates unchanged.
+        _ResidualWriteError: When ``store.create_thought`` raises anything
+            else :func:`_tool_errors`'s own chain does not curate
+            (``tool="store_thought"`` only).
 
     """
     try:
         yield
     except Exception as exc:
-        # raises, including a type this module has never seen; that is what
-        # _ResidualWriteError exists for.
-        if (
-            tool == "store_thought"
-            and isinstance(exc, sqlite3.OperationalError)
-            and _is_busy_error(exc)
+        # Anything not answered below goes through _tool_errors' chain once,
+        # which re-raises a type it has never seen; _ResidualWriteError exists
+        # for that case.
+        if tool == "store_thought" and (
+            isinstance(exc, WriteContentionError)
+            or (isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc))
         ):
             message = await _store_thought_busy_message(store, thought_id, deduplicate=deduplicate)
+            raise ToolError(message) from exc
+        if tool == "update_thought":
+            message = await _update_thought_post_write_message(
+                store, thought_id, expected or {}, exc
+            )
             raise ToolError(message) from exc
         try:
             async with _tool_errors():
@@ -646,11 +1223,11 @@ async def _residual_write_guard(
 
 #: Human-readable label for each state-machine entity name
 #: :class:`InvalidTransitionError` carries as ``entity_type``. engrava raises
-#: it with exactly ``"LifecycleStatus"`` or ``"ActionStatus"`` -- verified at
-#: the library's own source: ``engrava.domain.models.thought.evolve``,
-#: ``engrava.domain.models.action.evolve``, and
-#: ``SqliteEngravaCore.restore_thought`` are its only three raise sites, and
-#: all three use one of these two strings. A future release raising it for
+#: it with exactly ``"LifecycleStatus"`` or ``"ActionStatus"``: its only three
+#: raise sites in engrava 0.8 are ``engrava.domain.models.thought.evolve``,
+#: ``engrava.domain.models.action.evolve``, and the lifecycle component behind
+#: ``SqliteEngravaCore.restore_thought``, and each uses one of these two
+#: strings. A future release raising it for
 #: some other ``entity_type`` is described generically by
 #: :func:`_invalid_transition_message` rather than guessed at here.
 _TRANSITION_ENTITY_LABELS: dict[str, str] = {
@@ -664,12 +1241,11 @@ def _allowed_transition_values(exc: InvalidTransitionError) -> frozenset[str] | 
 
     Looks up ``exc.entity_type`` against the two state-machine enums engrava
     defines and asks the matching member's own ``allowed_transitions()`` --
-    never a hand-written chain, so the answer cannot go stale the way the
-    message this replaces did: it named a chain ("CREATED -> ACTIVE -> DONE
-    -> ARCHIVED, never backwards or skip ahead") that
-    ``LifecycleStatus.allowed_transitions()`` itself contradicts for both
-    ``ACTIVE -> ARCHIVED`` (skips ``DONE``) and ``ARCHIVED -> ACTIVE`` (moves
-    backwards).
+    never a hand-written chain, so the answer cannot go stale. A fixed chain
+    such as "CREATED -> ACTIVE -> DONE -> ARCHIVED, never backwards or skip
+    ahead" would be wrong: ``LifecycleStatus.allowed_transitions()`` allows
+    both ``ACTIVE -> ARCHIVED`` (skips ``DONE``) and ``ARCHIVED -> ACTIVE``
+    (moves backwards).
 
     Args:
         exc: The caught transition failure.
@@ -697,8 +1273,8 @@ def _invalid_transition_message(exc: InvalidTransitionError) -> str:
     states the targets actually allowed from the caller's current state --
     so the message can never assert a rule ``allowed_transitions()``
     contradicts, for any state, and does not go stale if that rule changes.
-    See :func:`_allowed_transition_values` for why the chain this replaces
-    was wrong.
+    See :func:`_allowed_transition_values` for why a fixed chain would be
+    wrong.
 
     Args:
         exc: The caught transition failure.
@@ -735,23 +1311,25 @@ def _invalid_transition_message(exc: InvalidTransitionError) -> str:
 # that surface does; widen this suppression's rationale again rather than
 # deleting it when they do.
 #
-# Two branches carry a *second* level of branching, for the same underlying
-# reason: the failure they translate is not a distinct engrava type, so there
-# is nothing else to ``except`` on.
+# Several branches carry a *second* level of branching: some because the
+# failure they translate is not a distinct engrava type, so there is nothing
+# else to ``except`` on, others because one type has more than one message
+# (``VectorDimensionMismatchError``, ``CorruptRecordError``). Two examples:
 #   * ``sqlite3.IntegrityError`` covers two different constraints on the same
 #     table (the caller-visible duplicate-edge UNIQUE and the ``edge_id``
 #     PRIMARY KEY) that share one exception class; telling them apart is the
 #     branch's job, not a sign it should be two branches.
-#   * The plain ``ValueError`` branch covers two of engrava's own untyped
-#     failures (a duplicate ``thought_id``, oversized edge metadata) that the
-#     store raises as bare ``ValueError`` rather than a dedicated type;
-#     dispatching on the message prefix is the only discriminator available,
-#     and anything that matches neither prefix is re-raised unchanged so a
+#   * The plain ``ValueError`` branch covers three of engrava's own untyped
+#     failures (a duplicate ``thought_id``, a self-edge, oversized edge
+#     metadata) that the store raises as bare ``ValueError`` rather than a
+#     dedicated type; dispatching on the message prefix is the only
+#     discriminator available, and anything that matches none of the
+#     prefixes is re-raised unchanged so a
 #     future, unrelated ``ValueError`` is never silently swallowed here.
 #
-# Splitting the table into helpers or a dict-based lookup was considered and
-# rejected: it would scatter the error contract that the tests pin, and it does
-# not actually fit the shape of the code. Several branches read attributes off
+# The table stays one function rather than helpers or a dict-based lookup: that
+# would scatter the error contract that the tests pin, and it does not fit the
+# shape of the code. Several branches read attributes off
 # the specific exception they caught (``thought_id``, ``referenced_id``,
 # ``current_state`` / ``target_state``) rather than formatting a fixed string,
 # and the ``sqlite3.IntegrityError`` branch deliberately re-raises anything that
@@ -793,11 +1371,14 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
     unusable and needs a restart. A numeric argument that overflows SQLite's own
     bound-integer range gets a generic but honest message, since the raw
     ``OverflowError`` carries no argument name to attribute it to. A write-path
-    embedding failure under ``embeddings.auto_embed`` (a model, vector-size or
-    document-prefix mismatch against what this store's embeddings were built
-    with, or a provider failure under ``embeddings.require_embedding``) is
-    likewise mapped, in both cases stating that the thought text was
-    nonetheless stored and only its embedding is missing. A ``search_memory``
+    embedding failure of ``store_thought`` under ``embeddings.auto_embed`` (a
+    model, vector-size or document-prefix mismatch against what this store's
+    embeddings were built with, or a provider failure under
+    ``embeddings.require_embedding``) is likewise mapped, stating that the
+    thought text was nonetheless stored;
+    for a refused vector size the message says an embedding was refused,
+    without saying it was the thought's own, since it can belong to a
+    dependent reflection. A ``search_memory``
     whose configured embedding provider no longer matches what the store
     declares or holds -- a changed vector size, or a changed query prefix on
     an asymmetric model -- is likewise mapped rather than left as an internal
@@ -806,22 +1387,46 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
     A ``store_thought`` whose configured derived-records producer rejects its
     own output (``DerivedRecordError``, over-cap or an identity collision) is
     likewise mapped, stating that the thought itself was nonetheless stored
-    and only its derived record is missing. A ``store_thought`` or
-    ``update_thought`` write that ends with an exception this function's own
-    chain does not otherwise curate -- reachable only wrapped as
-    :class:`_ResidualWriteError`; see :func:`_residual_write_guard` -- gets a
-    message that states neither which step raised nor whether the write took
-    effect, because a residual exception may have fired either before or
-    after the write's own commit, and this function cannot tell which. A
-    busy ``sqlite3.OperationalError`` from ``store.create_thought``,
-    ``store.create_edge``, ``store.delete_thought`` or ``store.delete_edge``
-    never reaches this chain at all: each is answered by a narrow guard
-    around that one call (:func:`_residual_write_guard` for
-    ``create_thought``; :func:`_busy_guard`, shared, for the other three)
+    and only its derived record is missing. A ``store_thought`` write that
+    ends with an exception this function's own chain does not otherwise
+    curate -- reachable only wrapped as :class:`_ResidualWriteError`; see
+    :func:`_residual_write_guard` -- gets a message that states neither
+    which step raised nor whether the write took effect, because a residual
+    exception may have fired either before or after the write's own commit,
+    and this function cannot tell which. ``update_thought`` never reaches
+    this chain for an ``Exception``: each is answered by
+    :func:`_update_thought_post_write_message` (a read of the thought, or the
+    damaged-record message with no read for a ``CorruptRecordError``),
+    reached from :func:`_residual_write_guard` before classification through
+    this chain would even begin. Cancellation is not an ``Exception`` and
+    propagates. A busy ``sqlite3.OperationalError`` from
+    ``store.create_thought``, ``store.create_edge``, ``store.delete_thought``
+    or ``store.delete_edge`` never reaches this chain either: each is
+    answered by a narrow guard around that one call
+    (:func:`_residual_write_guard` for ``create_thought``, which also
+    answers a typed ``WriteContentionError`` the same way; :func:`_busy_guard`,
+    shared, for ``create_edge`` and ``delete_edge``; :func:`_delete_thought_guard`
+    for ``delete_thought``, which also answers a non-busy
+    ``sqlite3.IntegrityError`` -- a database constraint or an installed
+    trigger vetoing the delete -- and any other unrecognised failure)
     before classification would begin, because ``create_thought``'s commit
     is followed by steps that can still write, while the other three's
     commits are not, and a chain-level branch here could only give all of
-    them the same answer.
+    them the same answer. ``delete_thought`` is the one exception: a typed
+    error this chain curates from ``store.delete_thought`` (for example
+    ``WriteContentionError``, which has its own branch just below, or
+    ``WriteLockTimeoutError``, which has another) reaches that branch through
+    :func:`_delete_thought_guard`'s own classify-once dispatch
+    (:func:`_raise_delete_thought_residual`), which keeps the branch's own
+    accurate message instead of the generic read-back text -- see
+    ``TestDeleteThoughtKeepsCuratedTypedErrors`` for the test exercising that
+    route. ``update_thought``'s native failures never reach this chain: they
+    are answered by its own guard. A typed error that arrives through
+    ``store.create_thought`` does reach its branch, because
+    :func:`_residual_write_guard` classifies it through this chain -- a
+    provider's own ``ThoughtNotFoundError``, ``InvalidTransitionError``,
+    ``StaleDataError`` or ``WriteLockTimeoutError`` after the thought was
+    stored, for example. A test can also raise through this function directly.
 
     Yields:
         ``None``; the caller runs the guarded tool body inside the ``with``.
@@ -851,13 +1456,14 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # to query instead; echoing it keeps that wording in one place.
         raise ToolError(str(exc)) from exc
     except EmbeddingModelMismatchError as exc:
-        # store_thought / update_thought with embeddings.auto_embed on: fires
-        # from the first embedding this store instance ever writes (never on
-        # startup -- nothing on this server's own startup path checks the
-        # model). The thought row itself is already committed by the time
-        # this can fire (create_thought / update_thought both commit before
-        # auto-embed ever runs -- see _on_auto_embed_failure's own
-        # docstring), so only the embedding write is what failed. The check
+        # store_thought with embeddings.auto_embed on: engrava verifies the
+        # embedding identity on every embedding write (never on startup --
+        # nothing on this server's own startup path checks the model).
+        # update_thought failures are answered by its read-back and do not
+        # reach this branch. The thought row itself is already committed by
+        # the time this can fire (create_thought commits before auto-embed
+        # ever runs -- see _on_auto_embed_failure's own docstring), so only
+        # the embedding write is what failed. The check
         # compares the embedding metadata this store already has on record
         # (model name, vector size, and document-prefix fingerprint) against
         # what the configured provider produces now, and raises on any
@@ -878,15 +1484,19 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         )
         raise ToolError(msg) from exc
     except EmbeddingGenerationError as exc:
-        # store_thought / update_thought, and only when embeddings.auto_embed
-        # AND embeddings.require_embedding are both on. This type's own
-        # message embeds str() of the provider's original exception verbatim
-        # (see its __init__), which may carry provider-internal detail, so it
-        # is never echoed here. The thought row is already committed by the
-        # time this can fire (see this type's own docstring: create_thought /
-        # update_thought commit before auto-embed ever runs), so
-        # require_embedding's fail-fast does not undo the write -- only the
-        # embedding is missing.
+        # store_thought with embeddings.auto_embed on: engrava converts a
+        # provider failure to this type when embeddings.require_embedding is
+        # on, and a provider can also raise it itself with that setting off
+        # (update_thought failures are answered by its read-back and do not
+        # reach this branch). This
+        # type's own message embeds str() of the provider's original
+        # exception verbatim (see its __init__), which may carry
+        # provider-internal detail, so it is never echoed here. The thought
+        # row is already committed by the time this can fire (create_thought
+        # commits before auto-embed ever runs), so require_embedding's
+        # fail-fast does not undo the write -- only the new thought's
+        # embedding is missing. (An update that fails this way keeps its
+        # earlier vector; that case is answered by the read-back.)
         msg = (
             "The thought was stored, but its embedding could not be "
             "generated (this server requires embeddings -- "
@@ -902,26 +1512,16 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # a vector refused while being stored for a thought (thought_id set),
         # and a query vector refused while searching (thought_id None).
         if exc.thought_id is not None:
-            # store_thought / update_thought with embeddings.auto_embed on: the
-            # provider produced a vector whose length differs from the size
-            # this store declares. The thought row is already committed by the
-            # time auto-embed runs, and the new vector was not written. After an
-            # update the thought's earlier vector stays, so semantic search can
-            # still match the thought by its earlier text.
+            # store_thought with embeddings.auto_embed on: the provider produced a
+            # vector whose length differs from the size this store declares. The
+            # thought row is already committed by the time auto-embed runs. The
+            # message says only that an embedding was refused for its size: the
+            # refused vector can be another thought's (a reflection re-binding
+            # after a write), and a provider can fail once, so nothing is said
+            # about which embedding or about later writes.
             # The raw sizes and the thought's id are not echoed: the sizes are
-            # the store's and the provider's own numbers, and the mismatch
-            # depends only on server configuration, never on tool arguments.
-            msg = (
-                "The thought was stored, but its new embedding could not be "
-                "written: the configured embedding provider produced a vector of "
-                "a different size than this memory's embeddings use. Until the "
-                "mismatch is fixed, semantic search (search_memory) can miss this "
-                "thought, or match it by an earlier embedding that no longer "
-                "reflects its text, and every later write's auto-embed will fail "
-                "the same way. Retrying will not help -- the embedding "
-                "configuration needs to be corrected (or restored) by whoever "
-                "operates this server."
-            )
+            # the store's and the provider's own numbers.
+            msg = f"The thought was stored. {_WIDTH_REFUSED_SENTENCE}"
             raise ToolError(msg) from exc
         # search_hybrid gathers its lexical (FTS5) arm before its vector arm,
         # so whenever FTS5 is available and query_text is non-empty (the
@@ -970,10 +1570,10 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
     except OverflowError as exc:
         # A wire-supplied integer that reached a SQLite bind call outside
         # SQLite's own signed-64-bit range. This should be unreachable in
-        # practice now that every SQLite-bound integer parameter is
+        # practice, because every SQLite-bound integer parameter is
         # constrained at the wire (see PageOffset / CycleFilterBound) — this
-        # branch is defense in depth for any such parameter this table has not
-        # caught up with yet. The raw OverflowError carries no argument name
+        # branch is defense in depth for any such parameter not yet
+        # constrained. The raw OverflowError carries no argument name
         # or value, only "Python int too large to convert to SQLite INTEGER",
         # so the message here is necessarily generic rather than naming a
         # specific cause it cannot know.
@@ -1020,9 +1620,14 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # the moment it was read; a zero-row match means another writer
         # changed (or deleted) the row in between, and nothing of this update
         # was applied. entity_type ("ThoughtRecord") is an internal class
-        # name and is deliberately not echoed — on this surface StaleDataError
-        # is reachable only through update_thought, so "thought" is unambiguous
-        # without it.
+        # name and is deliberately not echoed — update_thought's own write
+        # raises StaleDataError, so "thought" is unambiguous without it.
+        # update_thought's own guard answers its Exception failures (other than
+        # CorruptRecordError, which gets the damaged-record message) from a
+        # read-back before this chain ever runs. This branch is reached by a
+        # StaleDataError that arrives through store.create_thought (a provider
+        # can raise any type after the thought is stored), and by a direct raise
+        # through this function (a test exercising the branch in isolation).
         msg = (
             f"Could not update thought {exc.entity_id!r}: it was changed (or "
             "deleted) by another write since it was last read, so nothing was "
@@ -1039,15 +1644,38 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # internal status type; the curated one names the move in plain
         # user terms and the targets actually allowed, never a fixed chain.
         # The state values are the public status names (e.g.
-        # CREATED/ACTIVE/DONE/ARCHIVED), not internal symbols.
+        # CREATED/ACTIVE/DONE/ARCHIVED), not internal symbols. update_thought's
+        # own call path answers earlier, from a read-back whose detail
+        # sentence for this type is this same rule (_mismatch_detail). This
+        # branch is reached by an InvalidTransitionError that arrives through
+        # store.create_thought (a provider can raise any type after the thought
+        # is stored), and by a direct raise through this function. No tool
+        # exposes an action-status transition.
         raise ToolError(_invalid_transition_message(exc)) from exc
     except WriteContentionError as exc:
         # Another connection or process holds the database's write lock past
-        # SQLite's own busy wait. The library guarantees nothing was written and
-        # that retrying the whole call is safe, so the message says both. It does
-        # not echo the operation name or attempt count, and it does not retry
-        # here: the busy wait has already been spent, and a further server-side
-        # retry could push a blocked call past the client's own timeout.
+        # SQLite's own busy wait. store_thought and update_thought never reach
+        # this branch from their own call paths: store.create_thought's
+        # contention (busy or this typed error) is intercepted earlier by
+        # _residual_write_guard's conservative read-back (store_thought has
+        # later steps that can still write, so this branch's unconditional
+        # "nothing was written" claim would not hold for it), and every
+        # store.update_thought Exception is answered by
+        # _update_thought_post_write_message (a CorruptRecordError by the
+        # damaged-record message) before classification through this chain
+        # begins -- update_thought has such steps too: post-commit
+        # auto-embedding can pass a provider's own WriteContentionError through
+        # unchanged (require_embedding converts only an ordinary failure of the
+        # guarded embedding call; a CorruptRecordError and a model_name failure
+        # are not converted). The other write
+        # tools (link_thoughts, delete_edge, delete_thought) can reach it. The
+        # branch is also required by the sweep in test_errors.py, which wants
+        # every public engrava exception type mapped, independent of what
+        # currently reaches it.
+        # It does not echo the operation name or attempt count, and it does
+        # not retry here: the busy wait has already been spent, and a
+        # further server-side retry could push a blocked call past the
+        # client's own timeout.
         msg = (
             "The memory store is busy: another writer is holding the same "
             "database, so this write could not start in time. Nothing was "
@@ -1116,46 +1744,25 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # may already have staged access counts before hydration met the
         # damaged row. Retrying cannot help, since the stored bytes do not
         # change.
-        if exc.record_kind == "thought":
-            subject = "A stored thought"
-        elif exc.record_kind == "edge":
-            subject = "A stored edge"
-        else:
-            subject = "A stored value"
-        msg = (
-            f"{subject} could not be read: part of its saved data is damaged, "
-            "which can happen when the database file was edited or damaged "
-            "outside engrava. Retrying will not help -- "
-            "the stored record needs to be repaired or restored by whoever "
-            "operates this server."
-        )
-        raise ToolError(msg) from exc
+        raise ToolError(_damaged_record_message(exc.record_kind)) from exc
     except _ResidualWriteError as exc:
-        # store_thought / update_thought: the write ended with an exception
-        # _residual_write_guard's classification (running it once through
-        # this function's own chain) did not curate -- an unnamed type, a
-        # named type no branch above recognises, a failure raised while
-        # classifying it, or a ToolError the guarded call raised itself. It
-        # may have fired before the write's own commit (an error on the
-        # thought row's own INSERT) or after it (every other step either
-        # call can reach) -- this function cannot tell which, so the message
-        # never states whether the write took effect, and never names which
-        # step raised. exc.thought_id is the id the write attempted -- the
-        # caller's own, or the one this server generated for store_thought --
-        # not an internal value, so it is safe to hand back as the id to
-        # check. exc.deduplicate only changes what checking that id back can
-        # prove, and only for store_thought.
-        if exc.tool == "update_thought":
-            msg = (
-                f"update_thought for {exc.thought_id!r} ended with an error "
-                "this server does not recognise, so whether the update was "
-                "applied could not be confirmed. Read the thought back with "
-                "get_thought before retrying. The error may originate in "
-                "engrava itself, or in an extension this server's "
-                "engrava.yaml configures -- this server cannot tell which "
-                "from here."
-            )
-        elif exc.deduplicate:
+        # store_thought only -- see the class docstring for why
+        # update_thought never reaches this branch.
+        # The write ended with an exception _residual_write_guard's
+        # classification (running it once through this function's own
+        # chain) did not curate -- an unnamed type, a named type no branch
+        # above recognises, a failure raised while classifying it, or a
+        # ToolError the guarded call raised itself. It may have fired
+        # before the write's own commit (an error on the thought row's own
+        # INSERT or its journal append) or after it (the steps that follow the
+        # commit) -- this
+        # function cannot tell which, so the message never states whether
+        # the write took effect, and never names which step raised.
+        # exc.thought_id is the id the write attempted -- the caller's own,
+        # or the one this server generated -- not an internal value, so it
+        # is safe to hand back as the id to check. exc.deduplicate only
+        # changes what checking that id back can prove.
+        if exc.deduplicate:
             msg = (
                 f"store_thought for {exc.thought_id!r} (deduplicate=True) "
                 "ended with an error this server does not recognise, so "

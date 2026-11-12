@@ -134,9 +134,10 @@ class TestUpdateThought:
 
     async def test_missing_thought_raises(self, store: SqliteEngravaCore) -> None:
         # update_thought_impl wraps store.update_thought in the residual write
-        # guard (see _residual_write_guard), which classifies every exception
-        # through _tool_errors's own chain -- including a curated one like
-        # ThoughtNotFoundError -- and re-raises the resulting ToolError, even
+        # guard (see _residual_write_guard). That guard answers an Exception from
+        # it with a read-back of the thought (a CorruptRecordError gets the
+        # damaged-record message with no read). A thought that does not exist
+        # gets the no-such-thought message, raised as a ToolError even when
         # called directly outside a tool's own _tool_errors context.
         with pytest.raises(ToolError, match="No thought exists with id"):
             await update_thought_impl(store, "does-not-exist", essence="x")

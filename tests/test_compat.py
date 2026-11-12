@@ -9,6 +9,7 @@ import pytest
 
 from engrava_mcp._compat import (
     ENGRAVA_SUPPORTED_RANGE,
+    MCP_SUPPORTED_RANGE,
     EngravaVersionWarning,
     incompatible_engrava_message,
     warn_if_engrava_out_of_range,
@@ -16,22 +17,90 @@ from engrava_mcp._compat import (
 
 
 class TestIncompatibleEngravaMessage:
-    """The hard-incompatibility message is actionable and complete."""
+    """The hard-incompatibility message names the package actually missing.
 
-    def test_names_engrava_the_range_and_the_original_error(self) -> None:
-        original = ImportError("cannot import name 'SqliteEngravaCore' from 'engrava'")
+    Real ``ImportError`` / ``ModuleNotFoundError`` instances raised by a
+    failed ``import`` or ``from ... import ...`` statement carry a ``.name``
+    naming the dotted module Python was importing from (``from engrava
+    import NoSuchSymbol`` raises with ``.name == "engrava"``; ``import
+    nonexistent_pkg`` raises with ``.name == "nonexistent_pkg"``), so each
+    case here constructs the exception the same way. A bare
+    ``ImportError(message)`` also carries ``.name``, but it is ``None`` --
+    the case :func:`incompatible_engrava_message`'s generic branch handles
+    below.
+    """
+
+    def test_engrava_named_failure_keeps_the_engrava_wording(self) -> None:
+        original = ImportError(
+            "cannot import name 'SqliteEngravaCore' from 'engrava'", name="engrava"
+        )
         message = incompatible_engrava_message(original)
 
         assert "engrava" in message
         assert ENGRAVA_SUPPORTED_RANGE in message
         assert ">=0.8,<0.9" in message
         assert str(original) in message
-
-    def test_recovery_instruction_is_present(self) -> None:
-        message = incompatible_engrava_message(ImportError("boom"))
-
         assert "Reinstall" in message
         assert "align" in message.lower()
+
+    def test_engrava_submodule_failure_also_keeps_the_engrava_wording(self) -> None:
+        # A failure inside engrava's own package tree (not its top-level
+        # __init__) carries a dotted submodule name -- still engrava's fault.
+        original = ImportError(
+            "cannot import name 'Foo' from 'engrava.domain.exceptions'",
+            name="engrava.domain.exceptions",
+        )
+        message = incompatible_engrava_message(original)
+
+        assert ENGRAVA_SUPPORTED_RANGE in message
+        assert "mcp SDK" not in message
+        assert MCP_SUPPORTED_RANGE not in message
+
+    def test_missing_mcp_is_blamed_on_mcp_not_engrava(self) -> None:
+        original = ModuleNotFoundError("No module named 'mcp'", name="mcp")
+        message = incompatible_engrava_message(original)
+
+        assert "mcp" in message
+        assert MCP_SUPPORTED_RANGE in message
+        assert str(original) in message
+        assert "engrava public API" not in message
+        assert ENGRAVA_SUPPORTED_RANGE not in message
+
+    def test_missing_mcp_submodule_is_also_blamed_on_mcp(self) -> None:
+        # An incompatible (but installed) mcp whose internal shape changed --
+        # the failure surfaces from a submodule, not the top-level package.
+        original = ImportError(
+            "cannot import name 'MCPServer' from 'mcp.server.mcpserver'",
+            name="mcp.server.mcpserver",
+        )
+        message = incompatible_engrava_message(original)
+
+        assert "mcp" in message
+        assert MCP_SUPPORTED_RANGE in message
+        assert "engrava public API" not in message
+
+    def test_a_different_missing_package_is_named_and_not_blamed_on_engrava(self) -> None:
+        original = ModuleNotFoundError("No module named 'aiosqlite'", name="aiosqlite")
+        message = incompatible_engrava_message(original)
+
+        assert "aiosqlite" in message
+        assert str(original) in message
+        assert "engrava public API" not in message
+        assert "mcp SDK" not in message
+        assert "Reinstall" in message
+        # pyproject declares version ranges and lower bounds, not a pinned set.
+        assert "pinned" not in message
+        assert "declares" in message
+
+    def test_unattributed_import_error_does_not_blame_engrava(self) -> None:
+        # A plain ImportError the import machinery did not attribute to any
+        # module (.name is None) must not default to blaming engrava.
+        message = incompatible_engrava_message(ImportError("boom"))
+
+        assert "engrava public API" not in message
+        assert "Reinstall" in message
+        assert "align" in message.lower()
+        assert "boom" in message
 
 
 class TestWarnIfEngravaOutOfRange:
@@ -85,7 +154,7 @@ class TestWarnIfEngravaOutOfRange:
             warn_if_engrava_out_of_range()
 
     def test_pre_release_minor_suffix_is_handled(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # A "0.9.0rc1" pre-release is still out of range (minor 9 >= 9).
+        # A "0.9rc1" pre-release is still out of range (minor 9 >= 9).
         monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.9rc1")
 
         with pytest.warns(EngravaVersionWarning):

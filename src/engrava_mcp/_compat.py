@@ -5,12 +5,13 @@ here so they are unit-testable in isolation from the import machinery and
 the running server:
 
 * :func:`incompatible_engrava_message` builds the actionable message the
-  package raises when the engrava public API cannot be imported at all (a
+  package raises when a dependency it needs cannot be imported at all (a
   hard, fatal incompatibility caught in :mod:`engrava_mcp`'s ``__init__``).
 * :func:`warn_if_engrava_out_of_range` emits a soft, non-fatal warning at
   startup when the *installed* engrava version falls outside the range this
-  server is tested against. It never raises: a dev/editable engrava reports
-  a pre-release number whose public API is in practice compatible, and the
+  server is tested against. It never raises: an editable or source-checkout
+  engrava can report a version number older than the API it provides, so a
+  number outside the range does not prove an incompatibility, and the
   install-time dependency range is the real gate.
 """
 
@@ -31,6 +32,11 @@ ENGRAVA_MAX_VERSION_EXCLUSIVE = (0, 9)
 #: with the ``engrava>=0.8,<0.9`` requirement in ``pyproject.toml``.
 ENGRAVA_SUPPORTED_RANGE = ">=0.8,<0.9"
 
+#: Human-readable supported range for the ``mcp`` SDK, used in user-facing
+#: messages. Keep in sync with the ``mcp>=2.2,<3`` requirement in
+#: ``pyproject.toml``.
+MCP_SUPPORTED_RANGE = ">=2.2,<3"
+
 
 class EngravaVersionWarning(UserWarning):
     """Warn that the installed engrava version is outside the tested range.
@@ -42,25 +48,64 @@ class EngravaVersionWarning(UserWarning):
 
 
 def incompatible_engrava_message(exc: BaseException) -> str:
-    """Build the actionable message for an unimportable engrava public API.
+    """Build the actionable message for an import failure in ``engrava_mcp``'s ``__init__``.
 
-    The server consumes engrava's PUBLIC API. A missing symbol when importing
-    it means an incompatible ``engrava`` is installed. This builds a message
-    that names the dependency, states the supported range, tells the operator
-    how to recover, and preserves the original error for diagnosis.
+    ``__init__`` imports the whole of :mod:`engrava_mcp.server` in one
+    statement, which transitively imports every package this server depends
+    on (``engrava``, the ``mcp`` SDK, ``aiosqlite``, ``pydantic``, ...), so
+    an ``ImportError`` raised anywhere in that chain is not necessarily
+    ``engrava``'s fault -- the actually-missing or -incompatible package can
+    be a different one (most commonly the ``mcp`` SDK). This reads the
+    standard library's own ``ImportError.name`` -- the dotted name of the
+    module Python was importing from when the failure occurred -- and names
+    that package:
+
+    * ``exc.name`` is ``"engrava"`` (or a dotted ``"engrava.*"`` submodule):
+      the failure is inside engrava's own package tree -- for example a
+      public symbol this server imports no longer exists there. Uses the
+      engrava-specific wording below, since ``exc.name`` already confirms
+      engrava is the actual cause.
+    * ``exc.name`` is ``"mcp"`` (or a dotted ``"mcp.*"`` submodule): the
+      ``mcp`` SDK is missing or an incompatible version is installed.
+      Blamed on ``mcp``, never on engrava.
+    * Any other name (a different dependency), or no name at all (a plain
+      ``ImportError`` the import machinery did not attribute to a module):
+      names the actual package when known, without guessing a cause this
+      function cannot confirm.
 
     Args:
         exc: The original import-time exception to quote in the message.
+            Read via ``getattr(exc, "name", None)`` rather than assuming an
+            ``ImportError``/``ModuleNotFoundError`` shape, so a differently
+            shaped exception still gets the generic branch instead of an
+            ``AttributeError``.
 
     Returns:
         An actionable, single-string error message.
 
     """
+    missing = getattr(exc, "name", None)
+    if missing == "engrava" or (missing is not None and missing.startswith("engrava.")):
+        return (
+            "engrava-mcp could not load the engrava public API it depends on. "
+            "This usually means an incompatible 'engrava' is installed — engrava-mcp "
+            f"requires engrava {ENGRAVA_SUPPORTED_RANGE}. Reinstall engrava-mcp "
+            "(which pulls a compatible engrava) or align your engrava version. "
+            f"Original import error: {exc}"
+        )
+    if missing == "mcp" or (missing is not None and missing.startswith("mcp.")):
+        return (
+            "engrava-mcp could not load the mcp SDK it depends on. "
+            "This usually means an incompatible 'mcp' is installed — engrava-mcp "
+            f"requires mcp {MCP_SUPPORTED_RANGE}. Reinstall engrava-mcp "
+            "(which pulls a compatible mcp) or align your mcp version. "
+            f"Original import error: {exc}"
+        )
+    package = f"'{missing}'" if missing else "a required package"
     return (
-        "engrava-mcp could not load the engrava public API it depends on. "
-        "This usually means an incompatible 'engrava' is installed — engrava-mcp "
-        f"requires engrava {ENGRAVA_SUPPORTED_RANGE}. Reinstall engrava-mcp "
-        "(which pulls a compatible engrava) or align your engrava version. "
+        f"engrava-mcp could not load {package}, which it depends on. "
+        "Reinstall engrava-mcp (which pulls the dependencies it declares, within "
+        "their supported ranges) or align your environment with those ranges. "
         f"Original import error: {exc}"
     )
 
@@ -99,9 +144,10 @@ def warn_if_engrava_out_of_range() -> None:
     Reads the installed engrava version via :func:`importlib.metadata.version`
     and, if its ``major.minor`` is outside the supported range
     (:data:`ENGRAVA_SUPPORTED_RANGE`), emits an :class:`EngravaVersionWarning`.
-    It never raises: an unparseable or missing version, or an out-of-range one,
-    only warns. Call this once at startup, not at module import, to avoid noise
-    on every ``import engrava_mcp``.
+    It never raises. An out-of-range version warns; a missing distribution or
+    an unparseable version returns silently, without a warning. Call this
+    once at startup, not at module import, to avoid noise on every
+    ``import engrava_mcp``.
     """
     try:
         installed = importlib.metadata.version("engrava")

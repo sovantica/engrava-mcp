@@ -270,8 +270,8 @@ async def link_thoughts_impl(
     # from acquiring the lock or from the commit itself (a reader blocking
     # the upgrade, in rollback-journal mode), always means nothing was
     # written. Anything else propagates unchanged to the caller's own
-    # _tool_errors, as before this guard existed. See _busy_guard, shared
-    # with the two delete tools.
+    # _tool_errors. See _busy_guard, shared
+    # with delete_edge.
     async with _busy_guard(_LINK_THOUGHTS_BUSY_MESSAGE):
         created = await store.create_edge(record)
     return {
@@ -290,7 +290,7 @@ async def delete_edge_impl(store: SqliteEngravaCore, edge_id: str) -> dict[str, 
     """Delete an edge by identifier.
 
     Deleting an identifier that is not present is a no-op rather than an
-    error: the call simply reports that nothing was removed.
+    error: the call simply reports that no edge was removed.
 
     Args:
         store: The store to write to.
@@ -298,7 +298,9 @@ async def delete_edge_impl(store: SqliteEngravaCore, edge_id: str) -> dict[str, 
 
     Returns:
         A dict with a ``deleted`` flag: ``True`` when an edge was removed,
-        ``False`` when no edge had the given identifier.
+        ``False`` when none was. That is the case when no edge has the given
+        identifier, and also when an installed trigger skipped the delete
+        (``RAISE(IGNORE)``), so ``False`` does not prove the edge is absent.
 
     Raises:
         ToolError: If ``store.delete_edge`` raises a busy

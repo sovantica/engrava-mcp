@@ -16,9 +16,8 @@ from engrava_mcp.constants import (
     SQLITE_MIN_BOUND_INT,
 )
 from engrava_mcp.errors import (
-    _DELETE_BUSY_MESSAGE,
-    _busy_guard,
     _check_bound,
+    _delete_thought_guard,
     _residual_write_guard,
 )
 
@@ -260,7 +259,8 @@ async def store_thought_impl(
             that branch's own curated message. Also raised directly by
             :func:`_residual_write_guard`, without reaching that chain, when
             ``store.create_thought`` raises a busy ``sqlite3.OperationalError``
-            -- see :func:`_store_thought_busy_message`.
+            or a typed ``WriteContentionError`` -- see
+            :func:`_store_thought_busy_message`.
         _ResidualWriteError: If ``store.create_thought`` fails and
             classifying that failure through the :func:`_tool_errors` chain
             does not yield a curated message -- the chain re-raised it, or
@@ -328,19 +328,24 @@ async def update_thought_impl(
         ``thought_id``, ``essence``, ``priority`` and ``lifecycle_status``.
 
     Raises:
-        ToolError: If ``store.update_thought`` raises an exception
-            :func:`_tool_errors`'s own chain curates -- a missing thought, a
-            concurrent-write conflict, an illegal lifecycle transition, an
-            embedding-model mismatch, or a required embedding's provider
-            failing, among others -- reached through
-            :func:`_residual_write_guard`'s classification, carrying that
-            branch's own curated message.
-        _ResidualWriteError: If ``store.update_thought`` fails and
-            classifying that failure through the :func:`_tool_errors` chain
-            does not yield a curated message -- the chain re-raised it, or
-            raised something else while classifying it. Whether the update
-            was applied could not be confirmed (see
-            :func:`_residual_write_guard`).
+        ToolError: When ``store.update_thought`` raises an ``Exception``:
+            engrava's own commit is followed by steps that can themselves
+            write and fail (re-embedding, re-binding a reflection, a cleanup
+            pass), and even the exception types engrava raises only before
+            writing can arrive the same way through a configured embedding
+            provider's own exception, so no type is exempt from the one
+            read-back this raises from, with two exceptions: a
+            ``CorruptRecordError`` from the update is answered with the
+            damaged-record message and no read, and cancellation is not
+            converted (a ``CancelledError`` propagates, with no read). See
+            :func:`_residual_write_guard` and
+            :func:`_update_thought_post_write_message` for the messages: a
+            damaged stored record (no read; also when the read meets one);
+            the read failed; no thought has the id; the thought holds every
+            field this call asked for; it does not, with a one-sentence
+            report on what engrava raised appended when that type has one.
+            A refused embedding width adds its own sentence to the read
+            failed, values-in-place and does-not-show messages.
 
     """
     changes: dict[str, Any] = {}
@@ -355,7 +360,9 @@ async def update_thought_impl(
     if confidence is not None:
         changes["confidence"] = confidence
 
-    async with _residual_write_guard(store=store, tool="update_thought", thought_id=thought_id):
+    async with _residual_write_guard(
+        store=store, tool="update_thought", thought_id=thought_id, expected=changes
+    ):
         updated = await store.update_thought(thought_id, **changes)
     return {
         "thought": {
@@ -373,7 +380,7 @@ async def delete_thought_impl(store: SqliteEngravaCore, thought_id: str) -> dict
     This cascades: engrava deletes the thought's edges, embeddings, and
     action records in the same operation.  Deleting an identifier that is
     not present is a no-op rather than an error: the call simply reports
-    that nothing was removed.
+    that no thought was removed.
 
     Args:
         store: The store to write to.
@@ -381,23 +388,29 @@ async def delete_thought_impl(store: SqliteEngravaCore, thought_id: str) -> dict
 
     Returns:
         A dict with a ``deleted`` flag: ``True`` when a thought was
-        removed, ``False`` when no thought had the given identifier.
+        removed, ``False`` when none was. That is the case when no thought
+        has the given identifier, and also when an installed trigger skipped
+        the delete (``RAISE(IGNORE)``), so ``False`` does not prove the
+        thought is absent.
 
     Raises:
         ToolError: If ``store.delete_thought`` raises a busy
-            ``sqlite3.OperationalError`` (:func:`_is_busy_error`), carrying
-            :data:`_DELETE_BUSY_MESSAGE`. Raised by :func:`_busy_guard`,
-            wrapped around this one call only -- never around this
-            function's own argument handling.
+            ``sqlite3.OperationalError``, a non-busy ``sqlite3.IntegrityError``
+            (a database constraint or an installed trigger vetoing the
+            delete), or any other exception this server does not otherwise
+            recognise. Raised by :func:`_delete_thought_guard`, wrapped
+            around this one call only -- never around this function's own
+            argument handling.
 
     """
     # delete_thought, when it opens its own transaction, takes the write lock
     # (BEGIN IMMEDIATE) before its reads and writes. A failure in its write
     # unit (the delete, the vector purge, the journal append) or in its commit
     # is rolled back, or the connection quarantined, and nothing is written
-    # after the commit. And a plain ROLLBACK cannot report SQLITE_BUSY. So a
-    # busy error here means nothing was deleted; anything else propagates
-    # unchanged to the caller's own _tool_errors.
-    async with _busy_guard(_DELETE_BUSY_MESSAGE):
+    # after the commit. And a plain ROLLBACK cannot report SQLITE_BUSY. So
+    # every failure this guard recognises -- busy, a vetoing constraint or
+    # trigger, or anything else -- means nothing was deleted (or leaves that
+    # unconfirmed, for the last case); see _delete_thought_guard.
+    async with _delete_thought_guard(store, thought_id):
         deleted = await store.delete_thought(thought_id)
     return {"deleted": deleted}

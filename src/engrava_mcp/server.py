@@ -113,9 +113,12 @@ mutation logic unit-testable without a running server.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
+import itertools
 import logging
 import os
+import signal
 import sys
 import traceback
 from contextlib import asynccontextmanager
@@ -131,6 +134,7 @@ from engrava_mcp.config import (
     _describe_resolution_failure,
     _known_database_path,
     _StartupResolutionError,
+    _warn_softly,
     resolve_store,
 )
 from engrava_mcp.constants import (
@@ -228,7 +232,8 @@ from engrava_mcp.tools.thoughts import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
+    from types import FrameType
 
     from engrava_mcp.read_only import ReadOnlyMcpStore
 
@@ -264,6 +269,8 @@ __all__ = [
     "_LINK_THOUGHTS_BUSY_MESSAGE",
     "_METADATA_SIZE_PATTERN",
     "_READ_ONLY",
+    "_SIGINT_CLOSE_FAILED_WARNING",
+    "_SIGINT_EXIT_CODE",
     "_SQLITE_CONSTRAINT_PRIMARYKEY",
     "_UNKNOWN_VERSION",
     "_WRITE",
@@ -283,6 +290,7 @@ __all__ = [
     "UnsupportedQueryError",
     "_PromptBoundError",
     "_ResidualWriteError",
+    "_SigintState",
     "_busy_guard",
     "_check_bound",
     "_check_prompt_bound",
@@ -293,12 +301,15 @@ __all__ = [
     "_is_busy_error",
     "_metadata_filter",
     "_metadata_path",
+    "_on_sigint",
     "_query_declares_find",
     "_quiet_http_client_logging",
     "_read_only_enabled",
     "_reflect_on_topic_prompt",
     "_residual_write_guard",
     "_server_version",
+    "_shutdown_on_sigint",
+    "_sigint_state",
     "_store_thought_busy_message",
     "_summarize_recent_prompt",
     "_thought_matches",
@@ -392,6 +403,18 @@ _FORCED_EXIT_WARNING = (
 )
 
 
+#: Exit code of a process ended by a SIGINT this module answers (see
+#: :func:`_on_sigint` and :func:`_shutdown_on_sigint`): the POSIX convention
+#: for a process a signal ended, 128 plus the signal number.  Distinct from
+#: :data:`_FORCED_EXIT_CODE`, which marks an abandoned, wedged worker thread.
+_SIGINT_EXIT_CODE = 128 + signal.SIGINT
+
+
+#: Logged when the store's own close raises while a SIGINT shutdown is
+#: closing it.  The process exits either way -- see :func:`_shutdown_on_sigint`.
+_SIGINT_CLOSE_FAILED_WARNING = "Closing the store during a SIGINT shutdown raised; exiting anyway."
+
+
 def _forced_exit_is_warranted(*, connection_close_hit_its_bound: bool) -> bool:
     """Decide, and log, whether the server process must force its own exit.
 
@@ -401,10 +424,12 @@ def _forced_exit_is_warranted(*, connection_close_hit_its_bound: bool) -> bool:
     single line at ``lifespan``'s own outermost point, untested by
     construction -- so this decision, including the warning it logs, is
     exercised by a test directly, without the process actually exiting.
-    Nothing else in this module calls ``os._exit``, so a test that calls this
-    function, or that calls :meth:`~engrava_mcp.config.ResolvedStore.aclose`
-    directly the way every existing shutdown test in
-    ``tests/test_shutdown.py`` does, can never trigger it.
+    The SIGINT exits (:func:`_on_sigint` and :func:`_shutdown_on_sigint`) are
+    separate ``os._exit`` calls that run only after a SIGINT.  A test that
+    calls this function, or that calls
+    :meth:`~engrava_mcp.config.ResolvedStore.aclose` directly the way every
+    existing shutdown test in ``tests/test_shutdown.py`` does, can never
+    trigger either.
 
     Args:
         connection_close_hit_its_bound: What
@@ -451,7 +476,117 @@ def _quiet_http_client_logging() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-def build_server() -> MCPServer:
+class _SigintState:
+    """The SIGINT counters and the open store, shared by the handler and ``lifespan``.
+
+    One instance (:data:`_sigint_state`) is shared by the plain signal handler
+    :func:`main` installs and the lifespan of a server built with
+    ``handle_sigint=True``.
+
+    ``signals`` counts the SIGINTs the handler has received and ``closes``
+    counts claims on the store's one close; each is an :class:`itertools.count`
+    advanced with ``next``, which is a single C call, so Python cannot run the
+    handler in the middle of it.  ``store`` is the lifespan's record of the
+    open store, assigned in one statement.
+    """
+
+    signals: Iterator[int]
+    closes: Iterator[int]
+    store: tuple[asyncio.AbstractEventLoop, StoreProvider, ResolvedStore] | None
+    #: Strong reference to the SIGINT close task, which the loop holds only weakly.
+    close_task: asyncio.Task[None] | None
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        """Return to the state of a launch that has received no SIGINT and has no store."""
+        self.signals = itertools.count()
+        self.closes = itertools.count()
+        self.store = None
+        self.close_task = None
+
+    def start_close(
+        self, loop: asyncio.AbstractEventLoop, provider: StoreProvider, resolved: ResolvedStore
+    ) -> None:
+        """Start the bounded close as a task on ``loop``; runs on ``loop``."""
+        self.close_task = loop.create_task(_shutdown_on_sigint(provider, resolved))
+
+
+_sigint_state = _SigintState()
+
+
+def _on_sigint(_signum: int, _frame: FrameType | None) -> None:
+    """End the process on the second SIGINT, or close the store once on the first.
+
+    Installed by :func:`main` as a plain ``signal.signal`` handler, the way
+    :class:`asyncio.Runner` installs its own.  Python runs such a handler in
+    the main thread between bytecodes, so it runs even while the event loop
+    is blocked inside a synchronous step of store resolution.
+
+    The process ends at once with :data:`_SIGINT_EXIT_CODE` through
+    ``os._exit``, which needs no lock, no I/O and no cooperation from
+    whatever was interrupted, when any of these holds:
+
+    * this is the second or a later SIGINT;
+    * the lifespan has not yet recorded a store (``resolve_store`` is still
+      running, or has returned and the record is not yet assigned);
+    * the store's close has already been claimed: by an earlier SIGINT, or
+      by ordinary shutdown, which is already closing it.
+
+    Otherwise this is the first SIGINT and a store is recorded with no close
+    started: it claims the close and hands the bounded close
+    (:func:`_shutdown_on_sigint`) to the event loop with
+    ``call_soon_threadsafe``, which ends the process when that close finishes
+    or its bound expires.  No close is attempted when the process ends at
+    once; an abandoned connection leaves SQLite's database consistent.
+
+    Args:
+        _signum: Unused; required by :func:`signal.signal`'s handler shape.
+        _frame: Unused; required by :func:`signal.signal`'s handler shape.
+
+    """
+    state = _sigint_state
+    store = state.store
+    if next(state.signals) > 0 or store is None or next(state.closes) > 0:
+        os._exit(_SIGINT_EXIT_CODE)
+        return  # pragma: no cover - os._exit never returns
+    loop, provider, resolved = store
+    loop.call_soon_threadsafe(state.start_close, loop, provider, resolved)
+
+
+async def _shutdown_on_sigint(provider: StoreProvider, resolved: ResolvedStore) -> None:
+    """Close the store and end the process; run as a task by :func:`_on_sigint`.
+
+    The stdio transport's stdin reader blocks on a worker thread that
+    :mod:`anyio` does not interrupt while it is in flight, so a SIGINT
+    answered only by cancelling tasks would leave the process alive until the
+    client's stdin produced a line or closed.  This runs the bounded store
+    close (:meth:`~engrava_mcp.config.ResolvedStore.aclose`) on the running
+    event loop and then ends the process with :data:`_SIGINT_EXIT_CODE`,
+    bypassing the reader.
+
+    Nothing awaits this task, so it reports a failing close best-effort
+    (:func:`~engrava_mcp.config._warn_softly`) instead of raising, and the
+    ``finally`` below calls ``os._exit`` whatever the close or the reporting
+    does: a broken log handler cannot keep the process alive.
+
+    Args:
+        provider: Cleared before the close, matching the ordinary shutdown's
+            own ordering (see ``lifespan``'s ``finally`` block).
+        resolved: The store this launch resolved.
+
+    """
+    provider.clear()
+    try:
+        await resolved.aclose()
+    except Exception:  # noqa: BLE001 - best-effort warning below; the exit is guaranteed either way
+        _warn_softly(_SIGINT_CLOSE_FAILED_WARNING, exc_info=True)
+    finally:
+        os._exit(_SIGINT_EXIT_CODE)
+
+
+def build_server(*, handle_sigint: bool = False) -> MCPServer:
     """Build the engrava MCP server with its tools registered.
 
     The returned server resolves its store from the environment when its
@@ -466,6 +601,17 @@ def build_server() -> MCPServer:
     the ``httpx`` and ``httpcore`` loggers (see
     :func:`_quiet_http_client_logging`), so an embedding provider's own
     request logging does not reach stderr.
+
+    Args:
+        handle_sigint: Off by default.  When true, the lifespan records the
+            open store in the module's SIGINT state (:data:`_sigint_state`)
+            once ``resolve_store`` hands it back, and claims the store's
+            close before ordinary shutdown closes it; the handler
+            :func:`main` installs (:func:`_on_sigint`) reads both.  The
+            lifespan never installs or restores a signal handler itself, and
+            with the default it leaves the state alone, so an embedding
+            application that builds a server keeps its own signal handling.
+            SIGTERM is untouched either way.
 
     Returns:
         A configured :class:`MCPServer` server ready to ``run()``.
@@ -482,62 +628,75 @@ def build_server() -> MCPServer:
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        resolved: ResolvedStore | None = None
         try:
-            resolved: ResolvedStore = await resolve_store()
-        except Exception as exc:
-            # Marked here, at the point of failure, by provenance rather than
-            # by exception class. main()'s own summary
-            # (_describe_resolution_failure) recognises only
-            # _StartupResolutionError, never any of resolve_store's own
-            # exception types directly, so the same type raised anywhere else
-            # in this lifespan (a tool call, the shutdown close below) is
-            # never mistaken for a misconfigured deployment. Exception, never
-            # BaseException, so cancellation and KeyboardInterrupt pass
-            # through unmarked. See _StartupResolutionError's own docstring.
-            raise _StartupResolutionError(_active_route(), _known_database_path(exc)) from exc
-        # Logged once the store is actually ready, alongside resolve_store's own
-        # two records (see engrava_mcp.config) -- which name the route but never
-        # a path or a config value, since either can carry a secret. Read-only
-        # mode carries no such risk to log unconditionally: it is a fixed
-        # deployment choice, not anything read from the filesystem.
-        logger.info("read-only mode: %s", "on" if read_only else "off")
-        # In read-only mode, reads go through a view that never stages a write —
-        # not even the deferred access-count update a plain read would buffer on
-        # a store with access tracking on — so read_only_hint=True is true on every
-        # configuration, not only on the one where tracking happens to be off.
-        read_store: ReadOnlyMcpStore = (
-            ReadOnlyStore(resolved.store) if read_only else resolved.store
-        )
-        provider.set(resolved.store, read_store=read_store)
-        try:
+            try:
+                resolved = await resolve_store()
+            except Exception as exc:
+                # Marked here, at the point of failure, by provenance rather than
+                # by exception class. main()'s own summary
+                # (_describe_resolution_failure) recognises only
+                # _StartupResolutionError, never any of resolve_store's own
+                # exception types directly, so the same type raised anywhere else
+                # in this lifespan (a tool call, the shutdown close below) is
+                # never mistaken for a misconfigured deployment. Exception, never
+                # BaseException, so cancellation and KeyboardInterrupt pass
+                # through unmarked. See _StartupResolutionError's own docstring.
+                raise _StartupResolutionError(_active_route(), _known_database_path(exc)) from exc
+            if handle_sigint:
+                # The record the SIGINT handler reads.  A SIGINT that lands
+                # before this assignment ends the process at once with no
+                # close; one that lands after it, with no close claimed, takes
+                # the bounded close (see _on_sigint).
+                _sigint_state.store = (loop, provider, resolved)
+            # Logged once the store is actually ready, alongside resolve_store's own
+            # two records (see engrava_mcp.config) -- which name the route but never
+            # a path or a config value, since either can carry a secret. Read-only
+            # mode carries no such risk to log unconditionally: it is a fixed
+            # deployment choice, not anything read from the filesystem.
+            logger.info("read-only mode: %s", "on" if read_only else "off")
+            # In read-only mode, reads go through a view that never stages a write —
+            # not even the deferred access-count update a plain read would buffer on
+            # a store with access tracking on — so read_only_hint=True is true on every
+            # configuration, not only on the one where tracking happens to be off.
+            read_store: ReadOnlyMcpStore = (
+                ReadOnlyStore(resolved.store) if read_only else resolved.store
+            )
+            provider.set(resolved.store, read_store=read_store)
             yield
         finally:
             provider.clear()
-            # Shield the connection teardown so it runs to completion even
-            # when the surrounding server task is being cancelled (as it is
-            # on stdio EOF).  Without the shield the database worker thread
-            # can outlive the event loop and raise on a late callback.
-            with anyio.CancelScope(shield=True):
-                connection_close_hit_its_bound = await resolved.aclose()
-            forced_exit = _forced_exit_is_warranted(
-                connection_close_hit_its_bound=connection_close_hit_its_bound
-            )
-            if forced_exit:
-                # A genuine call terminates the process outright, so this line
-                # is untestable by construction; everything that decides to
-                # reach it -- the fact and the warning -- is proven through
-                # _forced_exit_is_warranted instead (see its docstring and
-                # build_server's for why a wedged worker thread leaves no other
-                # way to end the process).
-                #
-                # tests/test_shutdown.py's TestForcedExitOnAWedgedShutdown does
-                # drive the real lifespan to this exact line, with os._exit
-                # monkeypatched so no real exit happens -- but coverage.py does
-                # not attribute the line even so (it follows a genuine anyio
-                # timeout-cancellation being caught, a combination coverage.py
-                # is known to under-report). The pragma reflects that
-                # measurement gap, not an actual absence of exercise.
-                os._exit(_FORCED_EXIT_CODE)  # pragma: no cover
+            if resolved is not None:
+                # Shield the connection teardown so it runs to completion even
+                # when the surrounding server task is being cancelled (as it is
+                # on stdio EOF).  Without the shield the database worker thread
+                # can outlive the event loop and raise on a late callback.
+                with anyio.CancelScope(shield=True):
+                    if handle_sigint and next(_sigint_state.closes) > 0:
+                        # A SIGINT claimed the close first; its task closes the
+                        # store and ends the process, so this one waits for that.
+                        await anyio.sleep_forever()
+                    connection_close_hit_its_bound = await resolved.aclose()
+                forced_exit = _forced_exit_is_warranted(
+                    connection_close_hit_its_bound=connection_close_hit_its_bound
+                )
+                if forced_exit:
+                    # A genuine call terminates the process outright, so this line
+                    # is untestable by construction; everything that decides to
+                    # reach it -- the fact and the warning -- is proven through
+                    # _forced_exit_is_warranted instead (see its docstring and
+                    # build_server's for why a wedged worker thread leaves no other
+                    # way to end the process).
+                    #
+                    # tests/test_shutdown.py's TestForcedExitOnAWedgedShutdown does
+                    # drive the real lifespan to this exact line, with os._exit
+                    # monkeypatched so no real exit happens -- but coverage.py does
+                    # not attribute the line even so (it follows a genuine anyio
+                    # timeout-cancellation being caught, a combination coverage.py
+                    # is known to under-report). The pragma reflects that
+                    # measurement gap, not an actual absence of exercise.
+                    os._exit(_FORCED_EXIT_CODE)  # pragma: no cover
 
     server: MCPServer = MCPServer(
         SERVER_NAME,
@@ -573,10 +732,15 @@ def build_server() -> MCPServer:
 def main() -> None:
     """Run the engrava MCP server over stdio.
 
-    Builds the server and serves it on the stdio transport (the MCPServer
-    default).  This is the console-script, the ``python -m engrava_mcp``,
-    and the ``python -m engrava_mcp.server`` entry point.  A soft warning is
-    emitted first if the installed engrava version is outside the tested range.
+    Installs :func:`_on_sigint` as the SIGINT handler before anything else
+    runs and restores the disposition it replaced, once, in a ``finally``
+    around everything after the install, whether the server ends normally or
+    by an exception.  A soft warning is emitted next if the installed engrava
+    version is outside the tested range, then the server is built with
+    ``handle_sigint=True`` (see :func:`build_server`) and served on the stdio
+    transport (the MCPServer default).  This is the console-script, the
+    ``python -m engrava_mcp``, and the ``python -m engrava_mcp.server`` entry
+    point.
 
     A misconfigured deployment -- neither configuration variable set, an
     invalid ``engrava.yaml``, a database file that cannot be opened, or any
@@ -597,21 +761,26 @@ def main() -> None:
     unchanged, so an unanticipated failure still shows its full detail
     rather than being silently flattened into a misleading one-liner.
     """
-    warn_if_engrava_out_of_range()
+    _sigint_state.reset()
+    previous_disposition = signal.signal(signal.SIGINT, _on_sigint)
     try:
-        build_server().run()
-    except BaseException as exc:
-        summary = _describe_resolution_failure(exc)
-        if summary is None:
-            raise
-        # A logger's reach depends on the embedding application's own logging
-        # configuration (see resolve_store's own INFO records); a fatal
-        # startup diagnostic the user must see cannot depend on that, so it
-        # is printed directly rather than logged.
-        print(summary, file=sys.stderr)  # noqa: T201 -- see comment above
-        if _debug_enabled():
-            traceback.print_exception(exc, file=sys.stderr)
-        raise SystemExit(1) from exc
+        warn_if_engrava_out_of_range()
+        try:
+            build_server(handle_sigint=True).run()
+        except BaseException as exc:
+            summary = _describe_resolution_failure(exc)
+            if summary is None:
+                raise
+            # A logger's reach depends on the embedding application's own logging
+            # configuration (see resolve_store's own INFO records); a fatal
+            # startup diagnostic the user must see cannot depend on that, so it
+            # is printed directly rather than logged.
+            print(summary, file=sys.stderr)  # noqa: T201 -- see comment above
+            if _debug_enabled():
+                traceback.print_exception(exc, file=sys.stderr)
+            raise SystemExit(1) from exc
+    finally:
+        signal.signal(signal.SIGINT, previous_disposition)
 
 
 if __name__ == "__main__":  # pragma: no cover - module-run guard; covered via `python -m`

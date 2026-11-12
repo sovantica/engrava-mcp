@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import runpy
+import signal
 import sqlite3
 import sys
 
@@ -55,9 +56,14 @@ class TestMainStartupGuard:
         def _record_check() -> None:
             order.append("check")
 
-        def _fake_build() -> _FakeServer:
+        def _fake_build(*, handle_sigint: bool = False) -> _FakeServer:
+            del handle_sigint  # asserted by test_sigint_shutdown.py, not here
             return _FakeServer()
 
+        # main() installs a SIGINT handler as its first action; stubbed here
+        # so this real main() call does not touch this test process's own
+        # signal disposition (test_sigint_shutdown.py pins the install).
+        monkeypatch.setattr(signal, "signal", lambda *_args: None)
         monkeypatch.setattr(server, "warn_if_engrava_out_of_range", _record_check)
         monkeypatch.setattr(server, "build_server", _fake_build)
 
@@ -97,6 +103,9 @@ class TestMainStartupFailureSummary:
         wrapped = BaseExceptionGroup("unhandled errors in a TaskGroup (1 sub-exception)", [exc])
 
         class _FailingServer:
+            def __init__(self, *, handle_sigint: bool = False) -> None:
+                del handle_sigint  # main() always passes handle_sigint=True; irrelevant here
+
             def run(self) -> None:
                 raise wrapped
 
@@ -186,6 +195,9 @@ class TestMainStartupFailureSummary:
         )
 
         class _FailingServer:
+            def __init__(self, *, handle_sigint: bool = False) -> None:
+                del handle_sigint  # main() always passes handle_sigint=True; irrelevant here
+
             def run(self) -> None:
                 raise group
 
@@ -222,6 +234,43 @@ class TestMainStartupFailureSummary:
         assert captured.out == ""
         assert captured.err == ""
 
+    def test_the_summary_and_exit_status_leave_the_disposition_restored(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A recognised failure's summary and exit status still end in the restoring ``finally``.
+
+        The summary and the exit status are what the tests above pin; this
+        shows that this ending, the recognised-failure summary rather than an
+        unrecognised re-raise, also puts back the SIGINT disposition found
+        before ``main`` installed its handler.
+        """
+        monkeypatch.delenv(DEBUG_ENV_VAR, raising=False)
+        route = _ActiveRoute(DB_PATH_ENV_VAR, "/nonexistent/dir/x.db")
+        cause = sqlite3.OperationalError("unable to open database file")
+        self._fail_run_with(monkeypatch, _marked(route, cause))
+
+        def _disposition_before_main(_signum: int, _frame: object) -> None:
+            pass
+
+        signal.signal(signal.SIGINT, _disposition_before_main)
+        try:
+            with pytest.raises(SystemExit) as excinfo:
+                server.main()
+
+            assert excinfo.value.code == 1
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert (
+                f"engrava-mcp: cannot open the database named by {DB_PATH_ENV_VAR}: "
+                "unable to open database file" in captured.err
+            )
+            # main()'s finally restores what it found.
+            assert signal.getsignal(signal.SIGINT) is _disposition_before_main
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
 
 class TestOperationalErrorAfterStartup:
     """Provenance, not type: the same raw exception type is summarised only when marked.
@@ -247,6 +296,9 @@ class TestOperationalErrorAfterStartup:
         wrapped = BaseExceptionGroup("g", [late_failure])
 
         class _FailingServer:
+            def __init__(self, *, handle_sigint: bool = False) -> None:
+                del handle_sigint  # main() always passes handle_sigint=True; irrelevant here
+
             def run(self) -> None:
                 raise wrapped
 

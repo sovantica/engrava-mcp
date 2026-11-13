@@ -303,9 +303,16 @@ descending `edge_id`; every edge written through this server has `created_cycle`
 0, so they come back in descending `edge_id` order, which says nothing about
 when they were created.
 
-`link_thoughts` accepts optional edge `metadata` (JSON fields that `list_edges`
-can filter on). It refuses the `SUPERSEDES` edge type, which the store writes
-itself when one thought replaces another. `memory_stats` and `engrava://stats`
+`update_thought` changes only the fields it is given; leaving a field out and
+sending `null` both keep what is stored. To remove a thought's `confidence`,
+name it in `clear` (`"clear": ["confidence"]`); a value for `confidence` together
+with `clear` naming it is refused. The response carries the `confidence` the store
+holds after the write.
+
+`link_thoughts` accepts optional edge `metadata`: JSON scalar values under keys of
+letters, digits and underscores (`A-Z`, `a-z`, `0-9`, `_`), the keys `list_edges` can
+filter on. A key outside that set is refused, and so is the `SUPERSEDES` edge type,
+which the store writes itself when one thought replaces another. `memory_stats` and `engrava://stats`
 report embedding coverage: how many thoughts that should have an embedding have
 one, how many have none, and the recorded model and dimension. `search_memory`
 accepts an optional `recency_now` (ISO-8601 timestamp) giving the moment to

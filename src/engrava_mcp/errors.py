@@ -365,6 +365,15 @@ _SUPERSEDES_LINK_MESSAGE = (
 )
 
 
+#: Client-facing message for ``update_thought`` given a value for ``confidence``
+#: and also ``confidence`` in ``clear``: the two ask for opposite things.
+_CLEAR_AND_VALUE_MESSAGE = (
+    "update_thought was given a value for confidence and also named confidence "
+    "in clear. Give a value to change it, or name it in clear to remove it, "
+    "not both. Nothing was changed."
+)
+
+
 #: Client-facing message for a busy ``sqlite3.OperationalError`` from
 #: ``store.delete_thought`` (``delete_thought``) or ``store.delete_edge``
 #: (``delete_edge``).  Each delete, when it opens its own transaction,

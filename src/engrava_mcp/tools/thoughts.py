@@ -6,6 +6,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from engrava import LifecycleStatus, Priority, ThoughtRecord, ThoughtType
+from mcp.server.mcpserver.exceptions import ToolError
 
 from engrava_mcp.constants import (
     DEFAULT_LIST_LIMIT,
@@ -16,14 +17,18 @@ from engrava_mcp.constants import (
     SQLITE_MIN_BOUND_INT,
 )
 from engrava_mcp.errors import (
+    _CLEAR_AND_VALUE_MESSAGE,
     _check_bound,
     _delete_thought_guard,
     _residual_write_guard,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from engrava import SqliteEngravaCore
 
+    from engrava_mcp.constants import ClearableThoughtField
     from engrava_mcp.read_only import ReadOnlyMcpStore
 
 
@@ -305,12 +310,14 @@ async def update_thought_impl(
     priority: Priority | None = None,
     lifecycle_status: LifecycleStatus | None = None,
     confidence: float | None = None,
+    clear: Collection[ClearableThoughtField] | None = None,
 ) -> dict[str, Any]:
     """Update selected fields of an existing thought.
 
     Only the fields the caller supplies are changed; every omitted
-    argument leaves its stored value untouched.  Field changes are
-    applied with the store's optimistic-concurrency guard.
+    argument, and every argument given as ``None``, leaves its stored value
+    untouched.  A nullable field is removed by naming it in ``clear``.  Field
+    changes are applied with the store's optimistic-concurrency guard.
 
     Args:
         store: The store to write to.
@@ -322,12 +329,20 @@ async def update_thought_impl(
             string name of a :class:`~engrava.LifecycleStatus` member; the
             store validates that the transition is allowed.
         confidence: New reliability estimate in ``[0.0, 1.0]``, if changing.
+        clear: Names of the fields to remove.  Only ``"confidence"`` can be
+            removed.  An empty collection and a repeated name clear nothing
+            more than the set of names it holds.
 
     Returns:
         A dict with a ``thought`` entry carrying the updated thought's
-        ``thought_id``, ``essence``, ``priority`` and ``lifecycle_status``.
+        ``thought_id``, ``essence``, ``priority``, ``lifecycle_status`` and
+        ``confidence`` -- the value the store holds after the write, so a
+        removal is visible as ``None``.
 
     Raises:
+        ToolError: When ``confidence`` is given a value and also named in
+            ``clear``, carrying :data:`_CLEAR_AND_VALUE_MESSAGE`; the store is
+            not called.
         ToolError: When ``store.update_thought`` raises an ``Exception``:
             engrava's own commit is followed by steps that can themselves
             write and fail (re-embedding, re-binding a reflection, a cleanup
@@ -348,6 +363,9 @@ async def update_thought_impl(
             failed, values-in-place and does-not-show messages.
 
     """
+    clearing_confidence = "confidence" in (clear or ())
+    if clearing_confidence and confidence is not None:
+        raise ToolError(_CLEAR_AND_VALUE_MESSAGE)
     changes: dict[str, Any] = {}
     if essence is not None:
         changes["essence"] = essence
@@ -359,6 +377,8 @@ async def update_thought_impl(
         changes["lifecycle_status"] = lifecycle_status
     if confidence is not None:
         changes["confidence"] = confidence
+    elif clearing_confidence:
+        changes["confidence"] = None
 
     async with _residual_write_guard(
         store=store, tool="update_thought", thought_id=thought_id, expected=changes
@@ -370,6 +390,7 @@ async def update_thought_impl(
             "essence": updated.essence,
             "priority": updated.priority.value,
             "lifecycle_status": updated.lifecycle_status.value,
+            "confidence": updated.confidence,
         }
     }
 

@@ -88,6 +88,9 @@ dev = [
     "packaging>=22",
     # Used directly by test_readme_claims.py to load the README's example config.
     "PyYAML>=6.0",
+    # Used directly by the published-constraints tests, to check the input schemas a client
+    # reads with a JSON Schema validator; declare instead of relying on the SDK transitively.
+    "jsonschema>=4.0",
     # Exact pin, not a floor: `[tool.ruff.lint] select = ["ALL"]` opts into
     # every rule a new ruff release adds, so a range lets CI and a developer
     # lint identical source with different rule sets and disagree. Moved

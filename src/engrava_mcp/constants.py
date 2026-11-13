@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field, Strict
 
 #: Direction of edge traversal for ``get_edges``.  ``OUT`` follows edges whose
 #: source is the given thought, ``IN`` follows edges whose target is it, and
@@ -92,14 +92,55 @@ MAX_PAGE_LIMIT = 5000
 MAX_TOP_K = 1000
 
 
+def _refuse_boolean_and_string(value: Any) -> Any:  # noqa: ANN401 -- a before-validator receives any JSON value
+    """Refuse a JSON boolean or string where an integer is expected.
+
+    Pydantic's lax integer accepts ``true`` as 1 and ``"3"`` as 3, against an
+    advertised ``integer`` schema.  Its strict mode refuses those, but also
+    refuses ``3.0``, which JSON Schema's ``integer`` admits as the integer it
+    is.  So the two inputs that are not numbers are refused here, before the
+    lax integer check, and every other value goes through that check unchanged:
+    ``3.0`` is read as 3 and ``2.5`` is refused.
+
+    Args:
+        value: The raw JSON value supplied for an integer argument.
+
+    Returns:
+        ``value`` unchanged.
+
+    Raises:
+        ValueError: If ``value`` is a boolean or a string.
+
+    """
+    if isinstance(value, bool | str):
+        msg = "Input should be a valid integer, not a boolean or a string"
+        raise ValueError(msg)  # noqa: TRY004 -- pydantic reports only a ValueError as a validation error
+    return value
+
+
+#: Marks an integer supplied over the wire: a JSON number with no fractional
+#: part.  A boolean or a numeric string is refused (``true`` is not 1, ``"3"``
+#: is not 3); ``3.0`` stays accepted.  It goes last in an ``Annotated`` type,
+#: after the ``Field`` bounds: a validator written before them hides the
+#: ``int`` from the bounds, which then land in the advertised schema as the
+#: unknown keywords ``ge`` and ``le``.  Placed last it adds nothing to the
+#: schema, which stays that of a plain bounded ``int``.
+_WIRE_INT = BeforeValidator(_refuse_boolean_and_string)
+
+
+#: A boolean supplied over the wire: only JSON ``true`` and ``false``.  A
+#: number such as ``1`` or a string such as ``"yes"`` is refused.
+WireBool = Annotated[bool, Strict()]
+
+
 #: A page size supplied over the wire: at least one row, never more than the
 #: scan cap.  Expressed as an annotated type so the bound lands in the
 #: *advertised* MCP tool schema and pydantic enforces it at the protocol layer.
-PageLimit = Annotated[int, Field(ge=1, le=MAX_PAGE_LIMIT)]
+PageLimit = Annotated[int, Field(ge=1, le=MAX_PAGE_LIMIT), _WIRE_INT]
 
 
 #: A ranked-window size supplied over the wire.
-TopK = Annotated[int, Field(ge=1, le=MAX_TOP_K)]
+TopK = Annotated[int, Field(ge=1, le=MAX_TOP_K), _WIRE_INT]
 
 
 #: Largest value SQLite's ``INTEGER`` storage class can bind: a signed 64-bit
@@ -122,7 +163,7 @@ SQLITE_MIN_BOUND_INT = -(2**63)
 #: exactly that): ``offset`` is bound into a SQLite query parameter, so it is
 #: constrained to SQLite's own signed-64-bit integer ceiling, the same as any
 #: other SQLite-bound integer crossing this wire.
-PageOffset = Annotated[int, Field(ge=0, le=SQLITE_MAX_BOUND_INT)]
+PageOffset = Annotated[int, Field(ge=0, le=SQLITE_MAX_BOUND_INT), _WIRE_INT]
 
 
 #: An ``updated_cycle`` filter bound (``min_cycle`` / ``max_cycle`` on
@@ -132,7 +173,9 @@ PageOffset = Annotated[int, Field(ge=0, le=SQLITE_MAX_BOUND_INT)]
 #: rather than 0: a negative bound is harmless (``updated_cycle`` is always
 #: non-negative, so it simply excludes nothing) and rejecting it would change
 #: accepted-input behaviour beyond what avoiding the overflow requires.
-CycleFilterBound = Annotated[int, Field(ge=SQLITE_MIN_BOUND_INT, le=SQLITE_MAX_BOUND_INT)]
+CycleFilterBound = Annotated[
+    int, Field(ge=SQLITE_MIN_BOUND_INT, le=SQLITE_MAX_BOUND_INT), _WIRE_INT
+]
 
 
 #: A metadata-filter key accepted on ``list_edges``.  The thin surface accepts
@@ -141,6 +184,102 @@ CycleFilterBound = Annotated[int, Field(ge=SQLITE_MIN_BOUND_INT, le=SQLITE_MAX_B
 #: and reach nested metadata the MCP surface deliberately does not support, so
 #: it is rejected at the boundary before any path is constructed.
 METADATA_FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+#: Longest ``essence`` engrava stores, in characters.
+MAX_ESSENCE_LENGTH = 200
+
+
+#: A thought's ``essence``: 1 to 200 characters, as engrava's thought model
+#: requires.  The bounds are published in the tool's input schema, so a client
+#: learns them from ``tools/list`` instead of from a failed call.
+Essence = Annotated[str, Field(min_length=1, max_length=MAX_ESSENCE_LENGTH)]
+
+
+#: A thought's ``content``: at least one character, as engrava requires.
+Content = Annotated[str, Field(min_length=1)]
+
+
+#: A thought's ``source``: at least one character, as engrava requires.
+Source = Annotated[str, Field(min_length=1)]
+
+
+#: A ``confidence`` estimate: a JSON number from 0.0 to 1.0, as engrava
+#: requires.  A boolean or a string is refused.  Optional on the tools that take
+#: it, so it is used as ``Confidence | None``.
+Confidence = Annotated[float, Field(ge=0.0, le=1.0), Strict()]
+
+
+#: An edge ``weight``: a JSON number from 0.0 to 1.0, as engrava requires.  A
+#: boolean or a string is refused.
+EdgeWeight = Annotated[float, Field(ge=0.0, le=1.0), Strict()]
+
+
+#: Every character class member that Python's :meth:`str.isspace` is true for,
+#: written as ``\uXXXX`` escapes.  engrava refuses an identifier for which
+#: ``v.strip()`` is empty, and ``strip`` removes exactly these characters.  The
+#: shorthand ``\S`` is not that set: it leaves out U+001C to U+001F, which
+#: Python treats as whitespace, and counts U+FEFF as whitespace, which Python
+#: does not.  An explicit class reads the same in pydantic's regex engine and in
+#: ECMA-262, the two engines a client or this server may apply the pattern with.
+_WHITESPACE_CLASS = (
+    r"\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a"
+    r"\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+#: A caller-supplied identifier engrava validates (a new thought's or edge's
+#: own id, and an edge's endpoints): at least one character that is not
+#: whitespace.  The pattern is unanchored, so it matches a string that has any
+#: such character, in every dialect.  A lookup id is not constrained: engrava
+#: does not refuse it, and the schema publishes nothing engrava does not
+#: enforce.
+SuppliedId = Annotated[str, Field(pattern=f"[^{_WHITESPACE_CLASS}]")]
+
+
+def _state_metadata_key_rule(schema: dict[str, Any]) -> None:
+    """Move the key rule of an edge's metadata from ``patternProperties`` to ``propertyNames``.
+
+    Pydantic turns a pattern on a dictionary's key type into
+    ``patternProperties``, which a JSON Schema validator reads as "keys matching
+    this must have this value type" and then lets any other key through.  The
+    rule has to be ``propertyNames`` to constrain every key, and the value type
+    moves to ``additionalProperties``, which applies to every key.
+
+    The rule is the key pattern and a second clause with no anchor that refuses
+    any character outside the class.  ``jsonschema`` applies ``pattern`` with
+    Python's ``re.search``, whose ``$`` also matches before a final newline, so
+    the first clause alone would accept a key that ends in a newline there; the
+    second clause refuses it in every dialect.
+
+    Args:
+        schema: The JSON schema pydantic generated for the dictionary; edited
+            in place.
+
+    """
+    (value_schema,) = schema.pop("patternProperties").values()
+    schema["additionalProperties"] = value_schema
+    schema["propertyNames"] = {
+        "pattern": METADATA_FIELD_NAME_PATTERN.pattern,
+        "not": {"pattern": "[^A-Za-z0-9_]"},
+    }
+
+
+#: The ``metadata`` of an edge written through ``link_thoughts``: keys are simple
+#: field names (:data:`METADATA_FIELD_NAME_PATTERN`) and values are JSON scalars,
+#: which is what ``list_edges`` can filter on.  The server-side check uses the
+#: pattern's string, which pydantic's default regex engine applies with ``$`` as
+#: the end of the input, as ``fullmatch`` does.  A compiled pattern would select
+#: Python's ``re``, where ``$`` also matches before a final newline.
+EdgeMetadata = Annotated[
+    dict[Annotated[str, Field(pattern=METADATA_FIELD_NAME_PATTERN.pattern)], JsonScalar],
+    Field(json_schema_extra=_state_metadata_key_rule),
+]
+
+
+#: The fields ``update_thought`` can clear.  Among the fields that tool updates,
+#: only ``confidence`` is nullable in engrava.
+ClearableThoughtField = Literal["confidence"]
 
 
 #: Default number of thoughts the ``summarize_recent_memory`` prompt asks

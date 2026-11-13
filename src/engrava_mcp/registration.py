@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from engrava import EdgeType, KnowledgeSource, LifecycleStatus, Priority, ThoughtType
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from engrava_mcp.constants import (
     _CYCLE_ORDERING_NOTE,
@@ -15,12 +16,21 @@ from engrava_mcp.constants import (
     DEFAULT_LIST_LIMIT,
     DEFAULT_TOP_K,
     MAX_PAGE_LIMIT,
+    ClearableThoughtField,
+    Confidence,
+    Content,
     CycleFilterBound,
     EdgeDirection,
+    EdgeMetadata,
+    EdgeWeight,
+    Essence,
     JsonScalar,
     PageLimit,
     PageOffset,
+    Source,
+    SuppliedId,
     TopK,
+    WireBool,
 )
 from engrava_mcp.errors import _tool_errors
 from engrava_mcp.provider import StoreProvider
@@ -45,6 +55,11 @@ if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
 _READ_ONLY = ToolAnnotations(read_only_hint=True)
+
+
+#: The description of an optional ``update_thought`` argument: leaving it out and
+#: sending ``null`` mean the same.
+_UNCHANGED = "Omit, or send null, to leave unchanged."
 
 
 #: Annotation for a non-idempotent, non-destructive write.  Covers creating
@@ -125,7 +140,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         query_text: str,
         top_k: TopK = DEFAULT_TOP_K,
         *,
-        include_reflections: bool = True,
+        include_reflections: WireBool = True,
         thought_type: ThoughtType | None = None,
         lifecycle_status: LifecycleStatus | None = None,
         priority: Priority | None = None,
@@ -164,7 +179,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         *,
         min_cycle: CycleFilterBound | None = None,
         max_cycle: CycleFilterBound | None = None,
-        include_expired: bool = False,
+        include_expired: WireBool = False,
         limit: PageLimit = DEFAULT_LIST_LIMIT,
         offset: PageOffset = 0,
     ) -> dict[str, Any]:
@@ -302,15 +317,15 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         annotations=_WRITE,
     )
     async def store_thought(
-        essence: str,
-        content: str,
+        essence: Essence,
+        content: Content,
         thought_type: ThoughtType = ThoughtType.NOTE,
         priority: Priority = Priority.P3,
-        source: str = "agent",
+        source: Source = "agent",
         *,
-        confidence: float | None = None,
-        thought_id: str | None = None,
-        deduplicate: bool = False,
+        confidence: Confidence | None = None,
+        thought_id: SuppliedId | None = None,
+        deduplicate: WireBool = False,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await store_thought_impl(
@@ -329,19 +344,30 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         name="update_thought",
         description=(
             "Update fields of an existing thought by identifier. Only the "
-            "fields you supply change; omit the rest. Can change essence, "
-            "content, priority, lifecycle status, and confidence."
+            "fields you supply change; omit the rest, or send null, to leave "
+            "a field as it is. Can change essence, content, priority, "
+            "lifecycle status, and confidence. To remove the confidence, name "
+            "it in clear."
         ),
         annotations=_WRITE,
     )
     async def update_thought(
         thought_id: str,
-        essence: str | None = None,
-        content: str | None = None,
-        priority: Priority | None = None,
-        lifecycle_status: LifecycleStatus | None = None,
+        essence: Annotated[Essence | None, Field(description=_UNCHANGED)] = None,
+        content: Annotated[Content | None, Field(description=_UNCHANGED)] = None,
+        priority: Annotated[Priority | None, Field(description=_UNCHANGED)] = None,
+        lifecycle_status: Annotated[LifecycleStatus | None, Field(description=_UNCHANGED)] = None,
         *,
-        confidence: float | None = None,
+        confidence: Annotated[Confidence | None, Field(description=_UNCHANGED)] = None,
+        clear: Annotated[
+            list[ClearableThoughtField] | None,
+            Field(
+                description=(
+                    "Fields to remove from the thought, by name. Only confidence can be "
+                    "removed. Do not also give a value for a field you clear."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await update_thought_impl(
@@ -352,6 +378,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 priority=priority,
                 lifecycle_status=lifecycle_status,
                 confidence=confidence,
+                clear=clear,
             )
 
     @server.tool(
@@ -369,13 +396,13 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         annotations=_WRITE,
     )
     async def link_thoughts(
-        from_thought_id: str,
-        to_thought_id: str,
+        from_thought_id: SuppliedId,
+        to_thought_id: SuppliedId,
         edge_type: EdgeType,
-        weight: float = DEFAULT_EDGE_WEIGHT,
+        weight: EdgeWeight = DEFAULT_EDGE_WEIGHT,
         *,
-        edge_id: str | None = None,
-        metadata: dict[str, JsonScalar] | None = None,
+        edge_id: SuppliedId | None = None,
+        metadata: EdgeMetadata | None = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await link_thoughts_impl(

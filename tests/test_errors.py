@@ -766,15 +766,15 @@ class TestInvalidFieldValue:
     ) -> None:
         # ``essence`` has a minimum length; an empty string fails domain-model
         # validation. The raw Pydantic error names the model class and links
-        # its docs site — the client must get a curated message instead.
-        async with _client_for(store) as client:
-            result = await client.call_tool(
-                "store_thought",
-                {"essence": "", "content": "some content"},
-            )
+        # its docs site — the client must get a curated message instead. The
+        # tool's input schema refuses an empty essence before the tool
+        # runs, so this drives the implementation directly: it is the
+        # translation of the domain error that is under test.
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                await store_thought_impl(store, essence="", content="some content")
 
-        assert result.is_error is True
-        text = _error_text(result.content)
+        text = str(excinfo.value)
         # Actionable: it points at the offending field and says it is invalid ...
         assert "invalid" in text.lower()
         assert "essence" in text.lower()
@@ -785,18 +785,16 @@ class TestInvalidFieldValue:
         self,
         store: SqliteEngravaCore,
     ) -> None:
-        # ``confidence`` is constrained to [0.0, 1.0] by the domain model (not
-        # by the tool's argument schema), so an out-of-range value reaches the
-        # tool body and is rejected there — exercising the ValidationError
+        # ``confidence`` is constrained to [0.0, 1.0] by the domain model, and
+        # the tool's input schema publishes the same range, so over the wire an
+        # out-of-range value never reaches the tool body. This drives the
+        # implementation directly, which still reaches the ValidationError
         # mapping. The curated message names the field, never the model.
-        async with _client_for(store) as client:
-            result = await client.call_tool(
-                "store_thought",
-                {"essence": "ok", "content": "c", "confidence": 5.0},
-            )
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                await store_thought_impl(store, essence="ok", content="c", confidence=5.0)
 
-        assert result.is_error is True
-        text = _error_text(result.content)
+        text = str(excinfo.value)
         assert "invalid" in text.lower()
         assert "confidence" in text.lower()
         _assert_no_leak(text)
@@ -3373,22 +3371,22 @@ class TestUpdateThoughtPostWriteFailure:
         # before the guarded write ever runs. The read-back finds the
         # stored essence unchanged (a mismatch) and reports the invalid
         # field as its detail sentence.
-        async with _client_for(store) as client:
-            result = await client.call_tool(
-                "update_thought",
-                {"thought_id": "thought-alpha", "essence": "x" * 201},
-            )
+        # The tool's input schema refuses an essence over 200 characters before
+        # the tool runs, so this drives the implementation directly: the
+        # read-back translation of the domain error is what is under test.
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                await update_thought_impl(store, "thought-alpha", essence="x" * 201)
 
         read_back = await store.get_thought("thought-alpha")
         assert read_back is not None
         assert read_back.essence != "x" * 201
 
-        assert result.is_error is True
-        text = _error_text(result.content)
+        text = str(excinfo.value)
         expected = _expected_post_write_mismatch_message(
             "thought-alpha", detail="The store reported invalid fields (check: essence)."
         )
-        assert text == f"Error executing tool update_thought: {expected}"
+        assert text == expected
         assert "does not recognise" not in text.lower()
         _assert_no_leak(text)
 

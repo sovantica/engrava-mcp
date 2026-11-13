@@ -563,46 +563,43 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         assert result.structured_content is not None
         assert result.structured_content["limit"] == 2
 
-    async def test_negative_prompt_limit_is_rejected_before_the_body_runs(
+    async def test_negative_prompt_limit_is_refused_without_reading_the_store(
         self,
         store: SqliteEngravaCore,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # The prompt's limit crosses the wire too, so it is bounded twice over:
-        # by the advertised annotation, and by the domain guard inside the body
-        # for the paths where the protocol layer does not apply. The claim here
-        # is the first of those — and the error alone cannot carry it, because
-        # the in-body guard also surfaces as an MCPError mentioning "limit".
-        #
-        # What tells them apart is whether the body ran at all. The store call
-        # the body makes is recorded, so with the bound dropped from the
-        # annotation the body proceeds, the call is recorded, and this fails.
-        reached_the_body: list[int] = []
+        # The prompt's limit crosses the wire as text.  A value that is not a whole
+        # number is refused by the argument parsing; a whole number outside the
+        # range is refused by the guard at the top of the body.  Both reach the
+        # client as an MCPError that mentions "limit", so the claim here is made
+        # on the exact text the client receives, which differs between the two
+        # (the parsing answer is pinned in test_schema_refusals), and on the
+        # store not having been read.
+        store_reads: list[int] = []
         real_recent_thoughts = server_module.recent_thoughts_impl
 
         async def _recording_recent_thoughts(
             store: SqliteEngravaCore, *, limit: int
         ) -> dict[str, object]:
-            reached_the_body.append(limit)
+            store_reads.append(limit)
             return await real_recent_thoughts(store, limit=limit)
 
         # summarize_recent_memory calls recent_thoughts_impl through
-        # engrava_mcp.prompts, which holds its own imported reference now.
+        # engrava_mcp.prompts, which holds its own imported reference.
         monkeypatch.setattr(prompts_module, "recent_thoughts_impl", _recording_recent_thoughts)
 
         async with _client_for(store) as client:
             with pytest.raises(MCPError) as excinfo:
                 await client.get_prompt("summarize_recent_memory", {"limit": "-1"})
-            # Control: an in-range limit does reach the body through the same
-            # recorder, so the emptiness asserted below is the rejection and not
+            # Control: an in-range limit does reach the store read through the same
+            # recorder, so the absence of the refused limit asserted below is the rejection and not
             # a recorder that never observes anything.
             await client.get_prompt("summarize_recent_memory", {"limit": "2"})
 
-        assert reached_the_body == [2]
-        # The rejection names the offending argument, not our internal symbol.
-        text = str(excinfo.value)
-        assert "limit" in text.lower()
-        assert "OutOfRangeBoundError" not in text
+        assert store_reads == [2]
+        # The guard in the body answered, in the argument's own words, and the
+        # client never sees the internal exception name.
+        assert str(excinfo.value) == "limit must be between 1 and 5000; received -1."
 
     async def test_prompt_body_maps_a_bad_limit_to_a_curated_message(
         self, store: SqliteEngravaCore

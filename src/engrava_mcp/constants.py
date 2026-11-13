@@ -92,6 +92,15 @@ MAX_PAGE_LIMIT = 5000
 MAX_TOP_K = 1000
 
 
+class WireIntegerError(ValueError):
+    """A JSON boolean or string where an integer argument was expected.
+
+    A distinct type, so the refusal is recognised by what it is when it is
+    reported, not by its text.  Pydantic reports it as a ``value_error`` whose
+    context carries this exception.
+    """
+
+
 def _refuse_boolean_and_string(value: Any) -> Any:  # noqa: ANN401 -- a before-validator receives any JSON value
     """Refuse a JSON boolean or string where an integer is expected.
 
@@ -109,12 +118,12 @@ def _refuse_boolean_and_string(value: Any) -> Any:  # noqa: ANN401 -- a before-v
         ``value`` unchanged.
 
     Raises:
-        ValueError: If ``value`` is a boolean or a string.
+        WireIntegerError: If ``value`` is a boolean or a string.
 
     """
     if isinstance(value, bool | str):
         msg = "Input should be a valid integer, not a boolean or a string"
-        raise ValueError(msg)  # noqa: TRY004 -- pydantic reports only a ValueError as a validation error
+        raise WireIntegerError(msg)
     return value
 
 

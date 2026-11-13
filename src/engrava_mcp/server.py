@@ -129,7 +129,6 @@ from typing import TYPE_CHECKING
 
 import anyio
 from engrava import ReadOnlyEngrava
-from mcp.server.mcpserver import MCPServer
 
 from engrava_mcp._compat import warn_if_engrava_out_of_range
 from engrava_mcp.config import (
@@ -205,6 +204,7 @@ from engrava_mcp.provider import (
     _read_only_enabled,
 )
 from engrava_mcp.redaction import PathRedactor, redacting_log_records
+from engrava_mcp.refusals import CuratedMCPServer
 from engrava_mcp.registration import _READ_ONLY, _WRITE, _WRITE_DESTRUCTIVE, register_tools
 from engrava_mcp.resources import register_resources
 from engrava_mcp.tools.edges import (
@@ -240,6 +240,8 @@ from engrava_mcp.tools.thoughts import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
     from types import FrameType
+
+    from mcp.server.mcpserver import MCPServer
 
 __all__ = [
     "DEBUG_ENV_VAR",
@@ -736,7 +738,7 @@ def build_server(
                         # gap, not an actual absence of exercise.
                         os._exit(_FORCED_EXIT_CODE)  # pragma: no cover
 
-    server: MCPServer = MCPServer(
+    server: MCPServer = CuratedMCPServer(
         SERVER_NAME,
         version=_server_version(),
         instructions=(

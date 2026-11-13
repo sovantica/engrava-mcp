@@ -35,6 +35,8 @@ from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR, ResolvedStore, r
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from engrava_mcp.redaction import PathRedactor
+
 
 class TeardownProbe:
     """Records whether the lifespan's connection teardown ran to completion.
@@ -96,8 +98,10 @@ async def _run_lifespan_cancelled_during_teardown(
     """
     probe = TeardownProbe()
 
-    async def _resolve_with_probe() -> ResolvedStore:
-        return probe.wrap(await resolve_store())
+    async def _resolve_with_probe(
+        *, read_only: bool | None = None, redactor: PathRedactor | None = None
+    ) -> ResolvedStore:
+        return probe.wrap(await resolve_store(read_only=read_only, redactor=redactor))
 
     monkeypatch.setattr(server_module, "resolve_store", _resolve_with_probe)
 
@@ -136,8 +140,10 @@ class TestShieldedTeardown:
         # Control: the shield does not change the ordinary shutdown path.
         probe = TeardownProbe()
 
-        async def _resolve_with_probe() -> ResolvedStore:
-            return probe.wrap(await resolve_store())
+        async def _resolve_with_probe(
+            *, read_only: bool | None = None, redactor: PathRedactor | None = None
+        ) -> ResolvedStore:
+            return probe.wrap(await resolve_store(read_only=read_only, redactor=redactor))
 
         monkeypatch.setattr(server_module, "resolve_store", _resolve_with_probe)
         server = server_module.build_server()

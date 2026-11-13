@@ -56,8 +56,8 @@ class TestMainStartupGuard:
         def _record_check() -> None:
             order.append("check")
 
-        def _fake_build(*, handle_sigint: bool = False) -> _FakeServer:
-            del handle_sigint  # asserted by test_sigint_shutdown.py, not here
+        def _fake_build(*, handle_sigint: bool = False, log_redactor: object = None) -> _FakeServer:
+            del handle_sigint, log_redactor  # asserted elsewhere, not here
             return _FakeServer()
 
         # main() installs a SIGINT handler as its first action; stubbed here
@@ -103,8 +103,8 @@ class TestMainStartupFailureSummary:
         wrapped = BaseExceptionGroup("unhandled errors in a TaskGroup (1 sub-exception)", [exc])
 
         class _FailingServer:
-            def __init__(self, *, handle_sigint: bool = False) -> None:
-                del handle_sigint  # main() always passes handle_sigint=True; irrelevant here
+            def __init__(self, *, handle_sigint: bool = False, log_redactor: object = None) -> None:
+                del handle_sigint, log_redactor  # main() passes both; irrelevant here
 
             def run(self) -> None:
                 raise wrapped
@@ -195,8 +195,8 @@ class TestMainStartupFailureSummary:
         )
 
         class _FailingServer:
-            def __init__(self, *, handle_sigint: bool = False) -> None:
-                del handle_sigint  # main() always passes handle_sigint=True; irrelevant here
+            def __init__(self, *, handle_sigint: bool = False, log_redactor: object = None) -> None:
+                del handle_sigint, log_redactor  # main() passes both; irrelevant here
 
             def run(self) -> None:
                 raise group
@@ -296,8 +296,8 @@ class TestOperationalErrorAfterStartup:
         wrapped = BaseExceptionGroup("g", [late_failure])
 
         class _FailingServer:
-            def __init__(self, *, handle_sigint: bool = False) -> None:
-                del handle_sigint  # main() always passes handle_sigint=True; irrelevant here
+            def __init__(self, *, handle_sigint: bool = False, log_redactor: object = None) -> None:
+                del handle_sigint, log_redactor  # main() passes both; irrelevant here
 
             def run(self) -> None:
                 raise wrapped

@@ -39,36 +39,47 @@ READ_ONLY_TRUTHY_VALUES = frozenset({"1", "true", "yes"})
 class StoreProvider:
     """Holds the active store for the lifetime of a running server.
 
-    The server lifespan calls :meth:`set` on startup and :meth:`clear`
-    on shutdown.  Write tools call :meth:`require` to obtain the full,
-    mutable store; read tools and resources call :meth:`require_read`
-    instead, which returns the read-only view the lifespan installed when
-    the server is running in read-only mode (see
-    :data:`~engrava_mcp.read_only.ReadOnlyMcpStore`) — so a read can never
-    stage a write regardless of which surface it came through.
+    The server lifespan calls :meth:`set` (read-write) or :meth:`set_read_only`
+    on startup and :meth:`clear` on shutdown.  Write tools call :meth:`require`
+    to obtain the full, mutable store; read tools and resources call
+    :meth:`require_read` instead.  In read-only mode the only store is engrava's
+    read-only view, which is what :meth:`require_read` returns, and there is no
+    mutable store to hand to anything: the write tools are not registered, and
+    :meth:`require` there is a programming error.
     """
 
     def __init__(self) -> None:
         self._store: SqliteEngravaCore | None = None
         self._read_store: ReadOnlyMcpStore | None = None
+        self._read_only = False
 
-    def set(self, store: SqliteEngravaCore, *, read_store: ReadOnlyMcpStore) -> None:
-        """Record the active store.
+    def set(self, store: SqliteEngravaCore) -> None:
+        """Record the active read-write store, which serves reads and writes.
 
         Args:
-            store: The full, mutable store that write tools should use.
-            read_store: The store read tools and resources should use —
-                either ``store`` itself or a read-only view over it,
-                decided by the caller.
+            store: The full, mutable store.
 
         """
         self._store = store
+        self._read_store = store
+        self._read_only = False
+
+    def set_read_only(self, read_store: ReadOnlyMcpStore) -> None:
+        """Record the active read-only view, with no store behind it that can write.
+
+        Args:
+            read_store: The read-only view read tools and resources use.
+
+        """
+        self._store = None
         self._read_store = read_store
+        self._read_only = True
 
     def clear(self) -> None:
         """Forget the active store after shutdown."""
         self._store = None
         self._read_store = None
+        self._read_only = False
 
     def require(self) -> SqliteEngravaCore:
         """Return the active store, for a write tool.
@@ -78,8 +89,13 @@ class StoreProvider:
 
         Raises:
             StoreNotReadyError: If no store is currently active.
+            RuntimeError: If the server is read-only, which registers no write
+                tool, so a write tool asking for the store is a programming error.
 
         """
+        if self._read_only:
+            msg = "A write tool asked for the store in read-only mode, which has none."
+            raise RuntimeError(msg)
         if self._store is None:
             msg = "No active engrava store; the server lifespan is not running."
             raise StoreNotReadyError(msg)
@@ -89,7 +105,7 @@ class StoreProvider:
         """Return the active read surface, for a read tool or resource.
 
         Returns:
-            The read surface recorded by the lifespan — a read-only view in
+            The read surface recorded by the lifespan: the read-only view in
             read-only mode, the full store otherwise.
 
         Raises:

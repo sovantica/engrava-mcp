@@ -218,7 +218,7 @@ async def _client_for(store: SqliteEngravaCore) -> AsyncIterator[Client]:
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=store)
+    provider.set(store)
     register_tools(server, provider, read_only=False)
     async with connect_client(server) as client:
         yield client
@@ -3812,8 +3812,9 @@ _OUT_OF_SCOPE: dict[str, str] = {
     "ActionNotFoundError": "no MCP tool touches the Action domain",
     "ReadOnlyViolationError": (
         "read-only mode is enforced by not registering write tools and by "
-        "engrava_mcp's own ReadOnlyStore, never by engrava's ReadOnlyEngrava -- "
-        "this type cannot be raised through this server"
+        "serving reads from engrava's ReadOnlyEngrava over a mode=ro connection; "
+        "no tool calls a write method on it, so this type cannot be raised "
+        "through this server"
     ),
     "EmbeddingProviderContractError": (
         "raised when the store needs an embedding provider's dimension (for a "
@@ -3879,9 +3880,9 @@ _OUT_OF_SCOPE: dict[str, str] = {
         "no tool accepts or forwards a revision token"
     ),
     "ReadOnlyOpenError": (
-        "raised only by engrava's read-only opener, which this server does not "
-        "call; the server opens its store from a configuration or from its own "
-        "connection, so this could only be a startup failure, never a tool failure"
+        "startup only, reported by the startup summary: raised by engrava's "
+        "read-only opener when the server opens its store, before any tool call "
+        "is possible, so no tool can raise it"
     ),
     "SupersessionError": (
         "raised only by the supersession call, which no tool makes; link_thoughts "

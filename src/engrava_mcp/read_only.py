@@ -1,48 +1,22 @@
-"""Read-only view over an engrava store, for the server's read-only deployment mode.
-
-**Guarantee, stated exactly:** every read through :class:`ReadOnlyStore` leaves
-``access_count`` exactly as it found it, even with access tracking on — a plain read
-would otherwise buffer a deferred update that is written out when the store closes.
-Not "no writes at all": store *resolution* (:mod:`engrava_mcp.config`) can still create
-or migrate schema before any tool call is possible, unaffected by and out of scope for
-this module. The narrower claim is the one that needs to be true: an exposed read never
-stages a persistent access-tracking mutation.
+"""The read surface this server's read tools call.
 
 :class:`ReadOnlyMcpStore` names the nine store calls the read ``_impl`` functions in
-:mod:`engrava_mcp.server` actually make — narrower than engrava's own
-``EngravaReadProtocol`` — so a call site this module forgets to guard is a type error,
-not a silent gap.
+:mod:`engrava_mcp.server` actually make, narrower than engrava's own
+``EngravaReadProtocol``, so a read tool that reached for anything else is a type
+error, not a silent gap.  Both :class:`~engrava.SqliteEngravaCore` (a read-write
+server) and :class:`~engrava.ReadOnlyEngrava` (a read-only server, where the
+database is opened ``mode=ro`` through :func:`engrava.open_read_only`) satisfy it.
 
-**One mechanism for all nine.** Every method applies
-``async with self._inner.suppress_access_tracking()`` directly; there is no dependency
-on engrava's own ``ReadOnlyEngrava`` view. An earlier version delegated six of the nine
-to it and hand-covered the rest (two methods it does not expose, plus a third whose
-signature there rejects a keyword this server always passes) — dropped because which six
-it happens to reach is decided by another package's current signatures, and the
-write-blocking it would otherwise contribute is unreachable here anyway (the MCP surface
-exposes no writes, and the write tools hold their own unwrapped store reference — see
-``StoreProvider`` in :mod:`engrava_mcp.server`). The cost: this module no longer
-inherits improvements to that view, and carries suppression at nine sites instead of six
-— discharged by the protocol (a missing method is a type error) plus a behavioural
-``access_count`` test for each method that actually buffers. Verified against
-:meth:`~engrava.SqliteEngravaCore._buffer_accesses`'s call sites rather than assumed:
-only ``get_thought`` and ``search_hybrid`` do; the other seven never buffer anything and
-are guarded by the type contract alone.
+**Guarantee, stated exactly:** in read-only mode no read stages a write.  The
+connection is a SQLite ``mode=ro`` connection, so SQLite itself refuses any write,
+and engrava's view runs every read with access tracking suppressed, so not even a
+deferred access-count update is staged.  The view also refuses mutation MindQL plans
+and extension command maps; ``query_memory`` sends only ``FIND`` in any case.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
-
-from engrava import MindQLCommand
-
-from engrava_mcp.errors import UnsupportedQueryError
-
-#: The MindQL commands this view hands on. engrava 0.8's ``execute_mindql`` also runs the
-#: four mutation commands (CREATE, UPDATE, DELETE, INVALIDATE), and an extension command
-#: runs whatever handler the caller supplies, which may write. ``query_memory`` sends
-#: only FIND, so the view hands on FIND alone and never an extension map.
-_READ_COMMANDS = frozenset({MindQLCommand.FIND, MindQLCommand.COUNT, MindQLCommand.SELECT})
 
 if TYPE_CHECKING:
     from engrava import (
@@ -55,7 +29,6 @@ if TYPE_CHECKING:
         MindQLExtension,
         MindQLQuery,
         MindQLResult,
-        SqliteEngravaCore,
         ThoughtRecord,
     )
 
@@ -68,9 +41,9 @@ class ReadOnlyMcpStore(Protocol):
     :mod:`engrava_mcp.server` make — not engrava's full
     :class:`~engrava.EngravaReadProtocol`, which also covers capabilities (``recall``,
     ``search_similar``, ``get_embedding``, ``get_actions``, ``max_cycle``) this server
-    never calls. Both :class:`~engrava.SqliteEngravaCore` and :class:`ReadOnlyStore`
-    satisfy this protocol structurally, so either can be handed to a read ``_impl``
-    function typed against it.
+    never calls. Both :class:`~engrava.SqliteEngravaCore` and
+    :class:`~engrava.ReadOnlyEngrava` satisfy this protocol structurally, so either can
+    be handed to a read ``_impl`` function typed against it.
     """
 
     async def get_thought(self, thought_id: str) -> ThoughtRecord | None:
@@ -247,152 +220,3 @@ class ReadOnlyMcpStore(Protocol):
 
         """
         ...
-
-
-class ReadOnlyStore:
-    """Read-only view over a store that leaves ``access_count`` untouched.
-
-    Every method below runs its call on the wrapped store inside
-    ``self._inner.suppress_access_tracking()`` — one mechanism, applied uniformly to
-    all nine methods :class:`ReadOnlyMcpStore` declares, rather than delegating some to
-    engrava's own read-only view and hand-covering the rest (see the module docstring
-    for why that split was dropped).
-
-    Args:
-        inner: The store to wrap.
-
-    """
-
-    def __init__(self, inner: SqliteEngravaCore) -> None:
-        self._inner = inner
-
-    async def get_thought(self, thought_id: str) -> ThoughtRecord | None:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.get_thought(thought_id)
-
-    async def list_thoughts(
-        self,
-        *,
-        priority: str | None = None,
-        lifecycle_status: str | None = None,
-        thought_type: str | None = None,
-        min_cycle: int | None = None,
-        max_cycle: int | None = None,
-        include_expired: bool = False,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[ThoughtRecord]:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.list_thoughts(
-                priority=priority,
-                lifecycle_status=lifecycle_status,
-                thought_type=thought_type,
-                min_cycle=min_cycle,
-                max_cycle=max_cycle,
-                include_expired=include_expired,
-                limit=limit,
-                offset=offset,
-            )
-
-    async def search_fts(
-        self,
-        query: str,
-        top_k: int = 10,
-        *,
-        include_archived: bool = False,
-    ) -> list[tuple[str, float]]:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.search_fts(query, top_k, include_archived=include_archived)
-
-    async def search_hybrid(
-        self,
-        query_text: str,
-        *,
-        top_k: int = 10,
-        include_reflections: bool = True,
-        recency_now: str | None = None,
-        include_archived: bool = False,
-    ) -> HybridSearchResult:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.search_hybrid(
-                query_text,
-                top_k=top_k,
-                include_reflections=include_reflections,
-                recency_now=recency_now,
-                include_archived=include_archived,
-            )
-
-    async def metrics(self) -> EngravaMetrics:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.metrics()
-
-    async def get_edges(
-        self,
-        thought_id: str,
-        *,
-        direction: str = "BOTH",
-        limit: int | None = None,
-    ) -> list[EdgeRecord]:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.get_edges(thought_id, direction=direction, limit=limit)
-
-    async def list_edges(
-        self,
-        *,
-        edge_type: EdgeType | None = None,
-        source: KnowledgeSource | None = None,
-        filters: MetadataFilter | None = None,
-        limit: int = 5000,
-    ) -> list[EdgeRecord]:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.list_edges(
-                edge_type=edge_type,
-                source=source,
-                filters=filters,
-                limit=limit,
-            )
-
-    async def count_thoughts(
-        self,
-        *,
-        lifecycle_status: str | None = None,
-        thought_type: str | None = None,
-        priority: str | None = None,
-        include_expired: bool = False,
-    ) -> int:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`."""
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.count_thoughts(
-                lifecycle_status=lifecycle_status,
-                thought_type=thought_type,
-                priority=priority,
-                include_expired=include_expired,
-            )
-
-    async def execute_mindql(
-        self,
-        query: MindQLQuery,
-        *,
-        extensions: dict[str, MindQLExtension] | None = None,
-    ) -> MindQLResult:
-        """Call directly on the wrapped store, suppressed; see :class:`ReadOnlyMcpStore`.
-
-        Raises:
-            UnsupportedQueryError: If ``query`` is a mutation or extension
-                command, or ``extensions`` is not empty. Nothing is handed to the
-                wrapped store.
-
-        """
-        if query.command not in _READ_COMMANDS:
-            raise UnsupportedQueryError(query.command.value)
-        if extensions:
-            raise UnsupportedQueryError(MindQLCommand.EXTENSION.value)
-        async with self._inner.suppress_access_tracking():
-            return await self._inner.execute_mindql(query, extensions=extensions)

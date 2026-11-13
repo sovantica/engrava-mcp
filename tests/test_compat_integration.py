@@ -163,7 +163,7 @@ async def _client_for(store: SqliteEngravaCore) -> AsyncIterator[Client]:
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=store)
+    provider.set(store)
     register_tools(server, provider, read_only=False)
     async with connect_client(server) as client:
         yield client

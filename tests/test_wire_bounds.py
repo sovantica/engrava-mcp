@@ -138,7 +138,7 @@ async def _client_for(store: SqliteEngravaCore) -> AsyncIterator[Client]:
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=store)
+    provider.set(store)
     register_tools(server, provider, read_only=False)
     register_prompts(server, provider)
     async with connect_client(server) as client:
@@ -614,7 +614,7 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         # Unguarded, this surfaces a raw OutOfRangeBoundError to the client.
         server: MCPServer = MCPServer(SERVER_NAME)
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         register_prompts(server, provider)
 
         registered = {prompt.name: prompt for prompt in server._prompt_manager.list_prompts()}
@@ -636,7 +636,7 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         # The guard is presentation-only on the happy path.
         server: MCPServer = MCPServer(SERVER_NAME)
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         register_prompts(server, provider)
 
         registered = {prompt.name: prompt for prompt in server._prompt_manager.list_prompts()}

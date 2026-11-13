@@ -140,7 +140,7 @@ async def _client_on_the_resolved_store() -> AsyncIterator[Client]:
         await seed_recency_corpus(resolved.store)
         server: MCPServer = MCPServer(SERVER_NAME)
         provider = StoreProvider()
-        provider.set(resolved.store, read_store=resolved.store)
+        provider.set(resolved.store)
         register_tools(server, provider, read_only=False)
         async with connect_client(server) as client:
             yield client

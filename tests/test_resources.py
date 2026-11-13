@@ -344,6 +344,7 @@ class TestResourcesInReadOnlyMode:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
+        await _seed_two_thoughts(tmp_path / "ro_list.db")
         monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro_list.db"))
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")

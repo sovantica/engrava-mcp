@@ -19,6 +19,7 @@ import importlib.metadata as importlib_metadata
 from pathlib import Path
 
 import pytest
+from engrava import open_store
 
 import engrava_mcp.server as server_module
 from engrava_mcp import build_server
@@ -206,9 +207,12 @@ async def test_default_surface_is_thirteen_tools_three_resources_three_prompts()
 
 
 async def test_read_only_gating_hides_only_write_tools(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Read-only mode drops the 5 write tools but keeps resources and prompts."""
+    # A read-only open never creates the file, so it has to exist first.
+    async with open_store(tmp_path / "parity.db"):
+        pass
     monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
     server = build_server()
     async with connect_client(server) as client:

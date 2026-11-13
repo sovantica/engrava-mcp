@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -20,14 +19,14 @@ from engrava import (
     LifecycleStatus,
     MindQLCommand,
     Priority,
+    ReadOnlyEngrava,
+    ReadOnlyViolationError,
     SqliteEngravaCore,
     ThoughtType,
     parse,
 )
 from mcp.server.mcpserver import MCPServer
 
-from engrava_mcp.errors import UnsupportedQueryError
-from engrava_mcp.read_only import ReadOnlyStore
 from engrava_mcp.server import SERVER_NAME, StoreProvider, register_tools
 from tests.inprocess_client import connect_client
 
@@ -44,7 +43,7 @@ async def _client(store: SqliteEngravaCore, *, read_only: bool) -> AsyncIterator
     Args:
         store: The store the tools query.
         read_only: Whether to build the read-only deployment: the write tools are
-            not registered and reads go through :class:`ReadOnlyStore`.
+            not registered and reads go through engrava's read-only view.
 
     Yields:
         A connected in-process client.
@@ -52,7 +51,10 @@ async def _client(store: SqliteEngravaCore, *, read_only: bool) -> AsyncIterator
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=ReadOnlyStore(store) if read_only else store)
+    if read_only:
+        provider.set_read_only(ReadOnlyEngrava(store))
+    else:
+        provider.set(store)
     register_tools(server, provider, read_only=read_only)
     async with connect_client(server) as client:
         yield client
@@ -127,8 +129,9 @@ class TestReadOnlyViewHandsOnNoMutation:
     """The read-only view refuses a mutation plan itself, not only through the tool.
 
     ``query_memory`` classifies the command before it calls the store, so no tool
-    reaches the view with a mutation. The view's own promise is that it only reads,
-    and engrava 0.8's ``execute_mindql`` runs mutation plans, so the view says no.
+    reaches the view with a mutation. The view is what the read-only server serves
+    from, its own promise is that it only reads, and engrava 0.8's ``execute_mindql``
+    runs mutation plans, so the view says no.
     """
 
     @pytest.mark.parametrize("verb", list(_MUTATIONS))
@@ -144,8 +147,8 @@ class TestReadOnlyViewHandsOnNoMutation:
 
         monkeypatch.setattr(store, "execute_mindql", _recording)
 
-        with pytest.raises(UnsupportedQueryError):
-            await ReadOnlyStore(store).execute_mindql(plan)
+        with pytest.raises(ReadOnlyViolationError):
+            await ReadOnlyEngrava(store).execute_mindql(plan)
 
         assert forwarded == []
 
@@ -158,8 +161,8 @@ class TestReadOnlyViewHandsOnNoMutation:
             ran.append((args, kwargs))
 
         before = await store.count_thoughts()
-        with pytest.raises(UnsupportedQueryError):
-            await ReadOnlyStore(store).execute_mindql(
+        with pytest.raises(ReadOnlyViolationError):
+            await ReadOnlyEngrava(store).execute_mindql(
                 parse("FIND thoughts LIMIT 5"),
                 extensions={"WRITE_SOMETHING": _writing_handler},  # type: ignore[dict-item]
             )
@@ -167,25 +170,8 @@ class TestReadOnlyViewHandsOnNoMutation:
         assert ran == []
         assert await store.count_thoughts() == before
 
-    async def test_an_extension_command_is_refused_and_not_forwarded(
-        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        plan = parse("FIND thoughts LIMIT 5")
-        plan = dataclasses.replace(plan, command=MindQLCommand.EXTENSION)
-        forwarded: list[object] = []
-
-        async def _recording(*args: object, **kwargs: object) -> None:
-            forwarded.append((args, kwargs))
-
-        monkeypatch.setattr(store, "execute_mindql", _recording)
-
-        with pytest.raises(UnsupportedQueryError):
-            await ReadOnlyStore(store).execute_mindql(plan)
-
-        assert forwarded == []
-
     async def test_a_find_plan_is_still_forwarded(self, store: SqliteEngravaCore) -> None:
-        result = await ReadOnlyStore(store).execute_mindql(parse("FIND thoughts LIMIT 5"))
+        result = await ReadOnlyEngrava(store).execute_mindql(parse("FIND thoughts LIMIT 5"))
 
         assert len(result.rows) == 2
 

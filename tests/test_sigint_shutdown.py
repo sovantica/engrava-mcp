@@ -29,6 +29,7 @@ order of close and exit, and the state of the database file.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -48,6 +49,7 @@ import engrava_mcp.server as server_module
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR, ResolvedStore, resolve_store
 from engrava_mcp.errors import StoreNotReadyError
 from engrava_mcp.provider import StoreProvider
+from engrava_mcp.redaction import PathRedactor, redacting_log_records
 from tests.test_shutdown import (
     CONNECTION_CLOSE,
     STORE_CLOSE,
@@ -154,8 +156,8 @@ def _record(text):
     with open(os.environ["WS_EVIDENCE"], "a") as handle:
         handle.write(text + "\\n")
 
-async def _resolve_store_with_recorded_close():
-    real = await _real_resolve_store()
+async def _resolve_store_with_recorded_close(**kwargs):
+    real = await _real_resolve_store(**kwargs)
 
     async def _closer():
         mode = os.environ["WS_CLOSE_MODE"]
@@ -172,7 +174,7 @@ async def _resolve_store_with_recorded_close():
 
 class _ReadOnlyRecordWatcher(logging.Handler):
     def emit(self, record):
-        if record.msg == "read-only mode: %s":
+        if record.getMessage().startswith("read-only mode: "):
             print({_READ_ONLY_MARKER!r}, file=sys.stderr, flush=True)
 
 _real_exit = os._exit
@@ -240,9 +242,10 @@ server_module.main()
 
 #: Launches the real ``main()`` against a real store whose aiosqlite worker
 #: thread is blocked inside a SQL function that waits on a ``threading.Event``
-#: nothing sets, with the close bound shortened to 0.3 s.  The real
-#: ``Connection.close`` queues behind that query and never runs, so a close
-#: hits its bound on a worker that never answers.  The query starts when the
+#: nothing sets, with the store's close bound shortened to 0.3 s (the default of
+#: the ``open_store`` opener the route calls).  The real ``Connection.close``
+#: queues behind that query and never runs, so a close hits its bound on a
+#: worker that never answers.  The query starts when the
 #: lifespan logs its ``read-only mode: %s`` record, which also prints the
 #: marker the test waits for, and the function records ``worker-blocked`` when
 #: it is entered.  Entry into the real ``ResolvedStore.aclose`` is recorded as
@@ -255,6 +258,8 @@ import logging
 import os
 import sys
 import threading
+import aiosqlite
+import engrava
 import engrava_mcp.config as config_module
 import engrava_mcp.server as server_module
 
@@ -264,29 +269,29 @@ def _record(text):
 
 _blocked_background = []
 _connections = []
-config_module._CONNECTION_CLOSE_TIMEOUT_SECONDS = 0.3
-_real_configure = config_module._configure_connection
+engrava.open_store.__wrapped__.__kwdefaults__["close_timeout_seconds"] = 0.3
+_real_connect = aiosqlite.connect
 
-async def _configure_and_register_the_blocker(connection):
-    await _real_configure(connection)
+def _tracking_connect(*args, **kwargs):
+    connection = _real_connect(*args, **kwargs)
+    _connections.append(connection)
+    return connection
 
+aiosqlite.connect = _tracking_connect
+
+async def _run_blocking_query():
     def _block_forever():
         _record("worker-blocked")
         threading.Event().wait()
         return 0
 
-    await connection.create_function("ws_block", 0, _block_forever)
-    _connections.append(connection)
-
-async def _run_blocking_query():
+    await _connections[0].create_function("ws_block", 0, _block_forever)
     await _connections[0].execute("SELECT ws_block()")
 
 def _block_the_worker():
     # The query runs on the connection's own worker thread and never returns,
     # so the real Connection.close queued behind it cannot run.
     _blocked_background.append(asyncio.get_running_loop().create_task(_run_blocking_query()))
-
-config_module._configure_connection = _configure_and_register_the_blocker
 
 _real_aclose = config_module.ResolvedStore.aclose
 
@@ -300,7 +305,7 @@ config_module.ResolvedStore.aclose = _recording_aclose
 
 class _ReadOnlyRecordWatcher(logging.Handler):
     def emit(self, record):
-        if record.msg == "read-only mode: %s":
+        if record.getMessage().startswith("read-only mode: "):
             print({_READ_ONLY_MARKER!r}, file=sys.stderr, flush=True)
             _block_the_worker()
 
@@ -466,7 +471,7 @@ class TestOnSigintHandler:
 
         recorded = ResolvedStore(store=resolved.store, _closer=_closer)
         provider = StoreProvider()
-        provider.set(resolved.store, read_store=resolved.store)
+        provider.set(resolved.store)
         exited = anyio.Event()
 
         def _record_exit(code: int) -> None:
@@ -500,14 +505,14 @@ class TestShutdownOnSigintUnit:
         select_db_path_launch(monkeypatch, tmp_path)
         resolved = await resolve_store()
         provider = StoreProvider()
-        provider.set(resolved.store, read_store=resolved.store)
+        provider.set(resolved.store)
         monkeypatch.setattr(os, "_exit", lambda code: recorder.events.append(f"exit {code}"))
 
         await server_module._shutdown_on_sigint(provider, resolved)
 
-        # The store and then its connection were closed, and the close was
-        # complete before the exit callback ran.
-        assert recorder.events == [STORE_CLOSE, CONNECTION_CLOSE, f"exit {SIGINT_EXIT_STATUS}"]
+        # The store was closed, and with it the connection it owns, and the close
+        # was complete before the exit callback ran.
+        assert recorder.events == [CONNECTION_CLOSE, STORE_CLOSE, f"exit {SIGINT_EXIT_STATUS}"]
         assert recorder.completed_connection_closes == 1
         with pytest.raises(StoreNotReadyError):
             provider.require_read()
@@ -528,7 +533,7 @@ class TestShutdownOnSigintUnit:
 
             raising_resolved = ResolvedStore(store=real_resolved.store, _closer=_raising_closer)
             provider = StoreProvider()
-            provider.set(real_resolved.store, read_store=real_resolved.store)
+            provider.set(real_resolved.store)
             exit_calls: list[int] = []
             monkeypatch.setattr(os, "_exit", exit_calls.append)
 
@@ -546,6 +551,42 @@ class TestShutdownOnSigintUnit:
             # real so no worker thread outlives this test.
             await real_resolved.aclose()
 
+    @pytest.mark.parametrize("debug", [False, True])
+    async def test_the_close_failure_traceback_names_the_path_only_with_debug_on(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, debug: bool
+    ) -> None:
+        select_db_path_launch(monkeypatch, tmp_path)
+        if debug:
+            monkeypatch.setenv("ENGRAVA_MCP_DEBUG", "1")
+        else:
+            monkeypatch.delenv("ENGRAVA_MCP_DEBUG", raising=False)
+        secret = os.environ[DB_PATH_ENV_VAR]
+        redactor = PathRedactor()
+        real_resolved = await resolve_store(redactor=redactor)
+        written = io.StringIO()
+        handler = logging.StreamHandler(written)
+        handler.setLevel(logging.WARNING)
+        logging.getLogger().addHandler(handler)
+        try:
+
+            async def _raising_closer() -> bool:
+                raise PermissionError(13, "Permission denied", secret)
+
+            raising_resolved = ResolvedStore(store=real_resolved.store, _closer=_raising_closer)
+            provider = StoreProvider()
+            provider.set(real_resolved.store)
+            monkeypatch.setattr(os, "_exit", lambda _code: None)
+
+            with redacting_log_records(redactor):
+                await server_module._shutdown_on_sigint(provider, raising_resolved)
+        finally:
+            logging.getLogger().removeHandler(handler)
+            await real_resolved.aclose()
+
+        text = written.getvalue()
+        assert "PermissionError" in text
+        assert (secret in text) is debug
+
     async def test_it_still_exits_when_the_close_raises_and_so_does_the_warning(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -559,7 +600,7 @@ class TestShutdownOnSigintUnit:
 
             raising_resolved = ResolvedStore(store=real_resolved.store, _closer=_raising_closer)
             provider = StoreProvider()
-            provider.set(real_resolved.store, read_store=real_resolved.store)
+            provider.set(real_resolved.store)
             exit_calls: list[int] = []
             monkeypatch.setattr(os, "_exit", exit_calls.append)
 
@@ -613,7 +654,7 @@ class TestLifespanRecordsTheStore:
             closes.append("close")
             return await real.aclose()
 
-        async def _resolve() -> ResolvedStore:
+        async def _resolve(**_kwargs: object) -> ResolvedStore:
             return ResolvedStore(store=real.store, _closer=_closer)
 
         monkeypatch.setattr(server_module, "resolve_store", _resolve)
@@ -641,7 +682,7 @@ class TestLifespanRecordsTheStore:
             closes.append("close")
             return await real.aclose()
 
-        async def _resolve() -> ResolvedStore:
+        async def _resolve(**_kwargs: object) -> ResolvedStore:
             return ResolvedStore(store=real.store, _closer=_closer)
 
         async def _recorded_sleep_forever() -> None:
@@ -741,7 +782,8 @@ class TestMainInstallsAndRestoresTheHandler:
         build_calls: list[bool] = []
 
         class _FakeServer:
-            def __init__(self, *, handle_sigint: bool = False) -> None:
+            def __init__(self, *, handle_sigint: bool = False, log_redactor: object = None) -> None:
+                del log_redactor
                 build_calls.append(handle_sigint)
 
             def run(self) -> None:
@@ -766,8 +808,8 @@ class TestMainInstallsAndRestoresTheHandler:
         installed = self._record_signal_calls(monkeypatch)
 
         class _RaisingServer:
-            def __init__(self, *, handle_sigint: bool = False) -> None:
-                del handle_sigint
+            def __init__(self, *, handle_sigint: bool = False, log_redactor: object = None) -> None:
+                del handle_sigint, log_redactor
 
             def run(self) -> None:
                 msg = "the server failed"

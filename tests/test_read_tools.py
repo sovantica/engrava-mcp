@@ -14,6 +14,7 @@ from engrava import (
     CoreThoughtRecord,
     LifecycleStatus,
     Priority,
+    ReadOnlyEngrava,
     SqliteEngravaCore,
     ThoughtType,
 )
@@ -21,7 +22,6 @@ from engrava.domain.exceptions import InvalidRecencyArgumentError
 from engrava.mindql.parser import MindQLParseError
 from mcp.server.mcpserver.exceptions import ToolError
 
-from engrava_mcp.read_only import ReadOnlyStore
 from engrava_mcp.server import (
     DEFAULT_TOP_K,
     StoreNotReadyError,
@@ -197,22 +197,49 @@ class TestStoreProvider:
 
     def test_set_then_require(self, store: SqliteEngravaCore) -> None:
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         assert provider.require() is store
 
-    def test_set_then_require_read_can_differ_from_require(self, store: SqliteEngravaCore) -> None:
-        # The read slot and the write slot are recorded independently, which is
-        # what lets read-only mode install a different object (a read-only view)
-        # for reads while ``require()`` keeps returning the full store.
-        read_store = ReadOnlyStore(store)
+    def test_a_read_write_store_serves_reads_and_writes(self, store: SqliteEngravaCore) -> None:
         provider = StoreProvider()
-        provider.set(store, read_store=read_store)
+        provider.set(store)
         assert provider.require() is store
-        assert provider.require_read() is read_store
+        assert provider.require_read() is store
+
+    def test_a_read_only_view_serves_reads_and_there_is_no_write_store(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # In read-only mode the view is the only store: write tools are not
+        # registered there, so asking for the write store is a programming error
+        # and must not hand back anything that could write.
+        view = ReadOnlyEngrava(store)
+        provider = StoreProvider()
+        provider.set_read_only(view)
+        assert provider.require_read() is view
+        with pytest.raises(RuntimeError, match="read-only mode"):
+            provider.require()
+        assert not isinstance(provider.require_read(), SqliteEngravaCore)
+
+    def test_switching_from_read_only_to_read_write_restores_the_write_store(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        provider = StoreProvider()
+        provider.set_read_only(ReadOnlyEngrava(store))
+        provider.set(store)
+        assert provider.require() is store
+
+    def test_clear_forgets_a_read_only_view_too(self, store: SqliteEngravaCore) -> None:
+        provider = StoreProvider()
+        provider.set_read_only(ReadOnlyEngrava(store))
+        provider.clear()
+        with pytest.raises(StoreNotReadyError):
+            provider.require_read()
+        with pytest.raises(StoreNotReadyError):
+            provider.require()
 
     def test_clear_resets(self, store: SqliteEngravaCore) -> None:
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         provider.clear()
         with pytest.raises(StoreNotReadyError):
             provider.require()

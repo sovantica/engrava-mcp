@@ -142,6 +142,7 @@ class TestServerEndToEnd:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
+        await _seed_database(tmp_path / "ro.db")
         monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro.db"))
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
@@ -533,10 +534,10 @@ class TestReadOnlyDecisionIsCapturedOnce:
 
     ``build_server()`` reads ``ENGRAVA_MCP_READ_ONLY`` once and reuses that value both to
     decide which tools register (synchronously, inside ``build_server()``) and to decide
-    whether the store the lifespan hands out is wrapped (later, when the lifespan actually
+    whether the lifespan opens the database read-only (later, when the lifespan actually
     runs). Reading the flag independently at each site would let an environment change in
     between produce a deployment that advertises itself as read-only while serving reads
-    against the raw, unwrapped store — or the reverse. This flips the flag after
+    from a read-write store, or the reverse. This flips the flag after
     ``build_server()`` has already decided, and asserts both facets still agree with the
     value captured at build time.
     """
@@ -562,7 +563,7 @@ class TestReadOnlyDecisionIsCapturedOnce:
 
         # The environment changes after build_server() has already decided. A
         # second, independent read of the flag at serve time would now see
-        # "not read-only" and hand read tools the raw store.
+        # "not read-only" and open the database read-write.
         monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
 
         async with connect_client(server) as client:
@@ -582,7 +583,7 @@ class TestReadOnlyDecisionIsCapturedOnce:
             )
             row = await cursor.fetchone()
             assert row is not None
-            assert row[0] == 0, "store-wrapping must stay frozen at build time too"
+            assert row[0] == 0, "the read-only open must stay frozen at build time too"
         finally:
             await connection.close()
 
@@ -694,6 +695,7 @@ class TestStartupReadOnlyLogging:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
+        await _seed_database(tmp_path / "ro-log-on.db")
         monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro-log-on.db"))
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
@@ -733,7 +735,7 @@ class TestLifespanMarksResolutionFailure:
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         cause = sqlite3.OperationalError("unable to open database file")
 
-        async def _failing_resolve_store() -> ResolvedStore:
+        async def _failing_resolve_store(**_kwargs: object) -> ResolvedStore:
             raise cause
 
         monkeypatch.setattr(server_module, "resolve_store", _failing_resolve_store)
@@ -769,7 +771,7 @@ class TestLifespanMarksResolutionFailure:
 
         late_failure = ResolvedStore(store=real_resolved.store, _closer=_failing_closer)
 
-        async def _fake_resolve_store() -> ResolvedStore:
+        async def _fake_resolve_store(**_kwargs: object) -> ResolvedStore:
             return late_failure
 
         monkeypatch.setattr(server_module, "resolve_store", _fake_resolve_store)
@@ -855,7 +857,7 @@ class TestLifespanMarksResolutionFailure:
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         cause = RuntimeError("an exception type with no specific handling")
 
-        async def _failing_resolve_store() -> ResolvedStore:
+        async def _failing_resolve_store(**_kwargs: object) -> ResolvedStore:
             raise cause
 
         monkeypatch.setattr(server_module, "resolve_store", _failing_resolve_store)

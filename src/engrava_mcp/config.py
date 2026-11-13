@@ -1,32 +1,35 @@
 """Store resolution for the engrava MCP server.
 
 The MCP server is a standalone process that wraps engrava's public async
-API.  It resolves a :class:`~engrava.SqliteEngravaCore` from environment
-variables so the same server entry point can target either a fully
-configured deployment (``engrava.yaml``) or a bare database file.
+API.  It resolves a store from environment variables so the same server entry
+point can target either a fully configured deployment (``engrava.yaml``) or a
+bare database file.
 
 Two environment variables are recognised, in priority order:
 
 ``ENGRAVA_MCP_CONFIG``
-    Path to an ``engrava.yaml`` file.  When set, the store is built with
-    :meth:`SqliteEngravaCore.from_config`, which applies the configured
-    embedding provider, vector backend, journal, and TTL settings.
+    Path to an ``engrava.yaml`` file.  When set, a read-write server builds the
+    store with :meth:`SqliteEngravaCore.from_config`, which applies the
+    configured embedding provider, vector backend, journal, and TTL settings.
+    A read-only server opens the configured database through
+    :func:`engrava.open_read_only` with that same configuration.
 
 ``ENGRAVA_DB_PATH``
     Path to a SQLite database file.  When set (and ``ENGRAVA_MCP_CONFIG``
-    is not), a connection is opened directly and the core schema is
-    ensured.  No embedding provider or vector backend is configured, so
-    hybrid search runs without its vector arm.  Search itself runs under
-    engrava's default search policy, and no ``hooks_class`` is configured,
+    is not), the file is opened through engrava's public openers:
+    :func:`engrava.open_store` for a read-write server, which creates the file
+    and brings its schema to head, and :func:`engrava.open_read_only` for a
+    read-only server, which neither creates, migrates nor changes the journal
+    mode.  No embedding provider or vector backend is configured, so hybrid
+    search runs without its vector arm, and no ``hooks_class`` is configured,
     so on-store extension hooks are not attached on this launch (see
-    :func:`_resolve_from_db_path`).
+    :func:`_report_extensions`).
 
 :func:`resolve_store` returns a :class:`ResolvedStore` that bundles the
 store with an :meth:`~ResolvedStore.aclose` coroutine.  Closing the
-``ResolvedStore`` closes the store and, on the ``ENGRAVA_DB_PATH`` route, then
-the connection this server opened for it (on the other route the store owns its
-connection), so callers need not depend on store connection-ownership
-internals.  What happens when that close does not go cleanly is described on
+``ResolvedStore`` closes the store, which owns its connection on every route, so
+callers need not depend on store connection-ownership internals.  What happens
+when that close does not go cleanly is described on
 :meth:`ResolvedStore.aclose`.
 """
 
@@ -38,25 +41,33 @@ import logging
 import os
 import sqlite3
 from dataclasses import dataclass
-from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
-import aiosqlite
-import anyio
 from engrava import (
     ConfigError,
     ConnectionQuarantinedError,
-    SearchConfig,
+    ReadOnlyEngrava,
+    ReadOnlyOpenError,
+    SchemaVersionError,
     SqliteEngravaCore,
     WriteContentionError,
     load_config,
+    open_read_only,
+    open_store,
 )
 
-from engrava_mcp.provider import DEBUG_ENV_VAR, _debug_enabled
+from engrava_mcp.provider import (
+    DEBUG_ENV_VAR,
+    READ_ONLY_ENV_VAR,
+    _debug_enabled,
+    _read_only_enabled,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+
+    from engrava_mcp.redaction import PathRedactor
 
 #: Module logger.  Startup diagnostics (e.g. the degraded-configuration
 #: warning) are emitted through this so an operator sees why semantic search
@@ -68,12 +79,6 @@ CONFIG_ENV_VAR = "ENGRAVA_MCP_CONFIG"
 
 #: Environment variable naming a bare SQLite database file.
 DB_PATH_ENV_VAR = "ENGRAVA_DB_PATH"
-
-#: SQLite ``busy_timeout`` (milliseconds) applied to the bare-``ENGRAVA_DB_PATH``
-#: connection so a contended write waits for the lock instead of failing
-#: immediately with "database is locked".  Mirrors the value
-#: :meth:`SqliteEngravaCore.from_config` applies.
-BUSY_TIMEOUT_MS = 5000
 
 #: Message logged at startup when no embedding provider is resolved, so the
 #: operator understands that semantic (vector) search is inert and how to
@@ -90,22 +95,10 @@ _NO_PROVIDER_WARNING = (
     f"{CONFIG_ENV_VAR} at it."
 )
 
-#: How long the connection close is waited on, in seconds.  Equal to the
-#: library's default close bound.
-_CONNECTION_CLOSE_TIMEOUT_SECONDS = 30.0
-
 #: Logged when the store's close raised
 #: :class:`~engrava.ConnectionQuarantinedError`.  The reason is the library's own
 #: description of why the connection was quarantined, and is logged as given.
 _STORE_QUARANTINED_AT_SHUTDOWN = "Closing the store reported a quarantined connection: %s"
-
-#: Logged when the connection close did not finish within the bound.
-_CONNECTION_CLOSE_TIMED_OUT = (
-    "The database connection did not close within %s seconds; abandoning it."
-)
-
-#: Logged when closing the connection raised while the store's own close was failing.
-_CONNECTION_CLOSE_FAILED = "Database connection cleanup also raised after the store close failed."
 
 #: Entry-point group through which engrava extensions advertise themselves.
 #: An extension that hooks the store is wired through the engrava config's
@@ -170,83 +163,61 @@ class StoreResolutionError(RuntimeError):
 
 @dataclass(frozen=True)
 class ResolvedStore:
-    """A resolved store paired with its connection-cleanup coroutine.
+    """A resolved store paired with its cleanup coroutine.
 
     Attributes:
-        store: The schema-ready ``SqliteEngravaCore`` to serve queries.
-        _closer: Async callback that closes the store and, on the
-            :data:`DB_PATH_ENV_VAR` launch, then the connection this server
-            opened for it.  Reports whether that connection close abandoned a
-            wedged worker rather than closing cleanly (see :meth:`aclose`).
+        store: The store to serve queries: a schema-ready
+            ``SqliteEngravaCore`` for a read-write server, or engrava's
+            ``ReadOnlyEngrava`` view over a read-only connection for a
+            read-only one.
+        _closer: Async callback that closes the store, which owns its
+            connection on every route.
 
     """
 
-    store: SqliteEngravaCore
+    store: SqliteEngravaCore | ReadOnlyEngrava
     _closer: Callable[[], Awaitable[bool]]
 
     async def aclose(self) -> bool:
-        """Close the store, then the underlying database connection.
+        """Close the store, which closes the database connection it owns.
 
-        On the :data:`DB_PATH_ENV_VAR` launch the store is built around a
-        connection this server opened and the store does not own, so the
-        connection is closed here, after the store.  Its close is attempted
-        whichever way the store's close ends, and that attempt is bounded: when
-        the bound expires the connection is abandoned, a warning is logged, and
-        this method stops waiting for it.  On the :data:`CONFIG_ENV_VAR` launch
-        the store owns its connection and closing the store is all this method
-        does.
+        The store owns its connection on every launch route, so its own close
+        is the whole cleanup, and that close is bounded by the store's own
+        ``close_timeout_seconds``.
 
         If closing the store raises
         :class:`~engrava.ConnectionQuarantinedError`, a best-effort warning
         carrying the library's reason is emitted and this method returns
-        ``False`` instead of raising it -- but only when that close does not
-        leave a wedged worker thread behind.  On the :data:`CONFIG_ENV_VAR`
-        launch it can: the store owns its connection there, so its own close
-        applies its own internal bound on the very same worker, and the
-        library's own :class:`~engrava.ConnectionQuarantinedError` raised
-        *from that close* is verified (at the library's own source) to mean
-        exactly that bound expiring with the physical close still not done --
-        never a benign quarantine for some unrelated reason.  That case is
-        caught and reported ``True`` before it ever reaches this method (see
-        :func:`resolve_store`'s own closer for the :data:`CONFIG_ENV_VAR`
-        launch); what reaches this ``except`` clause is therefore only ever
-        the :data:`DB_PATH_ENV_VAR` launch's own residual case, where the
-        store never owned the connection this server is asking about at all,
-        so a quarantine reported here carries no relationship to it.
+        ``True`` instead of raising it.  The library raises that error from a
+        store's own close for one reason only (verified at the library's own
+        source: ``SqliteEngravaCore.close`` and its close-wait helper): the
+        wait for the physical close exceeded the bound with the close task
+        still not done.  The task is never cancelled, only abandoned, so its
+        worker thread is wedged, and ``True`` is the fact the lifespan's forced
+        exit reads.
 
         Warnings are best effort: an :class:`Exception` raised while emitting
         one is dropped and changes nothing else about the outcome.
 
         Returns:
-            Whether the connection close abandoned a worker thread that never
-            answered within its bound, rather than closing cleanly -- either
-            :data:`_CONNECTION_CLOSE_TIMEOUT_SECONDS` on the
-            :data:`DB_PATH_ENV_VAR` launch, or the store's own
-            ``close_timeout_seconds`` on the :data:`CONFIG_ENV_VAR` launch.
-            ``False`` on a clean close, and on the
-            :class:`~engrava.ConnectionQuarantinedError` path above (the
-            :data:`DB_PATH_ENV_VAR` launch's residual case only -- see it for
-            why).  This is the fact ``server.py``'s ``lifespan`` uses to
-            decide whether the worker is genuinely wedged and the process
-            must force its own exit — callers that do not need that decision
-            (every test in ``tests/test_shutdown.py`` that calls this method
-            directly) are free to ignore it.
+            Whether the close abandoned a worker thread that never answered
+            within the store's bound, rather than closing cleanly.  ``False``
+            on a clean close.  This is the fact ``server.py``'s ``lifespan``
+            uses to decide whether the worker is genuinely wedged and the
+            process must force its own exit -- callers that do not need that
+            decision (every test in ``tests/test_shutdown.py`` that calls this
+            method directly) are free to ignore it.
 
         Raises:
             Exception: Anything the store's close raises other than
-                :class:`~engrava.ConnectionQuarantinedError`; and, when the
-                store closed cleanly, anything the connection's own close
-                raises.  If the connection's close also raises an
-                :class:`Exception` while the store's close is failing, that
-                exception does not replace the store's; anything else it
-                raises does.
+                :class:`~engrava.ConnectionQuarantinedError`.
 
         """
         try:
             return await self._closer()
         except ConnectionQuarantinedError as exc:
             _warn_softly(_STORE_QUARANTINED_AT_SHUTDOWN, exc.reason)
-            return False
+            return True
 
 
 class _ActiveRoute(NamedTuple):
@@ -284,11 +255,20 @@ def _active_route() -> _ActiveRoute | None:
     return None
 
 
-async def resolve_store() -> ResolvedStore:
+async def resolve_store(
+    *, read_only: bool | None = None, redactor: PathRedactor | None = None
+) -> ResolvedStore:
     """Resolve a store from the environment.
 
     Resolution honours :data:`CONFIG_ENV_VAR` first, then
     :data:`DB_PATH_ENV_VAR` (:func:`_active_route`).
+
+    A read-write server opens the store with :func:`engrava.open_store`
+    (:data:`DB_PATH_ENV_VAR`) or :meth:`SqliteEngravaCore.from_config`
+    (:data:`CONFIG_ENV_VAR`).  A read-only server opens the database with
+    :func:`engrava.open_read_only` on both routes: no file is created, the
+    journal mode is not changed and the schema is not migrated, and the store is
+    engrava's read-only view.
 
     Logs two ``INFO`` records on the ``engrava_mcp`` logger for whichever route
     is taken: one immediately after the route is chosen, naming only the
@@ -298,87 +278,117 @@ async def resolve_store() -> ResolvedStore:
     read from an ``engrava.yaml`` -- a path or a config value can carry a
     secret, and the variable name alone tells an operator which route opened.
 
+    Args:
+        read_only: Whether to open the database read-only.  ``None`` reads the
+            environment through :func:`~engrava_mcp.provider._read_only_enabled`,
+            the one function that decides it; ``build_server`` reads it once and
+            passes it, so the tool set it registers and the store it opens
+            cannot disagree.
+        redactor: When given, told the database path and the configuration path
+            as soon as they are known, so log records carrying either are
+            redacted (see :class:`~engrava_mcp.redaction.PathRedactor`).
+
     Returns:
         A :class:`ResolvedStore` whose :meth:`~ResolvedStore.aclose` closes the
-        store and, on the :data:`DB_PATH_ENV_VAR` launch, then the connection
-        this server opened for it.
+        store and, with it, the connection it owns.
 
     Raises:
         StoreResolutionError: If neither environment variable is set.
         ConfigError: If the configured ``engrava.yaml`` is invalid.
+        ReadOnlyOpenError: A read-only open of a file that does not exist, or of
+            a WAL database in a directory this process cannot write.
+        SchemaVersionError: A read-only open of a database behind the head
+            schema, or any open of one written by a newer engrava.
 
     """
     route = _active_route()
-    if route is not None and route.variable == CONFIG_ENV_VAR:
-        config_path = route.value
-        start = monotonic()
-        logger.info("opening the store from %s", CONFIG_ENV_VAR)
-        config = load_config(config_path)
-        if config.embeddings is None or config.embeddings.provider is None:
-            _warn_softly(_NO_PROVIDER_WARNING)
-        try:
+    if route is None:
+        msg = (
+            "No engrava store configured. Set "
+            f"{CONFIG_ENV_VAR} to an engrava.yaml path or "
+            f"{DB_PATH_ENV_VAR} to a SQLite database path."
+        )
+        raise StoreResolutionError(msg)
+    if read_only is None:
+        read_only = _read_only_enabled()
+    if redactor is not None:
+        redactor.add(route.value)
+    start = monotonic()
+    logger.info("opening the store from %s", route.variable)
+    if route.variable == CONFIG_ENV_VAR:
+        resolved = await _resolve_from_config(route.value, read_only=read_only, redactor=redactor)
+    else:
+        resolved = await _resolve_from_db_path(route.value, read_only=read_only)
+    logger.info("store ready in %.2f s", monotonic() - start)
+    return resolved
+
+
+async def _resolve_from_config(
+    config_path: str, *, read_only: bool, redactor: PathRedactor | None
+) -> ResolvedStore:
+    """Open the store an ``engrava.yaml`` describes.
+
+    Args:
+        config_path: Path to the ``engrava.yaml``.
+        read_only: Whether to open the configured database read-only.
+        redactor: Told the configured database path once the file is read.
+
+    Returns:
+        A :class:`ResolvedStore` over the opened store.
+
+    """
+    config = load_config(config_path)
+    database_path = config.database_path
+    # A loaded configuration always names its database, so this only guards the
+    # type: the field is optional for callers that build a configuration by hand.
+    if database_path is None:
+        msg = "'database.path' is required"
+        raise ConfigError(msg)
+    if redactor is not None:
+        redactor.add(str(database_path))
+    if config.embeddings is None or config.embeddings.provider is None:
+        _warn_softly(_NO_PROVIDER_WARNING)
+    stack = contextlib.AsyncExitStack()
+    try:
+        store: SqliteEngravaCore | ReadOnlyEngrava
+        if read_only:
+            store = await stack.enter_async_context(open_read_only(database_path, config=config))
+        else:
             store = await SqliteEngravaCore.from_config(config_path)
-        except Exception as exc:
-            # Recorded here, on the exception instance itself, because this
-            # function must keep raising its caller's own exception type
-            # unchanged (see _describe_resolution_failure's isinstance
-            # dispatch) -- an attribute is the only place left to carry the
-            # extra context. See _attach_known_database_path.
-            _attach_known_database_path(exc, str(config.database_path))
-            raise
-        logger.info("store ready in %.2f s", monotonic() - start)
+            stack.push_async_callback(store.close)
+    except Exception as exc:
+        # Recorded here, on the exception instance itself, because this
+        # function must keep raising its caller's own exception type
+        # unchanged (see _describe_resolution_failure's isinstance
+        # dispatch) -- an attribute is the only place left to carry the
+        # extra context. See _attach_known_database_path.
+        _attach_known_database_path(exc, str(database_path))
+        raise
+    return ResolvedStore(store=store, _closer=_closer_of(stack))
 
-        async def _closer() -> bool:
-            """Close the store, reporting whether its own bound abandoned a wedged worker.
 
-            The store owns its connection here, so ``store.close()`` performs
-            the whole close, including its own internal bound on that same
-            non-daemon aiosqlite worker thread.  Verified at the library's own
-            source (``SqliteEngravaCore.close`` / ``_finish_close_wait``): the
-            *only* place ``close()`` raises
-            :class:`~engrava.ConnectionQuarantinedError` from within itself is
-            when its own wait for the physical close exceeds
-            ``close_timeout_seconds`` with that task still not done -- the
-            task is never cancelled, only abandoned, so it keeps running (or
-            not) in the background exactly like :func:`_close_connection`
-            leaves the :data:`DB_PATH_ENV_VAR` route's own connection.  There
-            is therefore no other, benign reason for ``close()`` itself to
-            raise this here, and it is caught and reported as a wedge rather
-            than left to :meth:`ResolvedStore.aclose`'s own catch, which is
-            the correct default only for a caller that cannot make this same
-            guarantee (see the :data:`DB_PATH_ENV_VAR` route, where
-            ``store.close()`` never owns the connection at all).
+def _closer_of(stack: contextlib.AsyncExitStack) -> Callable[[], Awaitable[bool]]:
+    """Build the cleanup callback of a store entered on ``stack``.
 
-            Returns:
-                ``True`` when ``store.close()`` raised
-                :class:`~engrava.ConnectionQuarantinedError` -- always a report
-                of its own bound expiring with the worker not answering.
-                ``False`` on a clean close.
+    The store owns its connection, so closing the stack is the whole cleanup,
+    under the store's own close bound.  The callback reports ``False`` when that
+    close returned; the one case that is not a clean close,
+    :class:`~engrava.ConnectionQuarantinedError`, is raised out of the stack and
+    mapped by :meth:`ResolvedStore.aclose`.
 
-            """
-            try:
-                await store.close()
-            except ConnectionQuarantinedError as exc:
-                _warn_softly(_STORE_QUARANTINED_AT_SHUTDOWN, exc.reason)
-                return True
-            return False
+    Args:
+        stack: The exit stack the store was entered on.
 
-        return ResolvedStore(store=store, _closer=_closer)
+    Returns:
+        The cleanup coroutine function.
 
-    if route is not None and route.variable == DB_PATH_ENV_VAR:
-        db_path = route.value
-        start = monotonic()
-        logger.info("opening the store from %s", DB_PATH_ENV_VAR)
-        resolved = await _resolve_from_db_path(db_path)
-        logger.info("store ready in %.2f s", monotonic() - start)
-        return resolved
+    """
 
-    msg = (
-        "No engrava store configured. Set "
-        f"{CONFIG_ENV_VAR} to an engrava.yaml path or "
-        f"{DB_PATH_ENV_VAR} to a SQLite database path."
-    )
-    raise StoreResolutionError(msg)
+    async def _close() -> bool:
+        await stack.aclose()
+        return False
+
+    return _close
 
 
 #: Attribute name used by :func:`_attach_known_database_path` /
@@ -696,6 +706,84 @@ def _describe_os_error(
     return f"{opener}{cause}{_path_labels(route, database_path)}"
 
 
+def _describe_read_only_open_error(
+    cause: ReadOnlyOpenError, route: _ActiveRoute, database_path: str | None, *, reveal: bool
+) -> str:
+    """Build the one-line summary for a refused read-only open.
+
+    engrava refuses two cases on purpose and its own message names the file's
+    path, so by default this server says both causes that can apply, and what
+    fixes each, without echoing that message.  The path and engrava's own text
+    follow only with :data:`~engrava_mcp.provider.DEBUG_ENV_VAR`.
+
+    Args:
+        cause: The caught refusal.
+        route: The variable and value :func:`resolve_store` was using.
+        database_path: Forwarded to :func:`_path_labels`.
+        reveal: Whether :data:`~engrava_mcp.provider.DEBUG_ENV_VAR` is set.
+
+    Returns:
+        The one-line message.
+
+    """
+    text = (
+        f"engrava-mcp: cannot open the database named by {route.variable} read-only: "
+        "either the file does not exist (a read-only open never creates one: create it, or "
+        "open it once read-write), or it is in WAL mode in a directory this process cannot "
+        "write, with no writer holding it open (make the directory writable, or switch the "
+        "database out of WAL mode)."
+    )
+    if reveal:
+        return f"{text} {cause}{_path_labels(route, database_path)}"
+    return f"{text}{_DEBUG_HINT_PATH_ONLY}"
+
+
+def _describe_schema_version_error(cause: SchemaVersionError, route: _ActiveRoute) -> str | None:
+    """Build the one-line summary for a database whose schema version is refused.
+
+    Only the two refusals that say what to do about the version are summarised
+    here; the version number is not a path or a configured value.
+
+    Args:
+        cause: The caught refusal.
+        route: The variable and value :func:`resolve_store` was using.
+
+    Returns:
+        The one-line message, or ``None`` for any other reason.
+
+    """
+    opener = f"engrava-mcp: cannot open the database named by {route.variable}"
+    if cause.reason == "behind_head_read_only":
+        return (
+            f"{opener}: its schema (version {cause.current_version}) is behind this engrava "
+            "version, and a read-only open never migrates it. Open it once read-write "
+            f"(start the server without {READ_ONLY_ENV_VAR}), then start it read-only again."
+        )
+    if cause.reason == "newer_than_head":
+        return (
+            f"{opener}: it was written by a newer engrava (schema version "
+            f"{cause.current_version}). Upgrade the installed engrava."
+        )
+    return None
+
+
+def _describe_in_memory_read_only(route: _ActiveRoute) -> str:
+    """Build the one-line summary for ``:memory:`` on the read-only route.
+
+    Args:
+        route: The variable and value :func:`resolve_store` was using.
+
+    Returns:
+        The one-line message.
+
+    """
+    return (
+        f"engrava-mcp: cannot open the database named by {route.variable} read-only: "
+        ":memory: is a private, empty database, which cannot be read-only and useful. "
+        f"Point it at a database file, or unset {READ_ONLY_ENV_VAR}."
+    )
+
+
 def _describe_unexpected_error(
     cause: Exception, route: _ActiveRoute, database_path: str | None, *, reveal: bool
 ) -> str:
@@ -723,13 +811,13 @@ def _describe_unexpected_error(
     return f"{opener}: {cause}{_path_labels(route, database_path)}"
 
 
-# PLR0911 (too many returns) and C901 (branch count) are waived here, and for the same reason
-# errors.py's _tool_errors waives mccabe complexity: this is a flat
+# PLR0911 (too many returns), PLR0912 and C901 (branch count) are waived here, and for the same
+# reason errors.py's _tool_errors waives mccabe complexity: this is a flat
 # translation table from cause type to message, not branching logic -- each
 # early return is a distinct, independently testable case, and collapsing
 # them into one assignment-then-return would not reduce what the function
 # actually does, only how it is laid out.
-def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: C901, PLR0911
+def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: C901, PLR0911, PLR0912
     """Build a one-line, actionable summary for ``resolve_store``'s own failure.
 
     Recognises only :class:`_StartupResolutionError` -- never any of
@@ -761,6 +849,14 @@ def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: C90
       carry a path.
     - :class:`~engrava.WriteContentionError`: the step the open was in, which
       names a migration or index step and no path or configured value.
+    - :class:`~engrava.ReadOnlyOpenError`: the two causes that can apply and
+      what fixes each, in this server's own words; engrava's text names the
+      path.
+    - :class:`~engrava.SchemaVersionError` for a database behind the head
+      schema on a read-only open, or newer than the installed engrava: what to
+      do about it; the version number is no path.
+    - :class:`ValueError` naming ``:memory:`` as the database: a read-only
+      server cannot serve a private empty database.
     - :class:`OSError`: ``strerror`` only (for example "Is a directory"),
       never ``filename``.
     - Anything else: only the exception's class name.
@@ -812,6 +908,14 @@ def _describe_resolution_failure(exc: BaseException) -> str | None:  # noqa: C90
         return _describe_operational_error(cause, route, database_path, reveal=reveal)
     if isinstance(cause, WriteContentionError):
         return _describe_write_contention(cause, route, database_path, reveal=reveal)
+    if isinstance(cause, ReadOnlyOpenError):
+        return _describe_read_only_open_error(cause, route, database_path, reveal=reveal)
+    if isinstance(cause, SchemaVersionError):
+        described = _describe_schema_version_error(cause, route)
+        if described is not None:
+            return described
+    if isinstance(cause, ValueError) and ":memory:" in (route.value, database_path):
+        return _describe_in_memory_read_only(route)
     if isinstance(cause, OSError):
         return _describe_os_error(cause, route, database_path, reveal=reveal)
     if isinstance(cause, Exception):
@@ -918,156 +1022,68 @@ def _unwired_extensions_warning(names: Sequence[str]) -> str:
     )
 
 
-async def _configure_connection(connection: aiosqlite.Connection) -> None:
-    """Bring a freshly opened connection to the state store resolution needs.
+async def _resolve_from_db_path(db_path: str, *, read_only: bool) -> ResolvedStore:
+    """Open a database file through engrava's public opener and build a store over it.
 
-    Applies the concurrency pragmas that put the connection at parity with
-    :meth:`SqliteEngravaCore.from_config` — WAL journal, enforced foreign keys,
-    ``busy_timeout`` so a contended write waits for the lock instead of failing
-    immediately, and ``synchronous=NORMAL`` (the safe, faster WAL setting) — and
-    installs the row factory the store expects.
+    A read-write server enters :func:`engrava.open_store`, which creates the
+    file, applies WAL, foreign keys, ``busy_timeout`` and ``synchronous=NORMAL``,
+    brings the schema to head and gives the store engrava's default search
+    policy -- the same settings an ``engrava.yaml`` holding only
+    ``database.path`` gives.  A read-only server enters
+    :func:`engrava.open_read_only` instead.  Either is entered on an
+    :class:`contextlib.AsyncExitStack` the returned cleanup closes, so the
+    store's own close bound and worker wait apply.
 
-    Factored out of :func:`_resolve_from_db_path` so a caller that needs a
-    connection prepared *identically* to the resolved one gets it from here
-    rather than re-listing the pragmas, which would drift.
-
-    Args:
-        connection: The connection to configure, in place.
-
-    """
-    await connection.execute("PRAGMA journal_mode=WAL")
-    await connection.execute("PRAGMA foreign_keys=ON")
-    await connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-    await connection.execute("PRAGMA synchronous=NORMAL")
-    connection.row_factory = aiosqlite.Row
-
-
-async def _close_connection(connection: aiosqlite.Connection) -> bool:
-    """Close a connection, giving up the wait after the bound.
-
-    The bound is :data:`_CONNECTION_CLOSE_TIMEOUT_SECONDS`.  When it expires a
-    warning is logged and the connection is abandoned.  Anything the close
-    itself raises propagates.
-
-    Args:
-        connection: The connection to close.
-
-    Returns:
-        Whether the bound expired before the close finished -- an abandoned
-        wait on a worker that never answered, not a clean close.  The caller
-        decides what abandoning it means; this function only reports whether
-        it happened.
-
-    """
-    with anyio.move_on_after(_CONNECTION_CLOSE_TIMEOUT_SECONDS) as scope:
-        await connection.close()
-    if scope.cancelled_caught:
-        _warn_softly(_CONNECTION_CLOSE_TIMED_OUT, _CONNECTION_CLOSE_TIMEOUT_SECONDS)
-    return scope.cancelled_caught
-
-
-async def _resolve_from_db_path(db_path: str) -> ResolvedStore:
-    """Open a database file and build a store over it.
-
-    The connection is configured by :func:`_configure_connection`.  The
-    bare-database path configures no embedding provider, so semantic search is
-    inert and a warning is logged.
+    The bare-database path configures no embedding provider, so semantic search
+    is inert and a warning is logged.
 
     It also carries no ``hooks_class``, so an installed engrava extension that
     hooks the store cannot be attached here and would otherwise sit inert with
     no signal at all.  When extension metadata can be read and advertises any
     extension, a second warning names it and points at the launch where a store
     hook can be configured; when reading it fails, the failure is reported
-    instead — :func:`_scan_advertised_extensions` states exactly which failures
+    instead -- :func:`_scan_advertised_extensions` states exactly which failures
     that covers and :func:`_warn_softly` what "reported" is worth.  The scan runs
-    before the connection is opened and is reported only once the store is
-    built, so a launch that fails on the way to a store says nothing about
-    extensions — exactly as it said nothing before this diagnostic existed.
+    before the store is opened and is reported only once the store is built, so
+    a launch that fails on the way to a store says nothing about extensions --
+    exactly as it said nothing before this diagnostic existed.
 
     This path deliberately does **not** wire hooks itself: it has no
     configuration channel, and giving it one is a different change.
 
-    **"Zero-config" here means engrava's default search policy**, not "a store
-    handed no search configuration".  The two are not the same: a store built
-    without a :class:`~engrava.SearchConfig` resolves its recency fusion weight
-    to ``0.0``, which silently disables the transaction-time recency signal that
-    ``search_memory``'s ``recency_now`` argument selects — the argument would be
-    accepted and have no effect.  Passing a default ``SearchConfig`` gives this
-    launch the search policy an ``engrava.yaml`` declaring no ``search`` section
-    resolves to.  It equalises the *policy* only: a yaml that also configures an
-    embedding provider or a vector backend can rank differently, because this
-    launch configures neither.
-
     Args:
         db_path: Filesystem path to a SQLite database file.
+        read_only: Whether to open the file read-only.
 
     Returns:
-        A :class:`ResolvedStore` whose cleanup closes the opened
-        connection.
+        A :class:`ResolvedStore` whose cleanup closes the opened store.
 
     """
-    # Scanned before the connection is opened, not after. The scan needs nothing
+    # Scanned before the store is opened, not after. The scan needs nothing
     # from the store, and doing it here keeps it outside the window where a
-    # connection exists that no caller can yet close — so the cleanup below is
-    # exactly the one this path always had.
+    # store exists that no caller can yet close.
     scan = _scan_advertised_extensions()
-    connection = await aiosqlite.connect(str(Path(db_path)))
+    stack = contextlib.AsyncExitStack()
     try:
-        await _configure_connection(connection)
-        store = SqliteEngravaCore(connection, search_config=SearchConfig())
-        await store.ensure_schema()
-    except Exception:
-        await connection.close()
-        raise
-    # Guarded, and guarded here rather than by widening the block above. Between
-    # a successful build and the return, the connection exists and no caller can
-    # close it; anything unwinding through either line below would strand it.
-    # An ordinary failure cannot: both lines go through _warn_softly, so an
-    # Exception raised while emitting is absorbed there. A cancellation is not
-    # absorbed, and is caught here instead, so the connection is closed before
-    # it is re-raised.
-    try:
+        store: SqliteEngravaCore | ReadOnlyEngrava
+        if read_only:
+            store = await stack.enter_async_context(open_read_only(db_path))
+        else:
+            store = await stack.enter_async_context(open_store(db_path))
+        # Guarded, and guarded here rather than by widening the block above.
+        # Between a successful open and the return, the store exists and no
+        # caller can close it; anything unwinding through either line below
+        # would strand it.  An ordinary failure cannot: both lines go through
+        # _warn_softly, so an Exception raised while emitting is absorbed
+        # there.  A cancellation is not absorbed, and is caught here instead,
+        # so the store is closed before it is re-raised.
         _warn_softly(_NO_PROVIDER_WARNING)
         _report_extensions(scan)
     except BaseException:
         # An ordinary failure to close is suppressed so it cannot replace the
-        # exception the caller is actually being told about — a cancellation is
+        # exception the caller is actually being told about -- a cancellation is
         # more useful to them than "the close failed too".
         with contextlib.suppress(Exception):
-            await connection.close()
+            await stack.aclose()
         raise
-
-    async def _closer() -> bool:
-        """Close the store, then the connection this server opened for it.
-
-        The connection goes second so a pending flush still has an open
-        connection to write through. An attempt to close it is made whichever
-        way the store's close ends, because the store's close will not: the
-        constructor above never marks the store as owning it. With engrava 0.7
-        the store's close does nothing on this route (it neither owns the
-        connection nor tracks accesses), so the cleanup is written not to depend
-        on that. The attempt is bounded; when the bound expires the connection
-        is abandoned with a warning. If the store's close raised and the
-        connection close then raises an :class:`Exception`, that is reported in
-        a warning and the store's exception is what ``_closer`` raises; anything
-        else the connection close raises propagates instead.
-
-        Returns:
-            Whether the connection close abandoned the connection at its bound
-            (see :func:`_close_connection`).  Not reported when the store's own
-            close raises -- this function re-raises that instead, and
-            :meth:`ResolvedStore.aclose` decides what to report for that case.
-
-        """
-        try:
-            await store.close()
-        except BaseException:
-            # The store's exception must not be replaced by an ordinary cleanup failure.
-            try:
-                await _close_connection(connection)
-            except Exception:  # noqa: BLE001 - reported below; the store's error is re-raised
-                _warn_softly(_CONNECTION_CLOSE_FAILED, exc_info=True)
-            raise
-        return await _close_connection(connection)
-
-    return ResolvedStore(store=store, _closer=_closer)
+    return ResolvedStore(store=store, _closer=_closer_of(stack))

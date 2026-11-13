@@ -7,13 +7,18 @@ import os
 import sqlite3
 from typing import TYPE_CHECKING
 
+import aiosqlite
 import pytest
 from engrava import (
     ConfigError,
     OllamaProvider,
+    ReadOnlyEngrava,
+    ReadOnlyOpenError,
+    SchemaVersionError,
     SqliteEngravaCore,
     WriteContentionError,
     load_config,
+    open_store,
 )
 
 from engrava_mcp import config
@@ -28,7 +33,8 @@ from engrava_mcp.config import (
     _StartupResolutionError,
     resolve_store,
 )
-from engrava_mcp.provider import DEBUG_ENV_VAR
+from engrava_mcp.provider import DEBUG_ENV_VAR, READ_ONLY_ENV_VAR
+from engrava_mcp.redaction import PATH_PLACEHOLDER, PathRedactor
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -86,6 +92,148 @@ class TestResolveStore:
             await resolved.aclose()
 
 
+class TestReadOnlySwitch:
+    """``resolve_store`` opens read-only exactly when told to, or when the environment says so."""
+
+    @pytest.fixture
+    async def database(self, tmp_path: Path) -> Path:
+        path = tmp_path / "switch.sqlite"
+        async with open_store(path):
+            pass
+        return path
+
+    async def test_the_environment_decides_when_nothing_is_passed(
+        self, monkeypatch: pytest.MonkeyPatch, database: Path
+    ) -> None:
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(database))
+
+        monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
+        read_only = await resolve_store()
+        await read_only.aclose()
+        monkeypatch.delenv(READ_ONLY_ENV_VAR)
+        read_write = await resolve_store()
+        await read_write.aclose()
+
+        assert isinstance(read_only.store, ReadOnlyEngrava)
+        assert isinstance(read_write.store, SqliteEngravaCore)
+
+    async def test_an_explicit_value_wins_over_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, database: Path
+    ) -> None:
+        # The server reads the switch once and passes it, so a later change of the
+        # environment cannot make the store disagree with the tools it registered.
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(database))
+
+        monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
+        forced_read_write = await resolve_store(read_only=False)
+        await forced_read_write.aclose()
+        monkeypatch.delenv(READ_ONLY_ENV_VAR)
+        forced_read_only = await resolve_store(read_only=True)
+        await forced_read_only.aclose()
+
+        assert isinstance(forced_read_write.store, SqliteEngravaCore)
+        assert isinstance(forced_read_only.store, ReadOnlyEngrava)
+
+    async def test_the_config_route_opens_the_configured_database_read_only(
+        self, monkeypatch: pytest.MonkeyPatch, database: Path, tmp_path: Path
+    ) -> None:
+        config_file = tmp_path / "engrava.yaml"
+        config_file.write_text(f"database:\n  path: {database}\n", encoding="utf-8")
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_file))
+
+        resolved = await resolve_store(read_only=True)
+        try:
+            assert isinstance(resolved.store, ReadOnlyEngrava)
+            assert await resolved.store.count_thoughts() == 0
+        finally:
+            await resolved.aclose()
+
+    async def test_a_configuration_that_names_no_database_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # A loaded configuration always names its database; this covers a loader that
+        # did not, so the type guard is a refusal and not an AttributeError later.
+        config_file = tmp_path / "engrava.yaml"
+        config_file.write_text("database:\n  path: whatever.db\n", encoding="utf-8")
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_file))
+        loaded = load_config(str(config_file))
+        object.__setattr__(loaded, "database_path", None)
+        monkeypatch.setattr(config, "load_config", lambda _path: loaded)
+
+        with pytest.raises(ConfigError, match=r"'database\.path' is required"):
+            await resolve_store(read_only=True)
+
+
+class TestRedactorIsToldThePaths:
+    """``resolve_store`` hands the redactor every path it learns, as soon as it learns it."""
+
+    async def test_the_bare_database_path_is_known_before_the_store_opens(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        missing = tmp_path / "never-created.sqlite"
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(missing))
+        redactor = PathRedactor()
+
+        with pytest.raises(ReadOnlyOpenError) as caught:
+            await resolve_store(read_only=True, redactor=redactor)
+
+        # The failing open names the path in engrava's own message, and by then the
+        # redactor already knows it.
+        record = logging.LogRecord("x", logging.INFO, __file__, 1, str(caught.value), None, None)
+        redactor.redact_record(record)
+        assert str(missing) not in record.getMessage()
+        assert PATH_PLACEHOLDER in record.getMessage()
+
+    async def test_the_configuration_path_and_the_database_path_it_names_are_both_known(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "from-config.sqlite"
+        async with open_store(database):
+            pass
+        config_file = tmp_path / "secret-engrava.yaml"
+        config_file.write_text(f"database:\n  path: {database}\n", encoding="utf-8")
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_file))
+        redactor = PathRedactor()
+
+        resolved = await resolve_store(read_only=True, redactor=redactor)
+        await resolved.aclose()
+
+        record = logging.LogRecord(
+            "x", logging.INFO, __file__, 1, f"{config_file} then {database}", None, None
+        )
+        redactor.redact_record(record)
+        assert record.getMessage() == f"{PATH_PLACEHOLDER} then {PATH_PLACEHOLDER}"
+
+
+class TestSchemaVersionRefusalsThatAreNotCurated:
+    """Only the two refusals that say what to do are summarised in this server's words."""
+
+    def test_a_populated_sub_floor_database_gets_the_generic_line(self) -> None:
+        cause = SchemaVersionError.populated_sub_floor(3, 10)
+        route = _ActiveRoute(DB_PATH_ENV_VAR, "/data/m.db")
+
+        summary = _describe_resolution_failure(_marked(route, cause))
+
+        assert summary is not None
+        assert "SchemaVersionError" in summary
+        assert "/data/m.db" not in summary
+
+    def test_a_value_error_that_is_not_about_memory_gets_the_generic_line(self) -> None:
+        route = _ActiveRoute(DB_PATH_ENV_VAR, "/data/m.db")
+
+        summary = _describe_resolution_failure(_marked(route, ValueError("something else")))
+
+        assert summary is not None
+        assert "ValueError" in summary
+        assert ":memory:" not in summary
+
+
 class TestResolveFromDbPathCleanup:
     """The bare-database path closes its connection on a setup failure."""
 
@@ -93,7 +241,7 @@ class TestResolveFromDbPathCleanup:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         opened: list[object] = []
-        real_connect = config.aiosqlite.connect
+        real_connect = aiosqlite.connect
 
         def _tracking_connect(*args: object, **kwargs: object) -> object:
             connection = real_connect(*args, **kwargs)
@@ -106,7 +254,7 @@ class TestResolveFromDbPathCleanup:
         async def _failing_ensure_schema(self: SqliteEngravaCore) -> None:
             raise _SchemaError
 
-        monkeypatch.setattr(config.aiosqlite, "connect", _tracking_connect)
+        monkeypatch.setattr(aiosqlite, "connect", _tracking_connect)
         monkeypatch.setattr(SqliteEngravaCore, "ensure_schema", _failing_ensure_schema)
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "store.sqlite"))

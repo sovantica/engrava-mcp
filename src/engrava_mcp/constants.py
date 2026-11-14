@@ -175,6 +175,20 @@ SQLITE_MIN_BOUND_INT = -(2**63)
 PageOffset = Annotated[int, Field(ge=0, le=SQLITE_MAX_BOUND_INT), _WIRE_INT]
 
 
+#: Smallest and largest relative expiry, in seconds, ``store_thought`` accepts:
+#: one second to 100 years of 365.25 days.  The floor keeps a caller from
+#: creating a thought that is already expired; the ceiling is this surface's own
+#: bound, stated in the schema, well inside the range of a ``datetime``.
+MIN_EXPIRES_AFTER_SECONDS = 1
+MAX_EXPIRES_AFTER_SECONDS = 3_155_760_000
+
+
+#: A relative expiry supplied over the wire, in whole seconds.
+ExpiresAfterSeconds = Annotated[
+    int, Field(ge=MIN_EXPIRES_AFTER_SECONDS, le=MAX_EXPIRES_AFTER_SECONDS), _WIRE_INT
+]
+
+
 #: An ``updated_cycle`` filter bound (``min_cycle`` / ``max_cycle`` on
 #: ``list_memory``) supplied over the wire.  Bound into a SQLite comparison,
 #: so — like :data:`PageOffset` — it is constrained to SQLite's own bind

@@ -65,6 +65,7 @@ KNOWN_ARGUMENTS = {
     ("update_thought", "confidence", "number"),
     ("link_thoughts", "weight", "number"),
     ("store_thought", "deduplicate", "boolean"),
+    ("store_thought", "expires_after_seconds", "integer"),
     ("search_memory", "include_reflections", "boolean"),
     ("list_memory", "include_expired", "boolean"),
 }

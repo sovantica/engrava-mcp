@@ -92,6 +92,7 @@ EXPECTED_ARGUMENTS = frozenset(
         ("store_thought", "confidence"),
         ("store_thought", "thought_id"),
         ("store_thought", "deduplicate"),
+        ("store_thought", "expires_after_seconds"),
         ("update_thought", "clear"),
         ("link_thoughts", "metadata"),
         ("link_thoughts", "weight"),

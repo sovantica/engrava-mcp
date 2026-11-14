@@ -24,6 +24,7 @@ from engrava_mcp.constants import (
     EdgeMetadata,
     EdgeWeight,
     Essence,
+    ExpiresAfterSeconds,
     JsonScalar,
     PageLimit,
     PageOffset,
@@ -311,8 +312,24 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         description=(
             "Create a new thought node. Provide its essence (short canonical "
             "text) and full content; optionally set the thought type, "
-            "priority, source, and confidence. Returns the created thought's "
-            "identifier and key fields."
+            "priority, source, confidence, and an expiry. Returns the created "
+            "thought's identifier, key fields and expires_at (null when the "
+            "thought has no expiry). Without expires_after_seconds the thought "
+            "gets the store's configured default expiry, if it has one. With "
+            "deduplicate, an existing thought "
+            "with the same content may be returned unchanged, its expiry "
+            "included, and expires_after_seconds is then ignored. An expired "
+            "thought is hidden from search_memory and, by default, from "
+            "list_memory (include_expired). It is still returned by "
+            "get_thought and by query_memory FIND. It stays stored until "
+            "delete_thought removes it, or until the cleanup pass of the "
+            "memory engine acts on it. That pass runs when the host that "
+            "operates the server calls it, or automatically on writes when "
+            "the store's configuration sets ttl.check_every_n_operations. It "
+            "follows the store's ttl.strategy: delete removes the thought; "
+            "archive, the default, keeps it with lifecycle_status ARCHIVED "
+            "and its expiry cleared, so it no longer counts as expired. No "
+            "tool of this server runs the cleanup pass."
         ),
         annotations=_WRITE,
     )
@@ -326,6 +343,16 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         confidence: Confidence | None = None,
         thought_id: SuppliedId | None = None,
         deduplicate: WireBool = False,
+        expires_after_seconds: Annotated[
+            ExpiresAfterSeconds | None,
+            Field(
+                description=(
+                    "Seconds from now until the thought expires, from 1 to "
+                    "3155760000. Omit, or send null, to use the store's configured "
+                    "default expiry, or no expiry when the store has none."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await store_thought_impl(
@@ -338,6 +365,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 confidence=confidence,
                 thought_id=thought_id,
                 deduplicate=deduplicate,
+                expires_after_seconds=expires_after_seconds,
             )
 
     @server.tool(

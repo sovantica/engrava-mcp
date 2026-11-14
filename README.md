@@ -303,6 +303,23 @@ descending `edge_id`; every edge written through this server has `created_cycle`
 0, so they come back in descending `edge_id` order, which says nothing about
 when they were created.
 
+`store_thought` accepts an optional `expires_after_seconds`, a whole number from 1
+to 3155760000 (100 years). The response carries `expires_at`, the stored expiry,
+or `null` when the thought has none. Leaving `expires_after_seconds` out, or
+sending `null`, gives the store's configured default expiry, or no expiry when the
+store has none. With `deduplicate`, an existing thought with
+the same content may be returned unchanged, its expiry included: the new
+`expires_after_seconds` is then ignored, and `expires_at` shows the expiry the
+thought has. An expired thought is hidden from `search_memory` and, by default,
+from `list_memory` (`include_expired` shows it). It is still returned by
+`get_thought` and by `query_memory` `FIND`. It stays stored until `delete_thought`
+removes it, or until Engrava's cleanup pass acts on it. That pass runs when the
+host that operates the server calls it, or automatically on writes when the store's
+configuration sets `ttl.check_every_n_operations`. It follows the store's
+`ttl.strategy`: `delete` removes the thought; `archive`, the default, keeps it with
+`lifecycle_status` `ARCHIVED` and its expiry cleared, so it no longer counts as
+expired. No tool of this server runs the cleanup pass.
+
 `update_thought` changes only the fields it is given; leaving a field out and
 sending `null` both keep what is stored. To remove a thought's `confidence`,
 name it in `clear` (`"clear": ["confidence"]`); a value for `confidence` together

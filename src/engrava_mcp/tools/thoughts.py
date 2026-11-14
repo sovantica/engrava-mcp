@@ -12,7 +12,9 @@ from engrava_mcp.constants import (
     DEFAULT_LIST_LIMIT,
     DEFAULT_RECENT_LIMIT,
     INITIAL_CYCLE,
+    MAX_EXPIRES_AFTER_SECONDS,
     MAX_PAGE_LIMIT,
+    MIN_EXPIRES_AFTER_SECONDS,
     SQLITE_MAX_BOUND_INT,
     SQLITE_MIN_BOUND_INT,
 )
@@ -222,6 +224,7 @@ async def store_thought_impl(
     confidence: float | None = None,
     thought_id: str | None = None,
     deduplicate: bool = False,
+    expires_after_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Create a new thought node in the store.
 
@@ -243,14 +246,25 @@ async def store_thought_impl(
         deduplicate: When ``True``, an existing thought whose content hash
             matches has its confirmation count incremented and is returned
             instead of inserting a duplicate.
+        expires_after_seconds: Optional relative expiry in seconds.  When
+            omitted or ``None`` the store's configured default expiry applies,
+            or no expiry when the store has none.  Otherwise a value from
+            :data:`~engrava_mcp.constants.MIN_EXPIRES_AFTER_SECONDS` to
+            :data:`~engrava_mcp.constants.MAX_EXPIRES_AFTER_SECONDS`.  It
+            applies only to a row this call inserts: a deduplication hit
+            returns the existing thought with its own expiry unchanged.
 
     Returns:
         A dict with a ``thought`` entry carrying the persisted thought's
-        ``thought_id``, ``essence``, ``thought_type``, ``priority`` and
-        ``lifecycle_status``.  When deduplication collapses onto an
-        existing record, its identifier is returned.
+        ``thought_id``, ``essence``, ``thought_type``, ``priority``,
+        ``lifecycle_status`` and ``expires_at`` (the stored expiry as an
+        ISO-8601 string, ``None`` when the thought has none).  When
+        deduplication collapses onto an existing record, that record's
+        identifier and expiry are returned.
 
     Raises:
+        OutOfRangeBoundError: If ``expires_after_seconds`` is outside its
+            accepted range; raised before the store is called.
         ValidationError: If a supplied field fails domain validation while
             :class:`~engrava.ThoughtRecord` is constructed -- before the
             guarded store call, so this propagates unchanged, never reshaped
@@ -274,6 +288,13 @@ async def store_thought_impl(
             :func:`_residual_write_guard`).
 
     """
+    if expires_after_seconds is not None:
+        _check_bound(
+            "expires_after_seconds",
+            expires_after_seconds,
+            minimum=MIN_EXPIRES_AFTER_SECONDS,
+            maximum=MAX_EXPIRES_AFTER_SECONDS,
+        )
     record = ThoughtRecord(
         thought_id=thought_id if thought_id is not None else str(uuid.uuid4()),
         thought_type=thought_type,
@@ -289,7 +310,9 @@ async def store_thought_impl(
     async with _residual_write_guard(
         store=store, tool="store_thought", thought_id=record.thought_id, deduplicate=deduplicate
     ):
-        created = await store.create_thought(record, deduplicate=deduplicate)
+        created = await store.create_thought(
+            record, deduplicate=deduplicate, expires_after_seconds=expires_after_seconds
+        )
     return {
         "thought": {
             "thought_id": created.thought_id,
@@ -297,6 +320,7 @@ async def store_thought_impl(
             "thought_type": created.thought_type.value,
             "priority": created.priority.value,
             "lifecycle_status": created.lifecycle_status.value,
+            "expires_at": created.model_dump(mode="json")["expires_at"],
         }
     }
 

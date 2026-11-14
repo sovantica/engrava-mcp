@@ -20,7 +20,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 if TYPE_CHECKING:
     from pathlib import Path
 
-#: Every tool the server advertises over stdio (6 read + 5 write).
+#: Every tool the server advertises over stdio (8 read, 5 write and the journal check).
 EXPECTED_TOOL_NAMES = frozenset(
     {
         "get_thought",
@@ -36,6 +36,7 @@ EXPECTED_TOOL_NAMES = frozenset(
         "link_thoughts",
         "delete_thought",
         "delete_edge",
+        "verify_journal",
     }
 )
 

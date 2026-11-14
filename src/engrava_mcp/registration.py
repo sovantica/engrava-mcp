@@ -41,6 +41,7 @@ from engrava_mcp.tools.edges import (
     link_thoughts_impl,
     list_edges_impl,
 )
+from engrava_mcp.tools.journal import verify_journal_impl
 from engrava_mcp.tools.query import query_memory_impl
 from engrava_mcp.tools.search import search_keywords_impl, search_memory_impl
 from engrava_mcp.tools.thoughts import (
@@ -95,8 +96,10 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     The eight read tools (``get_thought``, ``search_memory``,
     ``search_keywords``, ``list_memory``, ``query_memory``,
     ``memory_stats``, ``get_edges``, ``list_edges``) are always
-    registered.  The five write tools are registered only when ``read_only``
-    is ``False``; in read-only mode they are never advertised to clients.
+    registered.  The five write tools, and ``verify_journal``, are registered
+    only when ``read_only`` is ``False``; in read-only mode they are never
+    advertised to clients.  ``verify_journal`` only reads, but it needs the
+    full store: the read-only view has no journal check.
 
     Args:
         server: The server to register tools on.
@@ -472,3 +475,32 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     async def delete_edge(edge_id: str) -> dict[str, Any]:
         async with _tool_errors():
             return await delete_edge_impl(provider.require(), edge_id)
+
+    @server.tool(
+        name="verify_journal",
+        description=(
+            "Verify the integrity of the journal, the tamper-evident, hash-chained "
+            "record of the changes made to the store. It recomputes each entry's "
+            "hash from its sequence number, type, target, recorded change and the "
+            "hash of the entry before it, compares that with the stored hash, and "
+            "checks each entry's link to the one before it. An entry changed so "
+            "that this text differs, deleted from the middle or reordered is "
+            "found; the fields are joined with a separator that is not escaped, so "
+            "text moved from one field into the next is not. It reads the whole "
+            "journal, one hash per entry, so a long journal takes proportionally "
+            "longer, and it changes nothing. It works whether or not journaling "
+            "is switched on now, since it reads the entries already recorded. "
+            "status is verified when every entry checked out, broken when one did "
+            "not (first_invalid_sequence and error say where and why), and empty "
+            "when the journal holds no entries: nothing was verified, and "
+            "journaling may be off. The check cannot show that entries were "
+            "removed from the end of the journal, and it does not cover entry "
+            "timestamps or entry identifiers, which are not part of the hash. "
+            "not_checked lists the removed entries and the timestamps. This tool "
+            "is not offered in read-only mode."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def verify_journal() -> dict[str, Any]:
+        async with _tool_errors():
+            return await verify_journal_impl(provider.require())

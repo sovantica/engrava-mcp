@@ -5,8 +5,8 @@ internal modules.  These tests pin the externally observable surface so the
 package keeps exposing exactly what an MCP client (and the registry listing)
 expects:
 
-* the full **13 tools / 3 resources / 3 prompts** in the default deployment;
-* write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the five write tools disappear
+* the full **14 tools / 3 resources / 3 prompts** in the default deployment;
+* write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the five write tools and the journal check disappear
   while the eight read tools, resources, and prompts remain);
 * runnable entry points for both the console script and ``python -m`` running;
 * **no import of an engrava private module** — only the documented public API.
@@ -133,10 +133,12 @@ EXPECTED_SERVER_ALL = frozenset(
         "search_memory_impl",
         "store_thought_impl",
         "update_thought_impl",
+        "verify_journal_impl",
     }
 )
 
-#: Every tool the default deployment must advertise (8 read + 5 write = 13).
+#: Every tool the default deployment must advertise (8 read + 5 write + the journal
+#: check = 14).
 EXPECTED_READ_TOOLS = frozenset(
     {
         "get_thought",
@@ -152,7 +154,8 @@ EXPECTED_READ_TOOLS = frozenset(
 EXPECTED_WRITE_TOOLS = frozenset(
     {"store_thought", "update_thought", "link_thoughts", "delete_thought", "delete_edge"}
 )
-EXPECTED_TOOLS = EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS
+EXPECTED_JOURNAL_TOOLS = frozenset({"verify_journal"})
+EXPECTED_TOOLS = EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS | EXPECTED_JOURNAL_TOOLS
 
 #: Every resource URI the server must advertise (3).
 EXPECTED_RESOURCE_URIS = frozenset(
@@ -182,8 +185,8 @@ def _bare_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
 
 
-async def test_default_surface_is_thirteen_tools_three_resources_three_prompts() -> None:
-    """The default deployment exposes exactly 13 tools, 3 resources, 3 prompts."""
+async def test_default_surface_is_fourteen_tools_three_resources_three_prompts() -> None:
+    """The default deployment exposes exactly 14 tools, 3 resources, 3 prompts."""
     server = build_server()
     async with connect_client(server) as client:
         tools = await client.list_tools()
@@ -193,7 +196,7 @@ async def test_default_surface_is_thirteen_tools_three_resources_three_prompts()
 
     tool_names = {tool.name for tool in tools.tools}
     assert tool_names == EXPECTED_TOOLS
-    assert len(tool_names) == 13
+    assert len(tool_names) == 14
 
     static_uris = {str(resource.uri) for resource in resources.resources}
     template_uris = {str(template.uri_template) for template in templates.resource_templates}
@@ -209,7 +212,7 @@ async def test_default_surface_is_thirteen_tools_three_resources_three_prompts()
 async def test_read_only_gating_hides_only_write_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Read-only mode drops the 5 write tools but keeps resources and prompts."""
+    """Read-only mode drops the write tools and the journal check, keeping resources and prompts."""
     # A read-only open never creates the file, so it has to exist first.
     async with open_store(tmp_path / "parity.db"):
         pass

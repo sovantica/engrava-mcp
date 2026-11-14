@@ -54,10 +54,13 @@ READ_TOOL_NAMES = frozenset(
 WRITE_TOOL_NAMES = frozenset(
     {"store_thought", "update_thought", "link_thoughts", "delete_thought", "delete_edge"}
 )
+#: The one tool that only reads but is registered with the write tools, because the
+#: read-only view has no journal check.
+JOURNAL_TOOL_NAMES = frozenset({"verify_journal"})
 #: The subset of write tools that remove data and therefore carry
 #: ``destructive_hint=True``.
 DESTRUCTIVE_TOOL_NAMES = frozenset({"delete_thought", "delete_edge"})
-EXPECTED_TOOL_NAMES = READ_TOOL_NAMES | WRITE_TOOL_NAMES
+EXPECTED_TOOL_NAMES = READ_TOOL_NAMES | WRITE_TOOL_NAMES | JOURNAL_TOOL_NAMES
 
 
 async def _seed_database(path: Path) -> None:
@@ -115,7 +118,7 @@ class TestServerEndToEnd:
 
         assert set(read_only_by_name) == EXPECTED_TOOL_NAMES
         # The read tools are read-only and the write tools are not.
-        assert all(read_only_by_name[name] for name in READ_TOOL_NAMES)
+        assert all(read_only_by_name[name] for name in READ_TOOL_NAMES | JOURNAL_TOOL_NAMES)
         assert all(read_only_by_name[name] is False for name in WRITE_TOOL_NAMES)
 
         # Idempotency hints must match the real store semantics a client

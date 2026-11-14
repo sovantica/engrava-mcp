@@ -283,10 +283,11 @@ GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-sta
 
 ## The surface
 
-- **Tools (13):** `get_thought`, `search_memory`, `search_keywords`,
+- **Tools (14):** `get_thought`, `search_memory`, `search_keywords`,
   `list_memory`, `query_memory`, `memory_stats`, `get_edges`, `list_edges`
   (read); `store_thought`, `update_thought`, `link_thoughts`, `delete_thought`,
-  `delete_edge` (write, gated by `ENGRAVA_MCP_READ_ONLY`).
+  `delete_edge` (write, gated by `ENGRAVA_MCP_READ_ONLY`); `verify_journal`
+  (reads only, but registered with the write tools: not offered in read-only mode).
 - **Resources (3):** `engrava://thought/{thought_id}`, `engrava://stats`,
   `engrava://recent`.
 - **Prompts (3):** `summarize_recent_memory`, `find_related`, `reflect_on_topic`.
@@ -319,6 +320,25 @@ configuration sets `ttl.check_every_n_operations`. It follows the store's
 `ttl.strategy`: `delete` removes the thought; `archive`, the default, keeps it with
 `lifecycle_status` `ARCHIVED` and its expiry cleared, so it no longer counts as
 expired. No tool of this server runs the cleanup pass.
+
+`verify_journal` takes no arguments and checks the integrity of the journal, the
+tamper-evident, hash-chained record of the changes made to the store. It recomputes
+each entry's hash from its sequence number, type, target, recorded change and the
+hash of the entry before it, compares that with the stored hash, and checks each
+entry's link to the one before it. An entry changed so that this text differs,
+deleted from the middle or reordered is found; the fields are joined with a
+separator that is not escaped, so text moved from one field into the next is not.
+Entry identifiers and timestamps are not part of the hash. It reads the whole journal, one hash
+per entry, so a long journal takes proportionally longer, and it changes nothing. It
+reads the entries already recorded, whether or not journaling is switched on now.
+The response has `status`: `verified` when every entry checked out, `broken` when
+one did not (`first_invalid_sequence` and `error` say where and why), and `empty`
+when the journal holds no entries, so nothing was verified; journaling may be off,
+as it is when the store comes from `ENGRAVA_DB_PATH`. `entries_checked` counts the
+entries read. `not_checked` always lists what no check of a hash chain can cover:
+entries removed from the end of the journal, and entry timestamps; the response
+does not list entry identifiers, which are not part of the hash either. The tool is not
+offered in read-only mode, because the read-only view has no journal check.
 
 `update_thought` changes only the fields it is given; leaving a field out and
 sending `null` both keep what is stored. To remove a thought's `confidence`,

@@ -1636,6 +1636,28 @@ class TestUnusableStore:
         assert reason not in text
         _assert_no_leak(text)
 
+    async def test_verify_journal_reports_the_unusable_store_over_the_wire(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The journal check refuses a revoked connection with this type before it
+        # reads anything, so the tool is one more caller that can raise it.
+        reason = "open transaction left behind by a failed rollback"
+
+        async def _quarantined_check(self: SqliteEngravaCore) -> NoReturn:
+            raise ConnectionQuarantinedError(reason)
+
+        monkeypatch.setattr(type(store), "verify_journal", _quarantined_check)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("verify_journal", {})
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        assert "unusable" in text.lower()
+        assert "restarted" in text.lower()
+        assert reason not in text
+        _assert_no_leak(text)
+
 
 class _FakeEmbeddingProvider:
     """Minimal embedding provider for real write-path auto-embed reproductions.
@@ -3822,7 +3844,8 @@ _OUT_OF_SCOPE: dict[str, str] = {
     ),
     "JournalIntegrityError": (
         "raised only by from_config's on-open journal verification, before the "
-        "lifespan starts serving any tool call"
+        "lifespan starts serving any tool call; verify_journal reports a broken "
+        "chain in its result and does not raise this type"
     ),
     "ExtensionMigrationError": "requires an installed extension; this server registers none",
     "CoreMigrationError": (
@@ -4538,6 +4561,7 @@ class TestExcusedTypesAreUnreachable:
                 "search_memory",
                 "store_thought",
                 "update_thought",
+                "verify_journal",
             ]
         )
 

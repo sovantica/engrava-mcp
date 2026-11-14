@@ -46,6 +46,10 @@ WRITE_TOOL_NAMES = frozenset(
     }
 )
 
+#: The journal integrity check: it only reads, but needs the full store, so it
+#: registers with the write tools.
+JOURNAL_TOOL_NAMES = frozenset({"verify_journal"})
+
 
 async def _registered_tool_names() -> set[str]:
     """Build a server and return the set of its registered tool names.
@@ -64,14 +68,14 @@ class TestRegistrationGating:
     async def test_unset_registers_all_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
         names = await _registered_tool_names()
-        assert names == READ_TOOL_NAMES | WRITE_TOOL_NAMES
+        assert names == READ_TOOL_NAMES | WRITE_TOOL_NAMES | JOURNAL_TOOL_NAMES
 
     async def test_read_only_hides_write_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(READ_ONLY_ENV_VAR, "true")
         names = await _registered_tool_names()
         # Read tools stay; write tools are absent entirely.
         assert names >= READ_TOOL_NAMES
-        assert names.isdisjoint(WRITE_TOOL_NAMES)
+        assert names.isdisjoint(WRITE_TOOL_NAMES | JOURNAL_TOOL_NAMES)
         assert names == READ_TOOL_NAMES
 
 

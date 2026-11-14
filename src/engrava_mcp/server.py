@@ -59,6 +59,13 @@ Five write tools complete the surface:
 ``delete_edge``
     Remove an edge by identifier.
 
+One more tool only reads but is registered with the write tools:
+
+``verify_journal``
+    Verify the integrity of the tamper-evident journal.  It needs the full
+    store, because the read-only view has no journal check, so it is absent in
+    read-only mode.
+
 The write tools are gated by the :data:`READ_ONLY_ENV_VAR` environment
 variable.  When it is set to a truthy value the write tools are not
 registered at all, so a read-only deployment never advertises them to
@@ -215,6 +222,7 @@ from engrava_mcp.tools.edges import (
     link_thoughts_impl,
     list_edges_impl,
 )
+from engrava_mcp.tools.journal import verify_journal_impl
 from engrava_mcp.tools.query import (
     _EXPLAIN_PREFIX_RE,
     _query_declares_find,
@@ -341,6 +349,7 @@ __all__ = [
     "search_memory_impl",
     "store_thought_impl",
     "update_thought_impl",
+    "verify_journal_impl",
 ]
 
 

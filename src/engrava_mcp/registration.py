@@ -38,6 +38,7 @@ from engrava_mcp.provider import StoreProvider
 from engrava_mcp.tools.edges import (
     delete_edge_impl,
     get_edges_impl,
+    invalidate_edge_impl,
     link_thoughts_impl,
     list_edges_impl,
 )
@@ -47,6 +48,7 @@ from engrava_mcp.tools.search import search_keywords_impl, search_memory_impl
 from engrava_mcp.tools.thoughts import (
     delete_thought_impl,
     get_thought_impl,
+    invalidate_thought_impl,
     list_memory_impl,
     memory_stats_impl,
     store_thought_impl,
@@ -85,6 +87,20 @@ _WRITE_DESTRUCTIVE = ToolAnnotations(
 )
 
 
+#: Annotation for a destructive write that is not idempotent: closing a validity
+#: window (``invalidate_thought``, ``invalidate_edge``).  It is destructive because
+#: it overwrites a bound this server cannot restore: an earlier ``valid_until`` can
+#: be set back by calling again with it, but a window that was open (no
+#: ``valid_until``) cannot be reopened through this server.  It is not idempotent
+#: because a repeat of ``invalidate_thought`` is observable even though the stored
+#: bound converges: it refreshes the thought's ``updated_at`` and revision. A repeat of
+#: ``invalidate_edge`` changes no column and only appends a journal entry when
+#: journaling is on. A client should not retry either one blindly.
+_WRITE_DESTRUCTIVE_REPEATED = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=False
+)
+
+
 # C901: the mccabe count is inflated by the nested ``@server.tool`` handler
 # definitions (one trivial delegating wrapper per tool), not by branching logic
 # — this function has a single branch, the read-only guard. Splitting the flat
@@ -96,7 +112,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     The eight read tools (``get_thought``, ``search_memory``,
     ``search_keywords``, ``list_memory``, ``query_memory``,
     ``memory_stats``, ``get_edges``, ``list_edges``) are always
-    registered.  The five write tools, and ``verify_journal``, are registered
+    registered.  The seven write tools, and ``verify_journal``, are registered
     only when ``read_only`` is ``False``; in read-only mode they are never
     advertised to clients.  ``verify_journal`` only reads, but it needs the
     full store: the read-only view has no journal check.
@@ -221,6 +237,9 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "Only the FIND command is supported, and only against thoughts, "
             "edges, or actions — FIND embeddings is refused, since a stored "
             "embedding is raw vector bytes with no JSON representation. "
+            "FIND thoughts and FIND edges also take the temporal predicates "
+            "valid_at '<ISO-8601 timestamp>' and valid_now, which keep the rows "
+            "whose validity window covers that moment; FIND actions refuses them. "
             "Results are capped at "
             f"{MAX_PAGE_LIMIT} rows: a query with no LIMIT clause gets this "
             "cap injected, and a LIMIT above it is refused rather than "
@@ -357,7 +376,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             ),
         ] = None,
     ) -> dict[str, Any]:
-        async with _tool_errors():
+        async with _tool_errors(entity="thought"):
             return await store_thought_impl(
                 provider.require(),
                 essence,
@@ -400,7 +419,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             ),
         ] = None,
     ) -> dict[str, Any]:
-        async with _tool_errors():
+        async with _tool_errors(entity="thought"):
             return await update_thought_impl(
                 provider.require(),
                 thought_id,
@@ -435,7 +454,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         edge_id: SuppliedId | None = None,
         metadata: EdgeMetadata | None = None,
     ) -> dict[str, Any]:
-        async with _tool_errors():
+        async with _tool_errors(entity="edge"):
             return await link_thoughts_impl(
                 provider.require(),
                 from_thought_id,
@@ -459,7 +478,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         annotations=_WRITE_DESTRUCTIVE,
     )
     async def delete_thought(thought_id: str) -> dict[str, Any]:
-        async with _tool_errors():
+        async with _tool_errors(entity="thought"):
             return await delete_thought_impl(provider.require(), thought_id)
 
     @server.tool(
@@ -473,7 +492,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         annotations=_WRITE_DESTRUCTIVE,
     )
     async def delete_edge(edge_id: str) -> dict[str, Any]:
-        async with _tool_errors():
+        async with _tool_errors(entity="edge"):
             return await delete_edge_impl(provider.require(), edge_id)
 
     @server.tool(
@@ -504,3 +523,39 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     async def verify_journal() -> dict[str, Any]:
         async with _tool_errors():
             return await verify_journal_impl(provider.require())
+
+    @server.tool(
+        name="invalidate_thought",
+        description=(
+            "Closes the thought's validity window at valid_until, an ISO-8601 "
+            "timestamp that you must give (a value without an offset is read as "
+            "UTC). Not a delete: the thought stays stored and readable. No other "
+            "record's validity is changed (no cascade). A store configured to run "
+            "its expiry cleanup on writes may run it during this call. "
+            "An earlier valid_until is overwritten. "
+            "Calling this again with the earlier value sets it back, but a window "
+            "that was open (no valid_until) cannot be reopened through this "
+            "server. Returns the thought's identifier, valid_from and valid_until."
+        ),
+        annotations=_WRITE_DESTRUCTIVE_REPEATED,
+    )
+    async def invalidate_thought(thought_id: str, valid_until: str) -> dict[str, Any]:
+        async with _tool_errors(entity="thought"):
+            return await invalidate_thought_impl(provider.require(), thought_id, valid_until)
+
+    @server.tool(
+        name="invalidate_edge",
+        description=(
+            "Closes the edge's validity window at valid_until, an ISO-8601 "
+            "timestamp that you must give (a value without an offset is read as "
+            "UTC). Not a delete: the edge stays stored and readable. No other "
+            "record's validity is changed (no cascade). An earlier valid_until is overwritten. "
+            "Calling this again with the earlier value sets it back, but a window "
+            "that was open (no valid_until) cannot be reopened through this "
+            "server. Returns the edge's identifier, valid_from and valid_until."
+        ),
+        annotations=_WRITE_DESTRUCTIVE_REPEATED,
+    )
+    async def invalidate_edge(edge_id: str, valid_until: str) -> dict[str, Any]:
+        async with _tool_errors(entity="edge"):
+            return await invalidate_edge_impl(provider.require(), edge_id, valid_until)

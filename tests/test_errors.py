@@ -3877,12 +3877,6 @@ _OUT_OF_SCOPE: dict[str, str] = {
         "the window itself runs none of the configured hooks (on_store runs after "
         "both of its locks are released)"
     ),
-    "EdgeNotFoundError": (
-        "raised by update_edge, invalidate_edge and a MindQL DELETE EDGE for an "
-        "id that names no edge; this server calls neither method, query_memory "
-        "refuses every mutation command before it reaches the store, and "
-        "delete_edge of an absent id returns False instead of raising it"
-    ),
     "EmbeddingDimensionUnknownError": (
         "raised by a provider's dimension before it has embedded anything. Writes "
         "treat it as no dimension declared, and search embeds the query first, "
@@ -3894,11 +3888,14 @@ _OUT_OF_SCOPE: dict[str, str] = {
     "EngineOwnedFieldError": (
         "raised when an update names a field the engine owns; update_thought "
         "forwards only essence, content, priority, lifecycle_status and "
-        "confidence, none of which is engine-owned, and no tool updates an edge"
+        "confidence, none of which is engine-owned, and invalidate_thought and "
+        "invalidate_edge forward only valid_until, which is not engine-owned either; "
+        "no other tool updates an edge"
     ),
     "InvalidRevisionTokenError": (
         "raised for an expected_revision token that cannot belong to the call; "
-        "no tool accepts or forwards a revision token"
+        "no tool accepts or forwards a revision token, invalidate_thought and "
+        "invalidate_edge included"
     ),
     "ReadOnlyOpenError": (
         "startup only, reported by the startup summary: raised by engrava's "
@@ -4552,6 +4549,8 @@ class TestExcusedTypesAreUnreachable:
                 "delete_thought",
                 "get_edges",
                 "get_thought",
+                "invalidate_edge",
+                "invalidate_thought",
                 "link_thoughts",
                 "list_edges",
                 "list_memory",
@@ -4577,18 +4576,25 @@ class TestExcusedTypesAreUnreachable:
     async def test_no_tool_forwards_an_engine_owned_field_or_a_revision_token(
         self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        seen: dict[str, dict[str, object]] = {}
+        seen: dict[str, list[dict[str, object]]] = {}
 
         def _spy(name: str) -> None:
             original = getattr(store, name)
 
             async def _recorded(*args: object, **kwargs: object) -> object:
-                seen[name] = dict(kwargs)
+                seen.setdefault(name, []).append(dict(kwargs))
                 return await original(*args, **kwargs)
 
             monkeypatch.setattr(store, name, _recorded)
 
-        for name in ("update_thought", "create_thought", "delete_thought", "create_edge"):
+        for name in (
+            "update_thought",
+            "create_thought",
+            "delete_thought",
+            "create_edge",
+            "invalidate_thought",
+            "invalidate_edge",
+        ):
             _spy(name)
 
         async with _client_for(store) as client:
@@ -4606,13 +4612,25 @@ class TestExcusedTypesAreUnreachable:
                 },
             )
             await client.call_tool("store_thought", {"essence": "Another note", "content": "x"})
-            await client.call_tool(
+            linked = await client.call_tool(
                 "link_thoughts",
                 {
                     "from_thought_id": "thought-alpha",
                     "to_thought_id": "thought-beta",
                     "edge_type": "ASSOCIATED",
                 },
+            )
+            assert linked.structured_content is not None
+            await client.call_tool(
+                "invalidate_edge",
+                {
+                    "edge_id": linked.structured_content["edge"]["edge_id"],
+                    "valid_until": "2026-06-01T00:00:00Z",
+                },
+            )
+            await client.call_tool(
+                "invalidate_thought",
+                {"thought_id": "thought-alpha", "valid_until": "2026-06-01T00:00:00Z"},
             )
             await client.call_tool("delete_thought", {"thought_id": "thought-beta"})
 
@@ -4622,17 +4640,27 @@ class TestExcusedTypesAreUnreachable:
             "last_accessed_at",
             "action_outcome_score",
         }
-        assert set(seen["update_thought"]) == {
-            "essence",
-            "content",
-            "priority",
-            "lifecycle_status",
-            "confidence",
+        # invalidate_thought writes through update_thought, so that spy sees a second call:
+        # the update_thought tool's own call, then the one that closes the window.
+        assert [set(call) for call in seen["update_thought"]] == [
+            {"essence", "content", "priority", "lifecycle_status", "confidence"},
+            {"valid_until"},
+        ]
+        assert not engine_owned & {key for call in seen["update_thought"] for key in call}
+        assert set(seen) == {
+            "update_thought",
+            "create_thought",
+            "create_edge",
+            "delete_thought",
+            "invalidate_thought",
+            "invalidate_edge",
         }
-        assert not engine_owned & set(seen["update_thought"])
-        assert set(seen) == {"update_thought", "create_thought", "create_edge", "delete_thought"}
-        for kwargs in seen.values():
-            assert "expected_revision" not in kwargs
+        # The invalidate calls pass only the identifier and the caller's timestamp.
+        assert seen["invalidate_thought"] == [{}]
+        assert seen["invalidate_edge"] == [{}]
+        for calls in seen.values():
+            for kwargs in calls:
+                assert "expected_revision" not in kwargs
 
     async def test_search_succeeds_on_a_provider_that_learns_its_dimension_while_embedding(
         self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch

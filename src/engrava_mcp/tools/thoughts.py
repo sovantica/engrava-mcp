@@ -1,4 +1,4 @@
-"""Thought read and write tool implementations: fetch, list, store, update, and delete."""
+"""Thought read and write tool implementations: fetch, list, store, update, invalidate, delete."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from engrava_mcp.errors import (
     _delete_thought_guard,
     _residual_write_guard,
 )
+from engrava_mcp.tools.timestamps import parse_valid_until
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -415,6 +416,64 @@ async def update_thought_impl(
             "priority": updated.priority.value,
             "lifecycle_status": updated.lifecycle_status.value,
             "confidence": updated.confidence,
+        }
+    }
+
+
+async def invalidate_thought_impl(
+    store: SqliteEngravaCore, thought_id: str, valid_until: str
+) -> dict[str, Any]:
+    """Close a thought's validity window at ``valid_until``.
+
+    Not a delete: the thought stays stored and readable, and no other record's
+    validity is changed.  A store configured to run its expiry cleanup on writes
+    may run it during this call, which can remove other expired thoughts and
+    their edges.  An earlier ``valid_until`` is overwritten.  The timestamp is checked
+    before the store is called (:func:`~engrava_mcp.tools.timestamps.parse_valid_until`),
+    and engrava receives the caller's own string, so the stored value is engrava's
+    canonical form.
+
+    engrava writes this through ``update_thought``, which commits and then runs
+    steps that can write and fail, so a failure of the store call is answered
+    from one read of the thought, as for ``update_thought``
+    (:func:`_update_thought_post_write_message`); a ``CorruptRecordError`` from
+    the call itself is answered with the damaged-record message and no read.
+    The read compares the stored ``valid_until`` with the requested instant as
+    instants, not as strings.
+
+    Args:
+        store: The store to write to.
+        thought_id: Identifier of the thought to invalidate.
+        valid_until: ISO-8601 timestamp at which the thought stops being valid.  A
+            value without an offset is read as UTC.
+
+    Returns:
+        A dict with a ``thought`` entry carrying the returned record's
+        ``thought_id``, ``valid_from`` and ``valid_until``, both in engrava's
+        canonical UTC form (``valid_from`` is ``None`` for a thought written
+        through this server).
+
+    Raises:
+        ToolError: With the timestamp check's message when ``valid_until`` is
+            malformed or has no UTC form; the store is not called.  Also, when
+            ``store.invalidate_thought`` raises an ``Exception``, with the one
+            read-back's message (a ``CorruptRecordError`` from the call gets the
+            damaged-record message and no read).  Cancellation is not converted.
+
+    """
+    requested = parse_valid_until(valid_until)
+    async with _residual_write_guard(
+        store=store,
+        tool="invalidate_thought",
+        thought_id=thought_id,
+        expected={"valid_until": requested},
+    ):
+        updated = await store.invalidate_thought(thought_id, valid_until)
+    return {
+        "thought": {
+            "thought_id": updated.thought_id,
+            "valid_from": updated.valid_from,
+            "valid_until": updated.valid_until,
         }
     }
 

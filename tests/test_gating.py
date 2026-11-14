@@ -43,6 +43,8 @@ WRITE_TOOL_NAMES = frozenset(
         "link_thoughts",
         "delete_thought",
         "delete_edge",
+        "invalidate_thought",
+        "invalidate_edge",
     }
 )
 

@@ -52,14 +52,25 @@ READ_TOOL_NAMES = frozenset(
     }
 )
 WRITE_TOOL_NAMES = frozenset(
-    {"store_thought", "update_thought", "link_thoughts", "delete_thought", "delete_edge"}
+    {
+        "store_thought",
+        "update_thought",
+        "link_thoughts",
+        "delete_thought",
+        "delete_edge",
+        "invalidate_thought",
+        "invalidate_edge",
+    }
 )
 #: The one tool that only reads but is registered with the write tools, because the
 #: read-only view has no journal check.
 JOURNAL_TOOL_NAMES = frozenset({"verify_journal"})
-#: The subset of write tools that remove data and therefore carry
-#: ``destructive_hint=True``.
-DESTRUCTIVE_TOOL_NAMES = frozenset({"delete_thought", "delete_edge"})
+#: The subset of write tools that remove or overwrite data a caller cannot restore and
+#: therefore carry ``destructive_hint=True``: the deletes, and the two that close a validity
+#: window.
+DESTRUCTIVE_TOOL_NAMES = frozenset(
+    {"delete_thought", "delete_edge", "invalidate_thought", "invalidate_edge"}
+)
 EXPECTED_TOOL_NAMES = READ_TOOL_NAMES | WRITE_TOOL_NAMES | JOURNAL_TOOL_NAMES
 
 
@@ -133,8 +144,14 @@ class TestServerEndToEnd:
         assert idempotent_by_name["link_thoughts"] is False
         assert idempotent_by_name["delete_thought"] is True
         assert idempotent_by_name["delete_edge"] is True
+        #   - invalidate_thought converges on the same bound, but a repeat refreshes
+        #     updated_at and the revision -> NOT idempotent; invalidate_edge changes
+        #     no column on a repeat and only journals it, but carries the same hint
+        assert idempotent_by_name["invalidate_thought"] is False
+        assert idempotent_by_name["invalidate_edge"] is False
 
-        # Only the delete tools remove data, so only they are destructive.
+        # The delete tools remove data and the invalidate tools overwrite a bound
+        # that cannot be restored, so only those four are destructive.
         assert all(destructive_by_name[name] is True for name in DESTRUCTIVE_TOOL_NAMES)
         assert all(
             destructive_by_name[name] is False for name in WRITE_TOOL_NAMES - DESTRUCTIVE_TOOL_NAMES

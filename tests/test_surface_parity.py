@@ -5,8 +5,8 @@ internal modules.  These tests pin the externally observable surface so the
 package keeps exposing exactly what an MCP client (and the registry listing)
 expects:
 
-* the full **14 tools / 3 resources / 3 prompts** in the default deployment;
-* write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the five write tools and the journal check disappear
+* the full **16 tools / 3 resources / 3 prompts** in the default deployment;
+* write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the seven write tools and the journal check disappear
   while the eight read tools, resources, and prompts remain);
 * runnable entry points for both the console script and ``python -m`` running;
 * **no import of an engrava private module** — only the documented public API.
@@ -89,6 +89,7 @@ EXPECTED_SERVER_ALL = frozenset(
         "_UNKNOWN_VERSION",
         "_WRITE",
         "_WRITE_DESTRUCTIVE",
+        "_WRITE_DESTRUCTIVE_REPEATED",
         "_busy_guard",
         "_check_bound",
         "_check_prompt_bound",
@@ -118,6 +119,8 @@ EXPECTED_SERVER_ALL = frozenset(
         "delete_thought_impl",
         "get_edges_impl",
         "get_thought_impl",
+        "invalidate_edge_impl",
+        "invalidate_thought_impl",
         "link_thoughts_impl",
         "list_edges_impl",
         "list_memory_impl",
@@ -137,8 +140,8 @@ EXPECTED_SERVER_ALL = frozenset(
     }
 )
 
-#: Every tool the default deployment must advertise (8 read + 5 write + the journal
-#: check = 14).
+#: Every tool the default deployment must advertise (8 read + 7 write + the journal
+#: check = 16).
 EXPECTED_READ_TOOLS = frozenset(
     {
         "get_thought",
@@ -152,7 +155,15 @@ EXPECTED_READ_TOOLS = frozenset(
     }
 )
 EXPECTED_WRITE_TOOLS = frozenset(
-    {"store_thought", "update_thought", "link_thoughts", "delete_thought", "delete_edge"}
+    {
+        "store_thought",
+        "update_thought",
+        "link_thoughts",
+        "delete_thought",
+        "delete_edge",
+        "invalidate_thought",
+        "invalidate_edge",
+    }
 )
 EXPECTED_JOURNAL_TOOLS = frozenset({"verify_journal"})
 EXPECTED_TOOLS = EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS | EXPECTED_JOURNAL_TOOLS
@@ -185,8 +196,8 @@ def _bare_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
 
 
-async def test_default_surface_is_fourteen_tools_three_resources_three_prompts() -> None:
-    """The default deployment exposes exactly 14 tools, 3 resources, 3 prompts."""
+async def test_default_surface_is_sixteen_tools_three_resources_three_prompts() -> None:
+    """The default deployment exposes exactly 16 tools, 3 resources, 3 prompts."""
     server = build_server()
     async with connect_client(server) as client:
         tools = await client.list_tools()
@@ -196,7 +207,7 @@ async def test_default_surface_is_fourteen_tools_three_resources_three_prompts()
 
     tool_names = {tool.name for tool in tools.tools}
     assert tool_names == EXPECTED_TOOLS
-    assert len(tool_names) == 14
+    assert len(tool_names) == 16
 
     static_uris = {str(resource.uri) for resource in resources.resources}
     template_uris = {str(template.uri_template) for template in templates.resource_templates}

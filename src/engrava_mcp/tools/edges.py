@@ -1,4 +1,4 @@
-"""Edge read and write tool implementations: fetch, list, link, and delete."""
+"""Edge read and write tool implementations: fetch, list, link, invalidate, and delete."""
 
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ from engrava_mcp.errors import (
     _SUPERSEDES_LINK_MESSAGE,
     _busy_guard,
     _check_bound,
+    _invalidate_edge_guard,
 )
+from engrava_mcp.tools.timestamps import parse_valid_until
 
 if TYPE_CHECKING:
     from engrava import KnowledgeSource, SqliteEngravaCore
@@ -282,6 +284,54 @@ async def link_thoughts_impl(
             "edge_type": created.edge_type.value,
             "weight": created.weight,
             "metadata": created.metadata,
+        }
+    }
+
+
+async def invalidate_edge_impl(
+    store: SqliteEngravaCore, edge_id: str, valid_until: str
+) -> dict[str, Any]:
+    """Close an edge's validity window at ``valid_until``.
+
+    Not a delete: the edge stays stored and readable.  No other record's validity
+    is changed.  An earlier ``valid_until`` is
+    overwritten.  The timestamp is checked before the store is called
+    (:func:`~engrava_mcp.tools.timestamps.parse_valid_until`), and engrava receives
+    the caller's own string.
+
+    engrava's ``invalidate_edge`` runs nothing that writes after its commit, so a
+    refusal means no change was made and the failure is answered from the exception
+    itself: ``EdgeNotFoundError`` is worded by :func:`_tool_errors`, and any other
+    ``ValueError`` by :func:`_invalidate_edge_guard`, wrapped around that one call.
+
+    Args:
+        store: The store to write to.
+        edge_id: Identifier of the edge to invalidate.
+        valid_until: ISO-8601 timestamp at which the edge stops being valid.  A
+            value without an offset is read as UTC.
+
+    Returns:
+        A dict with an ``edge`` entry carrying the returned record's ``edge_id``,
+        ``valid_from`` and ``valid_until``, both in engrava's canonical UTC form
+        (``valid_from`` is ``None`` for an edge written through this server).
+
+    Raises:
+        ToolError: With the timestamp check's message when ``valid_until`` is
+            malformed or has no UTC form; the store is not called.  Also with
+            :func:`_invalidate_edge_guard`'s message for a ``ValueError`` from the
+            store call.
+        EdgeNotFoundError: If no edge has the identifier; the caller's own
+            ``_tool_errors`` words it.
+
+    """
+    parse_valid_until(valid_until)
+    async with _invalidate_edge_guard(edge_id):
+        updated = await store.invalidate_edge(edge_id, valid_until)
+    return {
+        "edge": {
+            "edge_id": updated.edge_id,
+            "valid_from": updated.valid_from,
+            "valid_until": updated.valid_until,
         }
     }
 

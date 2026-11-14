@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 import sqlite3
 from contextlib import asynccontextmanager
@@ -14,6 +15,7 @@ from engrava import (
     CorruptRecordError,
     DerivedRecordError,
     DuplicateEdgeError,
+    EdgeNotFoundError,
     EmbeddingGenerationError,
     EmbeddingModelMismatchError,
     EmbeddingQueryPrefixMismatchError,
@@ -640,7 +642,7 @@ async def _raise_delete_thought_residual(
 
     """
     try:
-        async with _tool_errors():
+        async with _tool_errors(entity="thought"):
             raise exc  # noqa: TRY301 -- deliberate: dispatches exc through _tool_errors' own chain
     except ToolError as out:
         if out.__cause__ is exc:
@@ -698,6 +700,63 @@ async def _busy_guard(message: str) -> AsyncIterator[None]:
         if not _is_busy_error(exc):
             raise
         raise ToolError(message) from exc
+
+
+def _invalidate_edge_refused_message(edge_id: str) -> str:
+    """Build the message for an ``invalidate_edge`` the store refused with a ``ValueError``.
+
+    The caller's own timestamp was checked before the store call, so what remains is
+    an interval that would run backwards, a stored bound with no readable form, or a
+    stored edge that fails validation when it is rewritten. The server cannot tell
+    these apart without matching engrava's text, so the message names all three and
+    appends none of that text: engrava's own advice for oversized metadata points to a
+    field edges do not have.
+
+    Args:
+        edge_id: The identifier the call named.
+
+    Returns:
+        The message text.
+
+    """
+    return (
+        f"Could not invalidate edge {edge_id!r}: the store refused the change. "
+        "valid_until may be earlier than the edge's valid_from, a stored bound may "
+        "not be a readable timestamp, or the stored edge may fail validation when "
+        "rewritten (for example, metadata over the size limit). Find it with "
+        "get_edges or list_edges to check."
+    )
+
+
+@asynccontextmanager
+async def _invalidate_edge_guard(edge_id: str) -> AsyncIterator[None]:
+    """Answer a ``ValueError`` from ``store.invalidate_edge`` with one curated message.
+
+    Wraps the one store call and nothing else, so a failure in the tool's own checks is
+    never taken for a refusal by the store. engrava runs nothing that writes after the
+    edge's own commit, so the refusal means no change was made. The unknown-edge case,
+    ``EdgeNotFoundError`` (a ``ValueError`` too), is let through to
+    :func:`_tool_errors`, which words it. Every other ``ValueError``, a pydantic
+    ``ValidationError`` included, becomes :func:`_invalidate_edge_refused_message`.
+    Any other exception propagates unchanged to the tool's own ``_tool_errors``.
+
+    Args:
+        edge_id: The identifier the call named.
+
+    Yields:
+        ``None``; the caller runs the guarded store call inside the ``with``.
+
+    Raises:
+        ToolError: With :func:`_invalidate_edge_refused_message`'s text, chained from
+            the original exception.
+
+    """
+    try:
+        yield
+    except EdgeNotFoundError:
+        raise
+    except ValueError as exc:
+        raise ToolError(_invalidate_edge_refused_message(edge_id)) from exc
 
 
 class _ResidualWriteError(Exception):
@@ -894,18 +953,19 @@ async def _post_write_read_back(
     :data:`_PostWriteOutcome.MATCHES` must not claim this call made the
     change.
 
-    Reused as-is by a future write tool with the same post-commit shape
-    (``invalidate_thought``, which writes through ``update_thought``):
-    nothing here is specific to ``update_thought``'s own field names, and
-    building the final message from the returned outcome -- including any
-    per-exception-type detail for :data:`_PostWriteOutcome.MISMATCH` -- is
-    the caller's job, not this function's, for the same reason.
+    Shared by ``update_thought`` and ``invalidate_thought``, which writes
+    through ``update_thought``: nothing here is specific to either tool's own
+    field names, and building the final message from the returned outcome --
+    including any per-exception-type detail for
+    :data:`_PostWriteOutcome.MISMATCH` -- is the caller's job, not this
+    function's, for the same reason.
 
     Args:
         store: The store to read ``thought_id`` back from.
         thought_id: The id the guarded write targeted.
         expected: The field name -> value mapping the call asked to set.
-            Compared field by field against the thought read back; decides
+            Compared field by field against the thought read back (a
+            requested instant as an instant, see :func:`_holds`); decides
             only between :data:`_PostWriteOutcome.MATCHES` and
             :data:`_PostWriteOutcome.MISMATCH`.
 
@@ -926,9 +986,38 @@ async def _post_write_read_back(
     if not result.rows:
         return _PostWriteOutcome.NOT_FOUND
     stored = result.rows[0]
-    if all(stored[field] == value for field, value in expected.items()):
+    if all(_holds(stored[field], value) for field, value in expected.items()):
         return _PostWriteOutcome.MATCHES
     return _PostWriteOutcome.MISMATCH
+
+
+def _holds(stored: object, requested: object) -> bool:
+    """Say whether a stored column value is the value the call asked for.
+
+    A requested instant (a ``datetime``) is compared with the stored text as an
+    instant, in UTC, not as a string: a stored value and a requested one can name
+    the same moment in different spellings. Any other value is compared as it is.
+
+    Args:
+        stored: The column value the read-back found.
+        requested: The value the call asked to set.
+
+    Returns:
+        ``True`` when the stored value is the requested one. A stored value that is
+        not an instant, when an instant was requested, is not.
+
+    """
+    if not isinstance(requested, datetime.datetime):
+        return stored == requested
+    if not isinstance(stored, str):
+        return False
+    try:
+        parsed = datetime.datetime.fromisoformat(stored)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.UTC)
+        return parsed.astimezone(datetime.UTC) == requested
+    except (ValueError, OverflowError):
+        return False
 
 
 #: Per-exception-type detail sentence for :data:`_PostWriteOutcome.MISMATCH`,
@@ -949,19 +1038,35 @@ _MISMATCH_DETAIL_BY_TYPE: tuple[tuple[type[Exception], str], ...] = (
 )
 
 
-def _mismatch_detail(exc: Exception) -> str | None:
+#: What a ``ValueError`` from ``invalidate_thought`` can mean once the caller's own
+#: timestamp has been checked: it names every cause that remains, because the server
+#: cannot tell them apart without matching engrava's text. No raw text is appended,
+#: since engrava's own message carries recovery advice written for another surface.
+_INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL = (
+    "The store reported an error that can mean valid_until is earlier than the "
+    "thought's valid_from, that a stored bound is not a readable timestamp, or that "
+    "the stored thought fails validation when rewritten (for example, metadata over "
+    "the size limit)."
+)
+
+
+def _mismatch_detail(exc: Exception, *, tool: str = "update_thought") -> str | None:
     """Return the one-sentence report :data:`_PostWriteOutcome.MISMATCH` adds for ``exc``.
 
     Args:
         exc: The exception the guarded write raised.
+        tool: The tool whose write failed. Only ``invalidate_thought`` adds a
+            sentence for a ``ValueError`` that is not one of the types above.
 
     Returns:
         For ``InvalidTransitionError``, :func:`_invalid_transition_message`'s
         own text (the one place that rule is built, from
         ``allowed_transitions()``, never a second, hand-written copy). For a
         type :data:`_MISMATCH_DETAIL_BY_TYPE` or :class:`~pydantic.ValidationError`
-        names, their own detail sentence. Otherwise ``None`` (no detail at
-        all -- never a guess at what an unrecognised type means).
+        names, their own detail sentence. For ``invalidate_thought``, any other
+        ``ValueError`` gets :data:`_INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL`.
+        Otherwise ``None`` (no detail at all -- never a guess at what an
+        unrecognised type means).
 
     """
     if isinstance(exc, InvalidTransitionError):
@@ -974,6 +1079,8 @@ def _mismatch_detail(exc: Exception) -> str | None:
     for exc_type, detail in _MISMATCH_DETAIL_BY_TYPE:
         if isinstance(exc, exc_type):
             return detail
+    if tool == "invalidate_thought" and isinstance(exc, ValueError):
+        return _INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL
     return None
 
 
@@ -1018,9 +1125,14 @@ _WIDTH_REFUSED_SENTENCE = (
 
 
 async def _update_thought_post_write_message(
-    store: SqliteEngravaCore, thought_id: str, expected: Mapping[str, object], exc: Exception
+    store: SqliteEngravaCore,
+    thought_id: str,
+    expected: Mapping[str, object],
+    exc: Exception,
+    *,
+    tool: str = "update_thought",
 ) -> str:
-    """Build the client-facing message for an ``update_thought`` failure.
+    """Build the client-facing message for an ``update_thought`` or ``invalidate_thought`` failure.
 
     A ``CorruptRecordError`` is answered with the damaged-record message and
     no read. Any other ``Exception`` is answered from one read of the thought
@@ -1043,6 +1155,8 @@ async def _update_thought_post_write_message(
             with a ``thought_id`` adds the width sentence to the read-failed,
             values-in-place and mismatch messages. The not-found and
             damaged-read messages do not depend on it.
+        tool: ``"update_thought"`` or ``"invalidate_thought"``. It selects the
+            sentence :func:`_mismatch_detail` adds for a ``ValueError``.
 
     Returns:
         The message text, unprefixed by MCPServer's own
@@ -1079,7 +1193,7 @@ async def _update_thought_post_write_message(
             "so the call need not be repeated. The call itself still reported an "
             f"error.{width}"
         )
-    detail = _mismatch_detail(exc)
+    detail = _mismatch_detail(exc, tool=tool)
     tail = f" {detail}" if detail else ""
     return (
         f"A read just now does not show the requested values for {thought_id!r}, and "
@@ -1092,12 +1206,15 @@ async def _update_thought_post_write_message(
 async def _residual_write_guard(
     *,
     store: SqliteEngravaCore,
-    tool: Literal["store_thought", "update_thought"],
+    tool: Literal["store_thought", "update_thought", "invalidate_thought"],
     thought_id: str,
     deduplicate: bool = False,
     expected: Mapping[str, object] | None = None,
 ) -> AsyncIterator[None]:
     """Classify a ``create_thought`` failure once; answer an ``update_thought`` failure from a read.
+
+    ``invalidate_thought`` is answered exactly as ``update_thought`` is: it writes
+    through the same commit, so the same later steps can fail after its change is stored.
 
     Wraps only the ``store.create_thought`` / ``store.update_thought`` call
     itself -- not :func:`_tool_errors`'s own ``try`` block, which also covers
@@ -1170,15 +1287,16 @@ async def _residual_write_guard(
             read an ``update_thought`` failure's thought back (not made for a
             ``CorruptRecordError``).
         tool: ``"store_thought"`` forwards to :class:`_ResidualWriteError`
-            when unclassified; ``"update_thought"`` never reaches it.
+            when unclassified; ``"update_thought"`` and ``"invalidate_thought"``
+            never reach it.
         thought_id: Forwarded to :class:`_ResidualWriteError`
             (``store_thought`` only), and -- for both tools -- the id a
             read-back checks.
         deduplicate: Forwarded to :class:`_ResidualWriteError`, and -- for
             ``store_thought`` -- forwarded again to
             :func:`_store_thought_busy_message`.
-        expected: For ``update_thought`` only: the field name -> value
-            mapping the call asked to set, forwarded to
+        expected: For ``update_thought`` and ``invalidate_thought``: the field
+            name -> value mapping the call asked to set, forwarded to
             :func:`_update_thought_post_write_message`. Unused for
             ``store_thought``.
 
@@ -1190,8 +1308,8 @@ async def _residual_write_guard(
             ``sqlite3.OperationalError`` or a typed ``WriteContentionError``
             (``tool="store_thought"`` only), carrying
             :func:`_store_thought_busy_message`'s text; or, for
-            ``tool="update_thought"``, when the call raises an ``Exception``,
-            carrying :func:`_update_thought_post_write_message`'s text.
+            ``tool="update_thought"`` or ``"invalidate_thought"``, when the call
+            raises an ``Exception``, carrying :func:`_update_thought_post_write_message`'s text.
             Cancellation propagates unchanged.
         _ResidualWriteError: When ``store.create_thought`` raises anything
             else :func:`_tool_errors`'s own chain does not curate
@@ -1210,13 +1328,13 @@ async def _residual_write_guard(
         ):
             message = await _store_thought_busy_message(store, thought_id, deduplicate=deduplicate)
             raise ToolError(message) from exc
-        if tool == "update_thought":
+        if tool != "store_thought":
             message = await _update_thought_post_write_message(
-                store, thought_id, expected or {}, exc
+                store, thought_id, expected or {}, exc, tool=tool
             )
             raise ToolError(message) from exc
         try:
-            async with _tool_errors():
+            async with _tool_errors(entity="thought"):
                 raise  # re-raises exc, which is still the exception being handled here
         except ToolError as out:
             if out.__cause__ is exc:
@@ -1344,8 +1462,82 @@ def _invalid_transition_message(exc: InvalidTransitionError) -> str:
 # and the ``sqlite3.IntegrityError`` branch deliberately re-raises anything that
 # is not a recognised constraint violation so it is never silently masked. A
 # lookup table would express neither, fragmenting one mechanism into two.
+#: The kind of record a write tool changes. A tool names it to ``_tool_errors`` so a
+#: message that tells the caller to read the record back names the right reader.
+EntityKind = Literal["thought", "edge", "action"]
+
+
+#: For each kind of record, what the caller reads it back with.
+_READERS: dict[EntityKind, str] = {
+    "thought": "get_thought",
+    "edge": "get_edges or list_edges",
+    "action": "get_actions",
+}
+
+
+#: The kind of record a ``StaleDataError`` is about, by the ``entity_type`` engrava
+#: raises it with.
+_STALE_ENTITIES: dict[str, EntityKind] = {
+    "ThoughtRecord": "thought",
+    "EdgeRecord": "edge",
+    "ActionRecord": "action",
+}
+
+
+def _stale_data_message(exc: StaleDataError) -> str:
+    """Build the client-facing message for a write that lost the concurrency guard.
+
+    The wording names the kind of record from ``exc.entity_type`` and points to the
+    reader that fits it. A type this module does not know gets a neutral message,
+    never a guess. The internal ``entity_type`` string itself is not echoed.
+
+    Args:
+        exc: The caught failure.
+
+    Returns:
+        The message text.
+
+    """
+    kind = _STALE_ENTITIES.get(exc.entity_type)
+    if kind is None:
+        return (
+            f"Could not update the record {exc.entity_id!r}: it was changed (or deleted) "
+            "by another write since it was last read, so nothing was applied. Read it "
+            "again and retry the update with the current values."
+        )
+    return (
+        f"Could not update {kind} {exc.entity_id!r}: it was changed (or deleted) by "
+        "another write since it was last read, so nothing was applied. Fetch it again "
+        f"with {_READERS[kind]} and retry the update with the current values."
+    )
+
+
+def _lock_timeout_message(entity: EntityKind | None) -> str:
+    """Build the client-facing message for a write that timed out waiting for the store.
+
+    Args:
+        entity: The kind of record the tool changes, which names the reader the
+            message points to; ``None`` keeps the general wording.
+
+    Returns:
+        The message text.
+
+    """
+    reader = "get_thought or search_memory" if entity is None else _READERS[entity]
+    subject = "thought" if entity is None else entity
+    return (
+        "The memory store was held by a long-running write, and this "
+        "request timed out waiting for it. Wait a while, then retry. If "
+        "you are not sure whether the request was applied, read the "
+        f"affected {subject} back first ({reader}) "
+        "before repeating it."
+    )
+
+
 @asynccontextmanager
-async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
+async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
+    *, entity: EntityKind | None = None
+) -> AsyncIterator[None]:
     """Translate known typed failures into clean, actionable MCP errors.
 
     Wraps the body of a tool handler so that the typed exceptions raised by
@@ -1436,6 +1628,11 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
     provider's own ``ThoughtNotFoundError``, ``InvalidTransitionError``,
     ``StaleDataError`` or ``WriteLockTimeoutError`` after the thought was
     stored, for example. A test can also raise through this function directly.
+
+    Args:
+        entity: The kind of record a write tool changes. It names the reader in the
+            message for a write that timed out waiting for the store. ``None``, the
+            default, keeps the general wording.
 
     Yields:
         ``None``; the caller runs the guarded tool body inside the ``with``.
@@ -1628,22 +1825,17 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # update_thought guards its write with the thought's revision at
         # the moment it was read; a zero-row match means another writer
         # changed (or deleted) the row in between, and nothing of this update
-        # was applied. entity_type ("ThoughtRecord") is an internal class
-        # name and is deliberately not echoed — update_thought's own write
-        # raises StaleDataError, so "thought" is unambiguous without it.
+        # was applied. entity_type ("ThoughtRecord", "EdgeRecord" or
+        # "ActionRecord") is an internal class name and is deliberately not
+        # echoed: _stale_data_message turns it into the kind of record and the
+        # reader that fits it (invalidate_edge's own write raises it for an edge).
         # update_thought's own guard answers its Exception failures (other than
         # CorruptRecordError, which gets the damaged-record message) from a
         # read-back before this chain ever runs. This branch is reached by a
         # StaleDataError that arrives through store.create_thought (a provider
         # can raise any type after the thought is stored), and by a direct raise
         # through this function (a test exercising the branch in isolation).
-        msg = (
-            f"Could not update thought {exc.entity_id!r}: it was changed (or "
-            "deleted) by another write since it was last read, so nothing was "
-            "applied. Fetch it again with get_thought and retry the update "
-            "with the current values."
-        )
-        raise ToolError(msg) from exc
+        raise ToolError(_stale_data_message(exc)) from exc
     except InvalidTransitionError as exc:
         # An illegal lifecycle change on update_thought (the wire status is
         # coerced to the enum, so the state-machine guard fires) -- and,
@@ -1696,15 +1888,9 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
         # WriteContentionError, the library does not promise the timed-out call
         # left nothing behind, so the message must not say "nothing was changed"
         # and instead points the caller at reading the thought back. The bound
-        # itself is internal and is not echoed.
-        msg = (
-            "The memory store was held by a long-running write, and this "
-            "request timed out waiting for it. Wait a while, then retry. If "
-            "you are not sure whether the request was applied, read the "
-            "affected thought back first (get_thought or search_memory) "
-            "before repeating it."
-        )
-        raise ToolError(msg) from exc
+        # itself is internal and is not echoed. The tool names the kind of record
+        # it changes (entity), which decides the reader the message points to.
+        raise ToolError(_lock_timeout_message(entity)) from exc
     except ConnectionQuarantinedError as exc:
         # Terminal for this server's store: every later operation fails fast
         # with the same error, so retrying can never help. The library's reason
@@ -1838,13 +2024,22 @@ async def _tool_errors() -> AsyncIterator[None]:  # noqa: C901, PLR0912, PLR0915
             "types and ranges."
         )
         raise ToolError(msg) from exc
+    except EdgeNotFoundError as exc:
+        # invalidate_edge of an id that names no edge. A ValueError subclass, so this
+        # sits above the bare ValueError branch below.
+        msg = (
+            f"No edge has id {exc.edge_id!r}. Check the identifier, or find it with "
+            "get_edges or list_edges."
+        )
+        raise ToolError(msg) from exc
     except ValueError as exc:
         # Three of engrava's own failure modes reach this surface as a bare
         # ValueError rather than a dedicated type, so a message prefix is the
         # only discriminator available. This branch MUST stay below every
         # ValueError *subclass* branch above (UnsupportedQueryError,
         # EmbeddingQueryNotSupportedError, OutOfRangeBoundError,
-        # MalformedFindError, UnexecutableQueryError, ValidationError) —
+        # MalformedFindError, UnexecutableQueryError, EdgeNotFoundError,
+        # ValidationError) —
         # except clauses are tried in order, so if this one moved above them
         # it would catch their instances too and silently re-raise them
         # unmapped below, masking every one of those curated messages.

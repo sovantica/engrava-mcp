@@ -46,7 +46,7 @@ Eight read-only tools are exposed:
     edge metadata (``metadata_equals`` / ``metadata_in``), returning full
     edge records including their metadata.
 
-Five write tools complete the surface:
+Seven write tools complete the surface:
 
 ``store_thought``
     Create a new thought node.
@@ -58,6 +58,10 @@ Five write tools complete the surface:
     Remove a thought by identifier.
 ``delete_edge``
     Remove an edge by identifier.
+``invalidate_thought``
+    Close a thought's validity window at a given time (not a delete).
+``invalidate_edge``
+    Close an edge's validity window at a given time (not a delete).
 
 One more tool only reads but is registered with the write tools:
 
@@ -212,13 +216,20 @@ from engrava_mcp.provider import (
 )
 from engrava_mcp.redaction import PathRedactor, redacting_log_records
 from engrava_mcp.refusals import CuratedMCPServer
-from engrava_mcp.registration import _READ_ONLY, _WRITE, _WRITE_DESTRUCTIVE, register_tools
+from engrava_mcp.registration import (
+    _READ_ONLY,
+    _WRITE,
+    _WRITE_DESTRUCTIVE,
+    _WRITE_DESTRUCTIVE_REPEATED,
+    register_tools,
+)
 from engrava_mcp.resources import register_resources
 from engrava_mcp.tools.edges import (
     _metadata_filter,
     _metadata_path,
     delete_edge_impl,
     get_edges_impl,
+    invalidate_edge_impl,
     link_thoughts_impl,
     list_edges_impl,
 )
@@ -238,6 +249,7 @@ from engrava_mcp.tools.search import (
 from engrava_mcp.tools.thoughts import (
     delete_thought_impl,
     get_thought_impl,
+    invalidate_thought_impl,
     list_memory_impl,
     memory_stats_impl,
     recent_thoughts_impl,
@@ -289,6 +301,7 @@ __all__ = [
     "_UNKNOWN_VERSION",
     "_WRITE",
     "_WRITE_DESTRUCTIVE",
+    "_WRITE_DESTRUCTIVE_REPEATED",
     "CycleFilterBound",
     "EdgeDirection",
     "EmbeddingQueryNotSupportedError",
@@ -334,6 +347,8 @@ __all__ = [
     "delete_thought_impl",
     "get_edges_impl",
     "get_thought_impl",
+    "invalidate_edge_impl",
+    "invalidate_thought_impl",
     "link_thoughts_impl",
     "list_edges_impl",
     "list_memory_impl",

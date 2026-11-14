@@ -283,10 +283,11 @@ GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-sta
 
 ## The surface
 
-- **Tools (14):** `get_thought`, `search_memory`, `search_keywords`,
+- **Tools (16):** `get_thought`, `search_memory`, `search_keywords`,
   `list_memory`, `query_memory`, `memory_stats`, `get_edges`, `list_edges`
   (read); `store_thought`, `update_thought`, `link_thoughts`, `delete_thought`,
-  `delete_edge` (write, gated by `ENGRAVA_MCP_READ_ONLY`); `verify_journal`
+  `delete_edge`, `invalidate_thought`, `invalidate_edge` (write, gated by
+  `ENGRAVA_MCP_READ_ONLY`); `verify_journal`
   (reads only, but registered with the write tools: not offered in read-only mode).
 - **Resources (3):** `engrava://thought/{thought_id}`, `engrava://stats`,
   `engrava://recent`.
@@ -295,6 +296,9 @@ GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-sta
 `query_memory` accepts only MindQL `FIND` queries; raw SQL and every other
 command are rejected. It returns at most 5000 rows. A `limit` argument replaces
 the query's own `LIMIT`; without one, a `LIMIT` outside 1–5000 is refused.
+`FIND thoughts` and `FIND edges` also take the temporal predicates
+`valid_at '<ISO-8601 timestamp>'` and `valid_now`, which keep the rows whose validity
+window covers that moment; `FIND actions` refuses them. For example `FIND thoughts WHERE valid_at '2026-02-01T00:00:00Z'`.
 
 `get_edges` traverses a thought's edges by direction (`IN` / `OUT` / `BOTH`);
 with `limit`, at most that many edges, the highest-weight ones first, and
@@ -345,6 +349,22 @@ sending `null` both keep what is stored. To remove a thought's `confidence`,
 name it in `clear` (`"clear": ["confidence"]`); a value for `confidence` together
 with `clear` naming it is refused. The response carries the `confidence` the store
 holds after the write.
+
+`invalidate_thought` and `invalidate_edge` close a validity window: they set the
+`valid_until` of a thought or an edge to the `valid_until` you give, an ISO-8601
+timestamp that is required (a value without an offset is read as UTC). This is not a
+delete: the record stays stored and readable, and no other record's validity is
+changed (no cascade). A store configured to run its expiry cleanup on writes may run
+it during an `invalidate_thought` call, which can remove other expired thoughts and
+their edges. An earlier `valid_until` is overwritten, and calling again with the
+earlier value sets it back, but a window that was open (no `valid_until`) cannot be
+reopened through this server. Calling `invalidate_thought` again with the same value is not a no-op: the
+thought's `updated_at` and revision change, and a journal-enabled store appends an
+entry. Calling `invalidate_edge` again with the same value changes no stored field;
+a journal-enabled store appends an entry. The tools carry the destructive hint and
+not the idempotent one. The response carries the record's identifier, `valid_from` and
+`valid_until`, in UTC. A `valid_until` earlier than the record's `valid_from` is
+refused. Neither tool is offered in read-only mode.
 
 `link_thoughts` accepts optional edge `metadata`: JSON scalar values under keys of
 letters, digits and underscores (`A-Z`, `a-z`, `0-9`, `_`), the keys `list_edges` can

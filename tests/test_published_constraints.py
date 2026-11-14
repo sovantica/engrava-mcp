@@ -64,7 +64,15 @@ LOOKUP_ID_ARGUMENTS = [
     ("delete_edge", "edge_id"),
     ("get_thought", "thought_id"),
     ("get_edges", "thought_id"),
+    ("invalidate_thought", "thought_id"),
+    ("invalidate_edge", "edge_id"),
 ]
+
+#: The other arguments a lookup tool needs before a call can reach it.
+LOOKUP_EXTRA_ARGUMENTS = {
+    "invalidate_thought": {"valid_until": "2026-01-01T00:00:00Z"},
+    "invalidate_edge": {"valid_until": "2026-01-01T00:00:00Z"},
+}
 
 
 def _server() -> MCPServer:
@@ -299,7 +307,8 @@ class TestALookupIdentifierIsNotConstrained:
     @pytest.mark.parametrize(("tool", "name"), LOOKUP_ID_ARGUMENTS)
     async def test_a_whitespace_id_reaches_the_tool(self, tool: str, name: str) -> None:
         async with connect_client(_server()) as client:
-            assert await _server_accepts(client, tool, {name: "  "}) is True
+            arguments = {name: "  ", **LOOKUP_EXTRA_ARGUMENTS.get(tool, {})}
+            assert await _server_accepts(client, tool, arguments) is True
 
 
 class TestARefusedWriteChangesNothing:

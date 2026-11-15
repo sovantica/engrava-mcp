@@ -6,7 +6,7 @@ consumer*, not an engrava extension: it registers no hooks, manifests, or
 MindQL extension commands.  Think of it as a sibling of the command-line
 interface that speaks MCP over stdio.
 
-Eight read-only tools are exposed:
+Nine read-only tools are exposed:
 
 ``get_thought``
     Fetch a single thought by identifier.
@@ -45,8 +45,12 @@ Eight read-only tools are exposed:
     Browse stored edges filtered by edge type, knowledge source, and
     edge metadata (``metadata_equals`` / ``metadata_in``), returning full
     edge records including their metadata.
+``get_actions``
+    List the action records of a thought, one page at a time with ``limit`` and
+    ``offset``, in ``action_id`` order, which carries no meaning beyond stable
+    paging.
 
-Seven write tools complete the surface:
+Nine write tools complete the surface:
 
 ``store_thought``
     Create a new thought node.
@@ -62,6 +66,11 @@ Seven write tools complete the surface:
     Close a thought's validity window at a given time (not a delete).
 ``invalidate_edge``
     Close an edge's validity window at a given time (not a delete).
+``store_action``
+    Create an action record on an existing thought.
+``update_action``
+    Advance an action's status, its verification status, or both, along the
+    action's state machine.
 
 One more tool only reads but is registered with the write tools:
 
@@ -221,9 +230,11 @@ from engrava_mcp.registration import (
     _WRITE,
     _WRITE_DESTRUCTIVE,
     _WRITE_DESTRUCTIVE_REPEATED,
+    _WRITE_IDEMPOTENT,
     register_tools,
 )
 from engrava_mcp.resources import register_resources
+from engrava_mcp.tools.actions import get_actions_impl, store_action_impl, update_action_impl
 from engrava_mcp.tools.edges import (
     _metadata_filter,
     _metadata_path,
@@ -302,6 +313,7 @@ __all__ = [
     "_WRITE",
     "_WRITE_DESTRUCTIVE",
     "_WRITE_DESTRUCTIVE_REPEATED",
+    "_WRITE_IDEMPOTENT",
     "CycleFilterBound",
     "EdgeDirection",
     "EmbeddingQueryNotSupportedError",
@@ -345,6 +357,7 @@ __all__ = [
     "build_server",
     "delete_edge_impl",
     "delete_thought_impl",
+    "get_actions_impl",
     "get_edges_impl",
     "get_thought_impl",
     "invalidate_edge_impl",
@@ -362,7 +375,9 @@ __all__ = [
     "register_tools",
     "search_keywords_impl",
     "search_memory_impl",
+    "store_action_impl",
     "store_thought_impl",
+    "update_action_impl",
     "update_thought_impl",
     "verify_journal_impl",
 ]

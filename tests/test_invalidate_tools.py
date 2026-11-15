@@ -404,7 +404,7 @@ class TestTheTools:
 
     async def test_the_readme_lists_both_tools(self) -> None:
         readme = README.read_text(encoding="utf-8")
-        assert "- **Tools (16):**" in readme
+        assert "- **Tools (19):**" in readme
         assert "`invalidate_thought`, `invalidate_edge` (write" in readme
 
 

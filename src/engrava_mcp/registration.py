@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, Any
 
-from engrava import EdgeType, KnowledgeSource, LifecycleStatus, Priority, ThoughtType
+from engrava import (
+    ActionStatus,
+    ActionType,
+    EdgeType,
+    KnowledgeSource,
+    LifecycleStatus,
+    Priority,
+    ThoughtType,
+    VerificationStatus,
+)
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -25,6 +34,7 @@ from engrava_mcp.constants import (
     EdgeWeight,
     Essence,
     ExpiresAfterSeconds,
+    Intent,
     JsonScalar,
     PageLimit,
     PageOffset,
@@ -35,6 +45,7 @@ from engrava_mcp.constants import (
 )
 from engrava_mcp.errors import _tool_errors
 from engrava_mcp.provider import StoreProvider
+from engrava_mcp.tools.actions import get_actions_impl, store_action_impl, update_action_impl
 from engrava_mcp.tools.edges import (
     delete_edge_impl,
     get_edges_impl,
@@ -61,8 +72,8 @@ if TYPE_CHECKING:
 _READ_ONLY = ToolAnnotations(read_only_hint=True)
 
 
-#: The description of an optional ``update_thought`` argument: leaving it out and
-#: sending ``null`` mean the same.
+#: The description of an optional argument of an update tool (``update_thought``,
+#: ``update_action``): leaving it out and sending ``null`` mean the same.
 _UNCHANGED = "Omit, or send null, to leave unchanged."
 
 
@@ -75,6 +86,18 @@ _UNCHANGED = "Omit, or send null, to leave unchanged."
 #: observable effects even though the visible fields converge on the same
 #: values) — none of these is safe for a client to blindly retry.
 _WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False)
+
+
+#: Annotation for a non-destructive write that is idempotent: advancing an action
+#: (``update_action``).  It is idempotent because engrava answers an identical
+#: repeat, a call that gives each field the value the action already holds, before it
+#: writes, journals or recomputes anything: the record comes back unchanged, so a
+#: repeat leaves the same end state and no further observable effect, on every
+#: deployment.  It is not destructive: it moves a status along the action's state
+#: machine and sets a verification status, and removes nothing.
+_WRITE_IDEMPOTENT = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True
+)
 
 
 #: Annotation for a destructive but idempotent write (deleting a thought or
@@ -109,10 +132,10 @@ _WRITE_DESTRUCTIVE_REPEATED = ToolAnnotations(
 def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: bool) -> None:  # noqa: C901
     """Register the MCP tools on a server.
 
-    The eight read tools (``get_thought``, ``search_memory``,
+    The nine read tools (``get_thought``, ``search_memory``,
     ``search_keywords``, ``list_memory``, ``query_memory``,
-    ``memory_stats``, ``get_edges``, ``list_edges``) are always
-    registered.  The seven write tools, and ``verify_journal``, are registered
+    ``memory_stats``, ``get_edges``, ``list_edges``, ``get_actions``) are always
+    registered.  The nine write tools, and ``verify_journal``, are registered
     only when ``read_only`` is ``False``; in read-only mode they are never
     advertised to clients.  ``verify_journal`` only reads, but it needs the
     full store: the read-only view has no journal check.
@@ -324,6 +347,30 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 metadata_equals=metadata_equals,
                 metadata_in=metadata_in,
                 limit=limit,
+            )
+
+    @server.tool(
+        name="get_actions",
+        description=(
+            "List the actions recorded on a thought, by the thought's "
+            "identifier. Returns full action records, the thought_id, and a "
+            "count of the actions on this page. Page through them with limit and "
+            "offset. The actions are ordered by action_id, which carries no "
+            "meaning beyond keeping the pages stable while the thought's actions "
+            "do not change. A thought with no actions, and an identifier that "
+            "names no thought, both return an empty page. This is the read "
+            "companion to store_action and update_action."
+        ),
+        annotations=_READ_ONLY,
+    )
+    async def get_actions(
+        thought_id: str,
+        limit: PageLimit = DEFAULT_LIST_LIMIT,
+        offset: PageOffset = 0,
+    ) -> dict[str, Any]:
+        async with _tool_errors():
+            return await get_actions_impl(
+                provider.require_read(), thought_id, limit=limit, offset=offset
             )
 
     if read_only:
@@ -559,3 +606,74 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     async def invalidate_edge(edge_id: str, valid_until: str) -> dict[str, Any]:
         async with _tool_errors(entity="edge"):
             return await invalidate_edge_impl(provider.require(), edge_id, valid_until)
+
+    @server.tool(
+        name="store_action",
+        description=(
+            "Create an action record on an existing thought: a record of an "
+            "action the thought led to, such as a command, a tool call, a "
+            "message or a state change. Give source_thought_id, action_type and "
+            "intent, the effect the action is meant to have. status starts at "
+            "PLANNED and verification_status at PENDING unless you set them. "
+            "raw_metrics_json is kept as given and is not parsed or checked. "
+            "Without action_id the server generates one; an action_id that is "
+            "already in use is refused, as is a source_thought_id that names no "
+            "thought, and nothing is created either way. Returns every field of "
+            "the stored action. Deleting the thought deletes its actions. Move "
+            "an action on with update_action, and read a thought's actions with "
+            "get_actions."
+        ),
+        annotations=_WRITE,
+    )
+    async def store_action(
+        source_thought_id: SuppliedId,
+        action_type: ActionType,
+        intent: Intent,
+        status: ActionStatus = ActionStatus.PLANNED,
+        verification_status: VerificationStatus = VerificationStatus.PENDING,
+        *,
+        raw_metrics_json: str | None = None,
+        action_id: SuppliedId | None = None,
+    ) -> dict[str, Any]:
+        async with _tool_errors(entity="action"):
+            return await store_action_impl(
+                provider.require(),
+                source_thought_id,
+                action_type,
+                intent,
+                status=status,
+                verification_status=verification_status,
+                raw_metrics_json=raw_metrics_json,
+                action_id=action_id,
+            )
+
+    @server.tool(
+        name="update_action",
+        description=(
+            "Change an action's status, its verification_status, or both, by "
+            "the action's identifier. Give at least one; omit the other, or "
+            "send null, to leave it unchanged. status follows a state machine: "
+            "PLANNED goes to EXECUTING or BLOCKED, EXECUTING goes to CONFIRMED "
+            "or FAILED, BLOCKED goes back to PLANNED, and CONFIRMED and FAILED "
+            "are final. A status change that machine does not allow is refused. "
+            "verification_status may be set to any of its values in any status. "
+            "Giving the value an action already holds changes nothing, and the "
+            "record comes back as it was. Returns every field of the action as "
+            "stored. Find an action's identifier with get_actions."
+        ),
+        annotations=_WRITE_IDEMPOTENT,
+    )
+    async def update_action(
+        action_id: str,
+        status: Annotated[ActionStatus | None, Field(description=_UNCHANGED)] = None,
+        verification_status: Annotated[
+            VerificationStatus | None, Field(description=_UNCHANGED)
+        ] = None,
+    ) -> dict[str, Any]:
+        async with _tool_errors(entity="action"):
+            return await update_action_impl(
+                provider.require(),
+                action_id,
+                status=status,
+                verification_status=verification_status,
+            )

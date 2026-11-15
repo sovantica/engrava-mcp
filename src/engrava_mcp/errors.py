@@ -10,6 +10,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Literal, NoReturn
 
 from engrava import (
+    ActionNotFoundError,
     ActionStatus,
     ConnectionQuarantinedError,
     CorruptRecordError,
@@ -295,6 +296,13 @@ def _check_prompt_bound(name: str, value: int, *, minimum: int, maximum: int | N
 #: constraint without depending on message text; see that branch for why the
 #: text is also checked as a fallback.
 _SQLITE_CONSTRAINT_PRIMARYKEY = 1555
+
+
+#: ``sqlite3.IntegrityError.sqlite_errorcode`` value for a FOREIGN KEY
+#: violation (``SQLITE_CONSTRAINT_FOREIGNKEY``).  :func:`_store_action_guard`
+#: reads it to tell an action whose ``source_thought_id`` names no thought from
+#: any other constraint failure, without depending on message text.
+_SQLITE_CONSTRAINT_FOREIGNKEY = 787
 
 
 #: SQLite result codes that report database contention: ``SQLITE_BUSY`` (5)
@@ -757,6 +765,88 @@ async def _invalidate_edge_guard(edge_id: str) -> AsyncIterator[None]:
         raise
     except ValueError as exc:
         raise ToolError(_invalidate_edge_refused_message(edge_id)) from exc
+
+
+#: Client-facing message for a busy ``sqlite3.OperationalError`` from
+#: ``store.create_action`` (``store_action``).  ``create_action`` is one write unit
+#: begun ``BEGIN IMMEDIATE``, with the action's insert and, for a terminal status,
+#: the recompute of its thought's outcome score inside it, then one commit, and
+#: nothing written after it.  A busy error therefore always means nothing was
+#: written, and retrying the whole call is safe.
+_STORE_ACTION_BUSY_MESSAGE = (
+    "SQLite reported database contention. Nothing was written, and retrying is safe."
+)
+
+
+def _action_id_collision_message(action_id: str) -> str:
+    """Build the message for a supplied ``action_id`` that an action already holds.
+
+    Args:
+        action_id: The identifier the call supplied.
+
+    Returns:
+        The message text.
+
+    """
+    return (
+        f"An action with id {action_id!r} already exists. Use a different action_id, "
+        "or omit it to have one generated automatically. Nothing was created."
+    )
+
+
+def _source_thought_missing_message(source_thought_id: str) -> str:
+    """Build the message for a ``source_thought_id`` that names no thought.
+
+    Args:
+        source_thought_id: The identifier the call named.
+
+    Returns:
+        The message text.
+
+    """
+    return (
+        f"No thought exists with id {source_thought_id!r} (source_thought_id), so no "
+        "action was created. Check the identifier, or use search_memory or "
+        "list_memory to find the thought."
+    )
+
+
+@asynccontextmanager
+async def _store_action_guard(action_id: str, source_thought_id: str) -> AsyncIterator[None]:
+    """Answer the two store-level refusals of ``store.create_action`` with curated messages.
+
+    engrava does not check either condition itself: the ``action`` table's PRIMARY KEY
+    refuses a supplied ``action_id`` that exists, and its FOREIGN KEY refuses a
+    ``source_thought_id`` that names no thought, each as a ``sqlite3.IntegrityError``.
+    They are told apart by ``sqlite_errorcode``, never by text, and not by
+    :func:`_tool_errors`' generic ``sqlite3.IntegrityError`` branch, which would word
+    a primary-key collision as an edge's. The guard wraps the one store call and
+    nothing else. The insert is one write unit, so either refusal means nothing was
+    created. Any other exception, an ``IntegrityError`` with another code included,
+    propagates unchanged.
+
+    Args:
+        action_id: The identifier the call is storing the action under.
+        source_thought_id: The identifier of the thought the call names.
+
+    Yields:
+        ``None``; the caller runs the guarded store call inside the ``with``.
+
+    Raises:
+        ToolError: With :func:`_action_id_collision_message`'s text for a PRIMARY KEY
+            violation, or :func:`_source_thought_missing_message`'s for a FOREIGN KEY
+            violation, chained from the original exception.
+
+    """
+    try:
+        yield
+    except sqlite3.IntegrityError as exc:
+        errorcode = getattr(exc, "sqlite_errorcode", None)
+        if errorcode == _SQLITE_CONSTRAINT_PRIMARYKEY:
+            raise ToolError(_action_id_collision_message(action_id)) from exc
+        if errorcode == _SQLITE_CONSTRAINT_FOREIGNKEY:
+            raise ToolError(_source_thought_missing_message(source_thought_id)) from exc
+        raise
 
 
 class _ResidualWriteError(Exception):
@@ -1601,17 +1691,17 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
     reached from :func:`_residual_write_guard` before classification through
     this chain would even begin. Cancellation is not an ``Exception`` and
     propagates. A busy ``sqlite3.OperationalError`` from
-    ``store.create_thought``, ``store.create_edge``, ``store.delete_thought``
-    or ``store.delete_edge`` never reaches this chain either: each is
-    answered by a narrow guard around that one call
+    ``store.create_thought``, ``store.create_edge``, ``store.create_action``,
+    ``store.delete_thought`` or ``store.delete_edge`` never reaches this chain
+    either: each is answered by a narrow guard around that one call
     (:func:`_residual_write_guard` for ``create_thought``, which also
     answers a typed ``WriteContentionError`` the same way; :func:`_busy_guard`,
-    shared, for ``create_edge`` and ``delete_edge``; :func:`_delete_thought_guard`
-    for ``delete_thought``, which also answers a non-busy
+    shared, for ``create_edge``, ``create_action`` and ``delete_edge``;
+    :func:`_delete_thought_guard` for ``delete_thought``, which also answers a non-busy
     ``sqlite3.IntegrityError`` -- a database constraint or an installed
     trigger vetoing the delete -- and any other unrecognised failure)
     before classification would begin, because ``create_thought``'s commit
-    is followed by steps that can still write, while the other three's
+    is followed by steps that can still write, while the other four's
     commits are not, and a chain-level branch here could only give all of
     them the same answer. ``delete_thought`` is the one exception: a typed
     error this chain curates from ``store.delete_thought`` (for example
@@ -1821,6 +1911,18 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
             "identifier, or use search_memory or list_memory to find it."
         )
         raise ToolError(msg) from exc
+    except ActionNotFoundError as exc:
+        # update_action of an id that names no action. Not a ValueError, unlike
+        # EdgeNotFoundError, so its place in this chain does not matter. Only the
+        # action tools word it: a configured thought hook can raise it too, and for
+        # every other tool it propagates as it did before this branch existed.
+        if entity != "action":
+            raise
+        msg = (
+            f"No action has the action_id {exc.action_id!r}. Find a thought's actions "
+            "with get_actions."
+        )
+        raise ToolError(msg) from exc
     except StaleDataError as exc:
         # update_thought guards its write with the thought's revision at
         # the moment it was read; a zero-row match means another writer
@@ -1838,8 +1940,8 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
         raise ToolError(_stale_data_message(exc)) from exc
     except InvalidTransitionError as exc:
         # An illegal lifecycle change on update_thought (the wire status is
-        # coerced to the enum, so the state-machine guard fires) -- and,
-        # once a tool exposes one, an illegal action-status change too:
+        # coerced to the enum, so the state-machine guard fires) -- and an
+        # illegal action-status change on update_action:
         # entity_type tells _invalid_transition_message which enum's own
         # allowed_transitions() to consult. The raw message names the
         # internal status type; the curated one names the move in plain
@@ -1850,8 +1952,9 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
         # sentence for this type is this same rule (_mismatch_detail). This
         # branch is reached by an InvalidTransitionError that arrives through
         # store.create_thought (a provider can raise any type after the thought
-        # is stored), and by a direct raise through this function. No tool
-        # exposes an action-status transition.
+        # is stored), by update_action (engrava refuses the move before any write
+        # and runs nothing after its commit, so no read-back is needed), and by a
+        # direct raise through this function.
         raise ToolError(_invalid_transition_message(exc)) from exc
     except WriteContentionError as exc:
         # Another connection or process holds the database's write lock past
@@ -1868,8 +1971,8 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
         # auto-embedding can pass a provider's own WriteContentionError through
         # unchanged (require_embedding converts only an ordinary failure of the
         # guarded embedding call; a CorruptRecordError and a model_name failure
-        # are not converted). The other write
-        # tools (link_thoughts, delete_edge, delete_thought) can reach it. The
+        # are not converted). The other write tools (link_thoughts, store_action,
+        # update_action, delete_edge, delete_thought) can reach it. The
         # branch is also required by the sweep in test_errors.py, which wants
         # every public engrava exception type mapped, independent of what
         # currently reaches it.
@@ -2114,6 +2217,11 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
         # in the text is the fallback — "edge.edge_id" names only the single-
         # column PRIMARY KEY, never the three-column UNIQUE constraint.
         text = str(exc)
+        if entity == "action":
+            # The wording below is about edges. store_action's own guard has already
+            # worded the two refusals an action can meet; any other integrity error
+            # reaches the caller unchanged.
+            raise
         if "UNIQUE" not in text:
             raise
         errorcode = getattr(exc, "sqlite_errorcode", None)

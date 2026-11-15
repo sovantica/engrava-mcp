@@ -5,9 +5,9 @@ internal modules.  These tests pin the externally observable surface so the
 package keeps exposing exactly what an MCP client (and the registry listing)
 expects:
 
-* the full **16 tools / 3 resources / 3 prompts** in the default deployment;
-* write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the seven write tools and the journal check disappear
-  while the eight read tools, resources, and prompts remain);
+* the full **19 tools / 3 resources / 3 prompts** in the default deployment;
+* write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the nine write tools and the journal check disappear
+  while the nine read tools, resources, and prompts remain);
 * runnable entry points for both the console script and ``python -m`` running;
 * **no import of an engrava private module** — only the documented public API.
 """
@@ -90,6 +90,7 @@ EXPECTED_SERVER_ALL = frozenset(
         "_WRITE",
         "_WRITE_DESTRUCTIVE",
         "_WRITE_DESTRUCTIVE_REPEATED",
+        "_WRITE_IDEMPOTENT",
         "_busy_guard",
         "_check_bound",
         "_check_prompt_bound",
@@ -117,6 +118,7 @@ EXPECTED_SERVER_ALL = frozenset(
         "build_server",
         "delete_edge_impl",
         "delete_thought_impl",
+        "get_actions_impl",
         "get_edges_impl",
         "get_thought_impl",
         "invalidate_edge_impl",
@@ -134,14 +136,16 @@ EXPECTED_SERVER_ALL = frozenset(
         "register_tools",
         "search_keywords_impl",
         "search_memory_impl",
+        "store_action_impl",
         "store_thought_impl",
+        "update_action_impl",
         "update_thought_impl",
         "verify_journal_impl",
     }
 )
 
-#: Every tool the default deployment must advertise (8 read + 7 write + the journal
-#: check = 16).
+#: Every tool the default deployment must advertise (9 read + 9 write + the journal
+#: check = 19).
 EXPECTED_READ_TOOLS = frozenset(
     {
         "get_thought",
@@ -152,6 +156,7 @@ EXPECTED_READ_TOOLS = frozenset(
         "memory_stats",
         "get_edges",
         "list_edges",
+        "get_actions",
     }
 )
 EXPECTED_WRITE_TOOLS = frozenset(
@@ -163,6 +168,8 @@ EXPECTED_WRITE_TOOLS = frozenset(
         "delete_edge",
         "invalidate_thought",
         "invalidate_edge",
+        "store_action",
+        "update_action",
     }
 )
 EXPECTED_JOURNAL_TOOLS = frozenset({"verify_journal"})
@@ -196,8 +203,8 @@ def _bare_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
 
 
-async def test_default_surface_is_sixteen_tools_three_resources_three_prompts() -> None:
-    """The default deployment exposes exactly 16 tools, 3 resources, 3 prompts."""
+async def test_default_surface_is_nineteen_tools_three_resources_three_prompts() -> None:
+    """The default deployment exposes exactly 19 tools, 3 resources, 3 prompts."""
     server = build_server()
     async with connect_client(server) as client:
         tools = await client.list_tools()
@@ -207,7 +214,7 @@ async def test_default_surface_is_sixteen_tools_three_resources_three_prompts() 
 
     tool_names = {tool.name for tool in tools.tools}
     assert tool_names == EXPECTED_TOOLS
-    assert len(tool_names) == 16
+    assert len(tool_names) == 19
 
     static_uris = {str(resource.uri) for resource in resources.resources}
     template_uris = {str(template.uri_template) for template in templates.resource_templates}
@@ -237,8 +244,8 @@ async def test_read_only_gating_hides_only_write_tools(
 
     read_tool_names = {tool.name for tool in tools.tools}
     assert read_tool_names == EXPECTED_READ_TOOLS
-    # The edge-read tools are reads, so gating never hides them.
-    assert {"get_edges", "list_edges"} <= read_tool_names
+    # The edge-read and action-read tools are reads, so gating never hides them.
+    assert {"get_edges", "list_edges", "get_actions"} <= read_tool_names
     # Resources and prompts are reads by definition, so gating never hides them.
     static_uris = {str(resource.uri) for resource in resources.resources}
     template_uris = {str(template.uri_template) for template in templates.resource_templates}

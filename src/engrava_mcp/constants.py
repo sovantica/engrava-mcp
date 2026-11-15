@@ -227,6 +227,10 @@ Content = Annotated[str, Field(min_length=1)]
 Source = Annotated[str, Field(min_length=1)]
 
 
+#: An action's ``intent``: at least one character, as engrava requires.
+Intent = Annotated[str, Field(min_length=1)]
+
+
 #: A ``confidence`` estimate: a JSON number from 0.0 to 1.0, as engrava
 #: requires.  A boolean or a string is refused.  Optional on the tools that take
 #: it, so it is used as ``Confidence | None``.

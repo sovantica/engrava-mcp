@@ -32,6 +32,7 @@ READ_TOOL_NAMES = frozenset(
         "memory_stats",
         "get_edges",
         "list_edges",
+        "get_actions",
     }
 )
 
@@ -45,6 +46,8 @@ WRITE_TOOL_NAMES = frozenset(
         "delete_edge",
         "invalidate_thought",
         "invalidate_edge",
+        "store_action",
+        "update_action",
     }
 )
 

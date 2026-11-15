@@ -99,6 +99,13 @@ EXPECTED_ARGUMENTS = frozenset(
         ("list_edges", "metadata_equals"),
         ("list_edges", "metadata_in"),
         ("get_edges", "direction"),
+        ("get_actions", "limit"),
+        ("get_actions", "offset"),
+        ("store_action", "action_type"),
+        ("store_action", "intent"),
+        ("store_action", "source_thought_id"),
+        ("update_action", "status"),
+        ("update_action", "verification_status"),
     }
 )
 
@@ -121,7 +128,9 @@ def _text(result: CallToolResult) -> str:
 
 
 #: The tools registered only in read-write mode.
-WRITE_TOOLS = frozenset({"store_thought", "update_thought", "link_thoughts"})
+WRITE_TOOLS = frozenset(
+    {"store_thought", "update_thought", "link_thoughts", "store_action", "update_action"}
+)
 
 #: Rule classes only the write tools' schemas have.
 WRITE_ONLY_RULES = frozenset(

@@ -49,6 +49,7 @@ READ_TOOL_NAMES = frozenset(
         "memory_stats",
         "get_edges",
         "list_edges",
+        "get_actions",
     }
 )
 WRITE_TOOL_NAMES = frozenset(
@@ -60,6 +61,8 @@ WRITE_TOOL_NAMES = frozenset(
         "delete_edge",
         "invalidate_thought",
         "invalidate_edge",
+        "store_action",
+        "update_action",
     }
 )
 #: The one tool that only reads but is registered with the write tools, because the
@@ -149,6 +152,11 @@ class TestServerEndToEnd:
         #     no column on a repeat and only journals it, but carries the same hint
         assert idempotent_by_name["invalidate_thought"] is False
         assert idempotent_by_name["invalidate_edge"] is False
+        #   - store_action creates a fresh record each call, or is refused for a taken
+        #     action_id -> NOT idempotent; an identical repeat of update_action is
+        #     answered by engrava before it writes anything -> idempotent
+        assert idempotent_by_name["store_action"] is False
+        assert idempotent_by_name["update_action"] is True
 
         # The delete tools remove data and the invalidate tools overwrite a bound
         # that cannot be restored, so only those four are destructive.

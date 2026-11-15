@@ -3829,7 +3829,6 @@ class TestToolErrorsChainsEveryMappingBranch:
 #: its domain exceptions, so it is where a newly added one appears.
 _OUT_OF_SCOPE: dict[str, str] = {
     "EngravaError": ("abstract base; engrava raises a concrete subclass, never this type itself"),
-    "ActionNotFoundError": "no MCP tool touches the Action domain",
     "ReadOnlyViolationError": (
         "read-only mode is enforced by not registering write tools and by "
         "serving reads from engrava's ReadOnlyEngrava over a mode=ro connection; "
@@ -3890,12 +3889,13 @@ _OUT_OF_SCOPE: dict[str, str] = {
         "forwards only essence, content, priority, lifecycle_status and "
         "confidence, none of which is engine-owned, and invalidate_thought and "
         "invalidate_edge forward only valid_until, which is not engine-owned either; "
-        "no other tool updates an edge"
+        "no other tool updates an edge, and update_action forwards only status and "
+        "verification_status to an update that makes no such check"
     ),
     "InvalidRevisionTokenError": (
         "raised for an expected_revision token that cannot belong to the call; "
-        "no tool accepts or forwards a revision token, invalidate_thought and "
-        "invalidate_edge included"
+        "no tool accepts or forwards a revision token, invalidate_thought, "
+        "invalidate_edge and update_action included"
     ),
     "ReadOnlyOpenError": (
         "startup only, reported by the startup summary: raised by engrava's "
@@ -4547,6 +4547,7 @@ class TestExcusedTypesAreUnreachable:
             [
                 "delete_edge",
                 "delete_thought",
+                "get_actions",
                 "get_edges",
                 "get_thought",
                 "invalidate_edge",
@@ -4558,7 +4559,9 @@ class TestExcusedTypesAreUnreachable:
                 "query_memory",
                 "search_keywords",
                 "search_memory",
+                "store_action",
                 "store_thought",
+                "update_action",
                 "update_thought",
                 "verify_journal",
             ]
@@ -4594,6 +4597,8 @@ class TestExcusedTypesAreUnreachable:
             "create_edge",
             "invalidate_thought",
             "invalidate_edge",
+            "create_action",
+            "update_action",
         ):
             _spy(name)
 
@@ -4632,6 +4637,25 @@ class TestExcusedTypesAreUnreachable:
                 "invalidate_thought",
                 {"thought_id": "thought-alpha", "valid_until": "2026-06-01T00:00:00Z"},
             )
+            await client.call_tool(
+                "store_action",
+                {
+                    "source_thought_id": "thought-alpha",
+                    "action_type": "TOOL_CALL",
+                    "intent": "Grind the beans",
+                    "action_id": "census-action",
+                },
+            )
+            await client.call_tool(
+                "update_action",
+                {
+                    "action_id": "census-action",
+                    "status": "EXECUTING",
+                    "verification_status": "PARTIAL",
+                    "expected_revision": "r1",
+                    "action_outcome_score": 1.0,
+                },
+            )
             await client.call_tool("delete_thought", {"thought_id": "thought-beta"})
 
         engine_owned = {
@@ -4654,10 +4678,16 @@ class TestExcusedTypesAreUnreachable:
             "delete_thought",
             "invalidate_thought",
             "invalidate_edge",
+            "create_action",
+            "update_action",
         }
         # The invalidate calls pass only the identifier and the caller's timestamp.
         assert seen["invalidate_thought"] == [{}]
         assert seen["invalidate_edge"] == [{}]
+        # create_action takes the record alone; update_action takes the two fields it
+        # advances, as keywords, and nothing the engine owns.
+        assert seen["create_action"] == [{}]
+        assert seen["update_action"] == [{"status": "EXECUTING", "verification_status": "PARTIAL"}]
         for calls in seen.values():
             for kwargs in calls:
                 assert "expected_revision" not in kwargs

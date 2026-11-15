@@ -7,20 +7,20 @@ deliberately separate:
 
 * **The view fits the protocol.**  ``TestTheViewSatisfiesTheReadSurface`` pins that
   :class:`~engrava.ReadOnlyEngrava` satisfies the protocol and accepts every parameter
-  the protocol names for each of its nine methods, derived from the protocol rather than
+  the protocol names for each of its ten methods, derived from the protocol rather than
   listed by hand, so a method or keyword added to the protocol and missing from the view
   fails here.
-* **Correctness.**  ``TestReadsThroughAReadOnlyOpen`` runs all eight tool-level entry
-  points (nine store calls, since ``memory_stats`` makes two) against a database opened
+* **Correctness.**  ``TestReadsThroughAReadOnlyOpen`` runs all nine tool-level entry
+  points (ten store calls, since ``memory_stats`` makes two) against a database opened
   by :func:`engrava.open_read_only`, the way the server opens it.
 * **No read stages a write.**  ``TestAccessTrackingIsSuppressed`` answers this against a
   store built with ``access_tracking_enabled=True`` behind the view, reading the counter
   back with raw SQL so no store method's own read can confound the measurement.
 
-  Only two of the nine methods actually buffer an access, ``get_thought`` and
+  Only two of the ten methods actually buffer an access, ``get_thought`` and
   ``search_hybrid``, verified by reading
   :meth:`~engrava.SqliteEngravaCore._buffer_accesses`'s call sites in the installed
-  library rather than assumed; the other seven never call it.  Each of those two gets
+  library rather than assumed; the other eight never call it.  Each of those two gets
   its own view/raw-store pair here, with the raw-store case as the positive control that
   proves the counter *would* have moved.
 """
@@ -33,6 +33,9 @@ from typing import TYPE_CHECKING
 import aiosqlite
 import pytest
 from engrava import (
+    ActionRecord,
+    ActionStatus,
+    ActionType,
     CoreThoughtRecord,
     EdgeRecord,
     EdgeType,
@@ -42,6 +45,7 @@ from engrava import (
     ReadOnlyEngrava,
     SqliteEngravaCore,
     ThoughtType,
+    VerificationStatus,
     open_read_only,
     open_store,
     parse,
@@ -49,6 +53,7 @@ from engrava import (
 
 from engrava_mcp.read_only import ReadOnlyMcpStore
 from engrava_mcp.server import (
+    get_actions_impl,
     get_edges_impl,
     get_thought_impl,
     list_edges_impl,
@@ -130,6 +135,16 @@ async def _seed(store: SqliteEngravaCore) -> None:
             metadata={"topic": "drinks"},
         )
     )
+    await store.create_action(
+        ActionRecord(
+            action_id="ro-a1",
+            source_thought_id="ro-alpha",
+            action_type=ActionType.MESSAGE,
+            intent="Tell the user",
+            status=ActionStatus.PLANNED,
+            verification_status=VerificationStatus.PENDING,
+        )
+    )
 
 
 @pytest.fixture
@@ -150,7 +165,7 @@ async def view(tmp_path: Path) -> AsyncIterator[ReadOnlyEngrava]:
         yield reader
 
 
-#: The nine store calls the read tools make, which is every method
+#: The ten store calls the read tools make, which is every method
 #: :class:`~engrava_mcp.read_only.ReadOnlyMcpStore` declares.
 _PROTOCOL_METHODS = sorted(
     name for name, member in vars(ReadOnlyMcpStore).items() if inspect.iscoroutinefunction(member)
@@ -160,10 +175,10 @@ _PROTOCOL_METHODS = sorted(
 class TestTheViewSatisfiesTheReadSurface:
     """engrava's read-only view fits the protocol this server's read tools are typed against."""
 
-    def test_the_protocol_still_names_nine_methods(self) -> None:
+    def test_the_protocol_still_names_ten_methods(self) -> None:
         # Pins the derivation below: if the protocol grew or shrank, the parametrised
         # tests iterate the changed set, and this count says it happened on purpose.
-        assert len(_PROTOCOL_METHODS) == 9
+        assert len(_PROTOCOL_METHODS) == 10
 
     async def test_the_view_is_an_instance_of_the_protocol(self, view: ReadOnlyEngrava) -> None:
         assert isinstance(view, ReadOnlyMcpStore)
@@ -217,12 +232,14 @@ class TestTheViewSatisfiesTheReadSurface:
         )
         found = await view.execute_mindql(parse("FIND thoughts LIMIT 5"), extensions=None)
         assert len(found.rows) == 2
+        actions = await view.get_actions("ro-alpha")
+        assert [action.action_id for action in actions] == ["ro-a1"]
 
 
 class TestReadsThroughAReadOnlyOpen:
     """Every read tool returns the seeded data through the view a read-only open yields.
 
-    Covers all eight tool-level entry points, nine store calls since ``memory_stats``
+    Covers all nine tool-level entry points, ten store calls since ``memory_stats``
     makes two (``count_thoughts`` and ``metrics``), against a database opened by
     :func:`engrava.open_read_only`.
     """
@@ -249,6 +266,13 @@ class TestReadsThroughAReadOnlyOpen:
         result = await get_edges_impl(view, "ro-alpha", direction="OUT")
         assert result["count"] == 1
         assert result["edges"][0]["edge_id"] == "ro-e1"
+
+    async def test_get_actions(self, view: ReadOnlyEngrava) -> None:
+        result = await get_actions_impl(view, "ro-alpha")
+        assert result["count"] == 1
+        assert result["actions"][0]["action_id"] == "ro-a1"
+        empty = await get_actions_impl(view, "ro-beta")
+        assert empty["actions"] == []
 
     async def test_list_edges(self, view: ReadOnlyEngrava) -> None:
         result = await list_edges_impl(view)
@@ -374,3 +398,36 @@ class TestAccessTrackingIsSuppressed:
             assert result["results"], "the search must actually hit the seeded thought"
         await backend.flush_access_buffer()
         assert await _access_count(connection, "tracked-1") == 3
+
+    @pytest.mark.parametrize("through_the_view", [True, False], ids=["view", "raw-store"])
+    async def test_get_actions_buffers_no_access_on_either_store(
+        self,
+        tracked: tuple[aiosqlite.Connection, SqliteEngravaCore],
+        *,
+        through_the_view: bool,
+    ) -> None:
+        # get_actions never calls _buffer_accesses, so the counter stays at zero even on
+        # the raw store: the read surface needs no suppression for it.  The control is
+        # that the same raw store does raise the counter for get_thought.
+        connection, backend = tracked
+        await backend.create_action(
+            ActionRecord(
+                action_id="tracked-a1",
+                source_thought_id="tracked-1",
+                action_type=ActionType.TOOL_CALL,
+                intent="Pour",
+                status=ActionStatus.PLANNED,
+                verification_status=VerificationStatus.PENDING,
+            )
+        )
+        store: ReadOnlyEngrava | SqliteEngravaCore = (
+            ReadOnlyEngrava(backend) if through_the_view else backend
+        )
+        for _ in range(3):
+            result = await get_actions_impl(store, "tracked-1")
+            assert result["count"] == 1
+        await backend.flush_access_buffer()
+        assert await _access_count(connection, "tracked-1") == 0
+        await get_thought_impl(backend, "tracked-1")
+        await backend.flush_access_buffer()
+        assert await _access_count(connection, "tracked-1") == 1

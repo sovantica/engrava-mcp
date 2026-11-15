@@ -283,10 +283,11 @@ GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-sta
 
 ## The surface
 
-- **Tools (16):** `get_thought`, `search_memory`, `search_keywords`,
-  `list_memory`, `query_memory`, `memory_stats`, `get_edges`, `list_edges`
-  (read); `store_thought`, `update_thought`, `link_thoughts`, `delete_thought`,
-  `delete_edge`, `invalidate_thought`, `invalidate_edge` (write, gated by
+- **Tools (19):** `get_thought`, `search_memory`, `search_keywords`,
+  `list_memory`, `query_memory`, `memory_stats`, `get_edges`, `list_edges`,
+  `get_actions` (read); `store_thought`, `update_thought`, `link_thoughts`,
+  `delete_thought`, `delete_edge`, `store_action`, `update_action`,
+  `invalidate_thought`, `invalidate_edge` (write, gated by
   `ENGRAVA_MCP_READ_ONLY`); `verify_journal`
   (reads only, but registered with the write tools: not offered in read-only mode).
 - **Resources (3):** `engrava://thought/{thought_id}`, `engrava://stats`,
@@ -365,6 +366,27 @@ a journal-enabled store appends an entry. The tools carry the destructive hint a
 not the idempotent one. The response carries the record's identifier, `valid_from` and
 `valid_until`, in UTC. A `valid_until` earlier than the record's `valid_from` is
 refused. Neither tool is offered in read-only mode.
+
+`store_action`, `get_actions` and `update_action` keep action records on a thought: a
+record of an action the thought led to, such as a command, a tool call, a message or a
+state change. `store_action` takes `source_thought_id`, `action_type` (`CLI_OUTPUT`,
+`TOOL_CALL`, `MESSAGE` or `STATE_UPDATE`) and `intent`, and optionally `status` (default
+`PLANNED`), `verification_status` (default `PENDING`), `raw_metrics_json` (kept as given,
+not parsed or checked) and `action_id` (a UUID4 is generated when it is omitted). It
+returns every field of the stored record. A `source_thought_id` that names no thought and
+an `action_id` that is already in use are refused, and nothing is created either way.
+`get_actions` lists a thought's actions, `limit` and `offset` at a time (`limit` defaults
+to 50), ordered by `action_id`, which says nothing about when an action was created and
+only keeps pages stable while the thought's actions do not change. A thought with no
+actions, and an identifier that names no thought, both give an empty page. `get_actions`
+is also offered in read-only mode. `update_action` changes `status`, `verification_status`
+or both: give at least one, and omit the other, or send `null`, to leave it unchanged.
+`status` follows a state machine: `PLANNED` goes to `EXECUTING` or `BLOCKED`, `EXECUTING`
+goes to `CONFIRMED` or `FAILED`, `BLOCKED` goes back to `PLANNED`, and `CONFIRMED` and
+`FAILED` are final. Any other change is refused. `verification_status` can be set to any
+of its values in any status. Giving an action the values it already holds changes nothing,
+so `update_action` carries the idempotent hint. `delete_thought` deletes a thought's
+actions with it. `store_action` and `update_action` are not offered in read-only mode.
 
 `link_thoughts` accepts optional edge `metadata`: JSON scalar values under keys of
 letters, digits and underscores (`A-Z`, `a-z`, `0-9`, `_`), the keys `list_edges` can

@@ -24,7 +24,18 @@ import random
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from engrava import EdgeRecord, EdgeType, LifecycleStatus, Priority, ThoughtRecord, ThoughtType
+from engrava import (
+    ActionRecord,
+    ActionStatus,
+    ActionType,
+    EdgeRecord,
+    EdgeType,
+    LifecycleStatus,
+    Priority,
+    ThoughtRecord,
+    ThoughtType,
+    VerificationStatus,
+)
 from jsonschema import Draft202012Validator
 from mcp.server.mcpserver import MCPServer
 from pydantic import TypeAdapter, ValidationError
@@ -54,6 +65,8 @@ SUPPLIED_ID_ARGUMENTS = [
     ("link_thoughts", "edge_id"),
     ("link_thoughts", "from_thought_id"),
     ("link_thoughts", "to_thought_id"),
+    ("store_action", "action_id"),
+    ("store_action", "source_thought_id"),
 ]
 
 #: Identifier arguments that only look a record up.  engrava does not refuse one,
@@ -66,12 +79,15 @@ LOOKUP_ID_ARGUMENTS = [
     ("get_edges", "thought_id"),
     ("invalidate_thought", "thought_id"),
     ("invalidate_edge", "edge_id"),
+    ("get_actions", "thought_id"),
+    ("update_action", "action_id"),
 ]
 
 #: The other arguments a lookup tool needs before a call can reach it.
 LOOKUP_EXTRA_ARGUMENTS = {
     "invalidate_thought": {"valid_until": "2026-01-01T00:00:00Z"},
     "invalidate_edge": {"valid_until": "2026-01-01T00:00:00Z"},
+    "update_action": {"status": "EXECUTING"},
 }
 
 
@@ -117,6 +133,23 @@ def _edge_accepts(**fields: Any) -> bool:  # noqa: ANN401 -- the model takes any
     return True
 
 
+def _action_accepts(**fields: Any) -> bool:  # noqa: ANN401 -- the model takes any JSON value
+    """State whether engrava's action model accepts these field values."""
+    base: dict[str, Any] = {
+        "action_id": "a",
+        "source_thought_id": "t",
+        "action_type": ActionType.TOOL_CALL,
+        "intent": "i",
+        "status": ActionStatus.PLANNED,
+        "verification_status": VerificationStatus.PENDING,
+    }
+    try:
+        ActionRecord(**{**base, **fields})
+    except ValidationError:
+        return False
+    return True
+
+
 async def _server_accepts(client: Client, tool: str, arguments: dict[str, Any]) -> bool:
     """State whether the server's argument validation lets a call through."""
     result = await client.call_tool(tool, arguments)
@@ -133,6 +166,18 @@ LINK_BASE: dict[str, Any] = {
     "from_thought_id": "a",
     "to_thought_id": "b",
     "edge_type": "ASSOCIATED",
+}
+ACTION_BASE: dict[str, Any] = {
+    "source_thought_id": "t",
+    "action_type": "TOOL_CALL",
+    "intent": "i",
+}
+
+#: The valid arguments of each tool that takes a supplied identifier.
+SUPPLIED_ID_BASES: dict[str, dict[str, Any]] = {
+    "store_thought": STORE_BASE,
+    "link_thoughts": LINK_BASE,
+    "store_action": ACTION_BASE,
 }
 
 
@@ -179,6 +224,7 @@ class TestTheSchemaPublishesTheConstraints:
         assert tools["store_thought"]["essence"]["maxLength"] == 200
         assert tools["store_thought"]["content"]["minLength"] == 1
         assert tools["store_thought"]["source"]["minLength"] == 1
+        assert tools["store_action"]["intent"]["minLength"] == 1
         update = tools["update_thought"]
         assert update["essence"]["anyOf"][0]["minLength"] == 1
         assert update["essence"]["anyOf"][0]["maxLength"] == 200
@@ -264,6 +310,12 @@ class TestTheServerAgreesWithEngrava:
         assert stored == updated == _thought_accepts(confidence=number)
         assert linked == _edge_accepts(weight=number)
 
+    @pytest.mark.parametrize("text", _TEXTS, ids=lambda t: f"{_TEXTS.index(t)}-len{len(t)}")
+    async def test_intent(self, text: str) -> None:
+        async with connect_client(_server()) as client:
+            stored = await _server_accepts(client, "store_action", {**ACTION_BASE, "intent": text})
+        assert stored == _action_accepts(intent=text)
+
     async def test_a_null_confidence_is_accepted_by_both(self) -> None:
         async with connect_client(_server()) as client:
             stored = await _server_accepts(
@@ -284,8 +336,10 @@ class TestTheServerAgreesWithEngrava:
                 for value in (char, f"a{char}", f"{char}a{char}", char * 3):
                     expected = _thought_accepts(thought_id=value)
                     assert expected == _edge_accepts(edge_id=value) == bool(value.strip())
+                    assert expected == _action_accepts(action_id=value)
+                    assert expected == _action_accepts(source_thought_id=value)
                     for tool, name in SUPPLIED_ID_ARGUMENTS:
-                        base = STORE_BASE if tool == "store_thought" else LINK_BASE
+                        base = SUPPLIED_ID_BASES[tool]
                         got = await _server_accepts(client, tool, {**base, name: value})
                         assert got == expected, (tool, name, hex(code_point), value)
 

@@ -1,6 +1,6 @@
 """The read surface this server's read tools call.
 
-:class:`ReadOnlyMcpStore` names the nine store calls the read ``_impl`` functions in
+:class:`ReadOnlyMcpStore` names the ten store calls the read ``_impl`` functions in
 :mod:`engrava_mcp.server` actually make, narrower than engrava's own
 ``EngravaReadProtocol``, so a read tool that reached for anything else is a type
 error, not a silent gap.  Both :class:`~engrava.SqliteEngravaCore` (a read-write
@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from engrava import (
+        ActionRecord,
         EdgeRecord,
         EdgeType,
         EngravaMetrics,
@@ -37,10 +38,10 @@ if TYPE_CHECKING:
 class ReadOnlyMcpStore(Protocol):
     """The read surface this server's read tools and resources call through a store.
 
-    Names exactly the nine store calls the read ``_impl`` functions in
+    Names exactly the ten store calls the read ``_impl`` functions in
     :mod:`engrava_mcp.server` make — not engrava's full
     :class:`~engrava.EngravaReadProtocol`, which also covers capabilities (``recall``,
-    ``search_similar``, ``get_embedding``, ``get_actions``, ``max_cycle``) this server
+    ``search_similar``, ``get_embedding``, ``max_cycle``) this server
     never calls. Both :class:`~engrava.SqliteEngravaCore` and
     :class:`~engrava.ReadOnlyEngrava` satisfy this protocol structurally, so either can
     be handed to a read ``_impl`` function typed against it.
@@ -177,6 +178,22 @@ class ReadOnlyMcpStore(Protocol):
 
         Returns:
             The matching edge records.
+
+        """
+        ...
+
+    async def get_actions(self, thought_id: str) -> list[ActionRecord]:
+        """Retrieve the actions recorded on a thought.
+
+        It buffers no access, so the type contract alone guards it: no read
+        through this method stages a write.
+
+        Args:
+            thought_id: Identifier of the thought whose actions to fetch.
+
+        Returns:
+            The thought's action records, in no defined order; an unknown
+            thought has none.
 
         """
         ...

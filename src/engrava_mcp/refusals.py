@@ -28,12 +28,19 @@ from mcp.types import INVALID_PARAMS
 from pydantic import ValidationError, validate_call
 
 from engrava_mcp.constants import WireIntegerError
+from engrava_mcp.text_arguments import TextPassingMetadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mcp.server.mcpserver.context import Context
-    from mcp.types import CallToolResult, GetPromptResult, Icon, InputRequiredResult
+    from mcp.types import (
+        CallToolResult,
+        GetPromptResult,
+        Icon,
+        InputRequiredResult,
+        ToolAnnotations,
+    )
 
 #: What a tool's integer argument accepts, as the reader of a refusal needs it.
 _TOOL_WHOLE_NUMBER = "a whole number, not true, false or text"
@@ -252,6 +259,55 @@ class CuratedMCPServer(MCPServer[None]):
             detail = describe_refusal(exc.__cause__, declared=declared, undeclared=_TOOL_UNDECLARED)
             message = f"Error executing tool {name}: {detail}"
             raise ToolError(message) from None
+
+    def add_tool(  # noqa: PLR0917 -- the SDK's own signature
+        self,
+        fn: Callable[..., Any],
+        name: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        annotations: ToolAnnotations | None = None,
+        icons: list[Icon] | None = None,
+        meta: dict[str, Any] | None = None,
+        structured_output: bool | None = None,  # noqa: FBT001 -- the SDK's own signature
+    ) -> None:
+        """Register a tool, so that a string sent for a text argument reaches it unchanged.
+
+        The SDK's registration builds the tool's argument metadata; this replaces it with
+        :class:`~engrava_mcp.text_arguments.TextPassingMetadata`, which differs only in
+        leaving a text argument as the caller sent it.  The SDK documents that the
+        metadata is read on each call, so the replacement takes effect.
+
+        Args:
+            fn: The tool function.
+            name: The tool's name; defaults to the function's.
+            title: The tool's title, passed on unchanged.
+            description: The tool's description, passed on unchanged.
+            annotations: The tool's annotations, passed on unchanged.
+            icons: The tool's icons, passed on unchanged.
+            meta: The tool's metadata, passed on unchanged.
+            structured_output: Whether the output is structured, passed on unchanged.
+
+        Raises:
+            RuntimeError: If the SDK did not register the tool where it is looked for,
+                so the rule would silently not apply.
+
+        """
+        super().add_tool(
+            fn,
+            name=name,
+            title=title,
+            description=description,
+            annotations=annotations,
+            icons=icons,
+            meta=meta,
+            structured_output=structured_output,
+        )
+        tool = self._tool_manager.get_tool(name or fn.__name__)
+        if tool is None:
+            msg = f"the SDK did not register tool {name or fn.__name__!r}"
+            raise RuntimeError(msg)
+        tool.fn_metadata = TextPassingMetadata.of(tool.fn_metadata)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- forwarded to the SDK unchanged
         """Build the server; arguments are those of the SDK server."""

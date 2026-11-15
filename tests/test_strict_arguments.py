@@ -61,6 +61,8 @@ KNOWN_ARGUMENTS = {
     ("query_memory", "limit", "integer"),
     ("get_edges", "limit", "integer"),
     ("list_edges", "limit", "integer"),
+    ("get_actions", "limit", "integer"),
+    ("get_actions", "offset", "integer"),
     ("store_thought", "confidence", "number"),
     ("update_thought", "confidence", "number"),
     ("link_thoughts", "weight", "number"),

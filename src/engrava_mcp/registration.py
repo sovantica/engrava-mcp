@@ -165,13 +165,16 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         name="search_memory",
         description=(
             "Hybrid ranked search (lexical + vector + recency) over stored "
-            "memory. Returns ranked thought identifiers with scores and the "
-            "search backends that were available. Optionally narrow the "
+            "memory. Returns ranked thought identifiers with scores, each hit's "
+            "essence (null when the thought was deleted after ranking or its "
+            "record could not be read) and the search backends that were "
+            "available. Optionally narrow the "
             "ranked hits by thought type, lifecycle status, or priority; "
             "these filters are applied after ranking, so a filtered call may "
             "return fewer than top_k results and reports how many ranked hits "
             "were dropped. Archived thoughts are excluded from ranking by "
-            "default; set lifecycle_status=ARCHIVED to search them instead. "
+            "default; set include_archived=true to admit them alongside the "
+            "others, or set lifecycle_status=ARCHIVED to search them instead. "
             "For an exhaustive, unranked, paginated listing by "
             "those same fields, use list_memory instead. Recency takes part in "
             "the ranking only when you pass recency_now: an ISO-8601 timestamp "
@@ -188,6 +191,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         lifecycle_status: LifecycleStatus | None = None,
         priority: Priority | None = None,
         recency_now: str | None = None,
+        include_archived: WireBool = False,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await search_memory_impl(
@@ -199,6 +203,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 lifecycle_status=lifecycle_status,
                 priority=priority,
                 recency_now=recency_now,
+                include_archived=include_archived,
             )
 
     @server.tool(

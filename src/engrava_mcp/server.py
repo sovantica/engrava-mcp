@@ -11,11 +11,13 @@ Nine read-only tools are exposed:
 ``get_thought``
     Fetch a single thought by identifier.
 ``search_memory``
-    Hybrid (lexical + vector + recency) ranked search.  Optional
-    ``thought_type`` / ``lifecycle_status`` / ``priority`` filters narrow
-    the ranked hits *after* ranking (the hybrid ranker cannot filter), so
-    a filtered call may return fewer than ``top_k`` results and reports
-    how many ranked hits it dropped.
+    Hybrid (lexical + vector + recency) ranked search; each hit carries
+    its essence, and ``include_archived`` admits archived thoughts.
+    Optional ``thought_type`` / ``lifecycle_status`` / ``priority``
+    filters narrow the ranked hits *after* ranking (this server's choice,
+    so the filtered block can report the dropped count), so a filtered
+    call may return fewer than ``top_k`` results and reports how many
+    ranked hits it dropped.
 ``search_keywords``
     Pure full-text BM25 keyword search.
 ``list_memory``

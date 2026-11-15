@@ -1,6 +1,6 @@
 """The read surface this server's read tools call.
 
-:class:`ReadOnlyMcpStore` names the ten store calls the read ``_impl`` functions in
+:class:`ReadOnlyMcpStore` names the eleven store calls the read ``_impl`` functions in
 :mod:`engrava_mcp.server` actually make, narrower than engrava's own
 ``EngravaReadProtocol``, so a read tool that reached for anything else is a type
 error, not a silent gap.  Both :class:`~engrava.SqliteEngravaCore` (a read-write
@@ -19,6 +19,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from engrava import (
         ActionRecord,
         EdgeRecord,
@@ -38,7 +40,7 @@ if TYPE_CHECKING:
 class ReadOnlyMcpStore(Protocol):
     """The read surface this server's read tools and resources call through a store.
 
-    Names exactly the ten store calls the read ``_impl`` functions in
+    Names exactly the eleven store calls the read ``_impl`` functions in
     :mod:`engrava_mcp.server` make — not engrava's full
     :class:`~engrava.EngravaReadProtocol`, which also covers capabilities (``recall``,
     ``search_similar``, ``get_embedding``, ``max_cycle``) this server
@@ -55,6 +57,19 @@ class ReadOnlyMcpStore(Protocol):
 
         Returns:
             The thought record, or ``None`` if not found.
+
+        """
+        ...
+
+    async def get_thoughts(self, thought_ids: Sequence[str]) -> list[ThoughtRecord | None]:
+        """Retrieve many thoughts by identifier in one call, keeping the input's order.
+
+        Args:
+            thought_ids: Identifiers of the thoughts to retrieve.
+
+        Returns:
+            One entry per identifier, in input order: the record, or ``None`` where
+            the thought is not found.
 
         """
         ...

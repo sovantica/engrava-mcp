@@ -2,17 +2,96 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import contextlib
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from engrava import LifecycleStatus
+from engrava import ConnectionQuarantinedError, LifecycleStatus
 
 from engrava_mcp.constants import DEFAULT_TOP_K, MAX_TOP_K
 from engrava_mcp.errors import _check_bound
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Sequence
+
     from engrava import Priority, ThoughtRecord, ThoughtType
 
     from engrava_mcp.read_only import ReadOnlyMcpStore
+
+
+@runtime_checkable
+class _AccessSuppressingStore(Protocol):
+    """A store that can keep the reads inside a block out of its access counts.
+
+    The read-write store has this; the read-only view does not, because it already
+    reads inside the wrapped store's suppression.
+    """
+
+    def suppress_access_tracking(self) -> contextlib.AbstractAsyncContextManager[None]:
+        """Return a context manager that suppresses access buffering for its block."""
+        ...
+
+
+@contextlib.asynccontextmanager
+async def _reads_without_access(store: ReadOnlyMcpStore) -> AsyncIterator[None]:
+    """Keep the record reads in the block from staging an access.
+
+    Suppresses access tracking where the store offers it (a read-write store); a
+    store without it (the read-only view) already stages nothing, so the block
+    runs as it is.
+
+    Args:
+        store: The store the block reads from.
+
+    Yields:
+        None, for the duration of the block.
+
+    """
+    if isinstance(store, _AccessSuppressingStore):
+        async with store.suppress_access_tracking():
+            yield
+    else:
+        yield
+
+
+async def _essences_tolerating_failures(
+    store: ReadOnlyMcpStore, thought_ids: Sequence[str]
+) -> list[str | None]:
+    """Read the essence of each ranked hit, giving ``None`` where it cannot be read.
+
+    One batch read covers the window.  If it raises an ``Exception``, the window is
+    read again one id at a time and each id whose own read raises gets ``None``.
+    The re-reads run the hooks again, and they see whatever earlier hooks wrote:
+    a hit that an earlier hook deleted gets ``None``.  A quarantined connection,
+    and any exit that is not an ``Exception`` such as cancellation, propagates from
+    both the batch and the single reads.
+
+    Args:
+        store: The store to read from.
+        thought_ids: The ranked hit ids, in ranking order.
+
+    Returns:
+        One essence per id, in the same order; ``None`` where the thought is gone or
+        its record could not be read.
+
+    Raises:
+        ConnectionQuarantinedError: If the connection is quarantined.
+
+    """
+    async with _reads_without_access(store):
+        try:
+            records = await store.get_thoughts(thought_ids)
+        except ConnectionQuarantinedError:
+            raise
+        except Exception:  # noqa: BLE001 -- any other failure is retried one id at a time
+            records = []
+            for thought_id in thought_ids:
+                try:
+                    records.append(await store.get_thought(thought_id))
+                except ConnectionQuarantinedError:
+                    raise
+                except Exception:  # noqa: BLE001 -- this hit alone loses its essence
+                    records.append(None)
+    return [None if record is None else record.essence for record in records]
 
 
 def _filter_criteria(
@@ -87,25 +166,40 @@ async def search_memory_impl(
     lifecycle_status: LifecycleStatus | None = None,
     priority: Priority | None = None,
     recency_now: str | None = None,
+    include_archived: bool = False,
 ) -> dict[str, Any]:
     """Run a hybrid ranked search over stored memory.
 
-    The hybrid ranker itself does not filter by type, status, or
-    priority, so any of those filters are applied *after* ranking: the
-    ranked hits are fetched and the ones that do not match every supplied
-    filter are dropped.  Ranking order is preserved and scores are never
-    altered or fabricated — a filtered response simply carries fewer
-    entries than ``top_k`` and reports how many were dropped (see the
-    ``filtered`` block below) so the caller is never misled into reading
-    an empty or short list as "nothing was found".
+    This server applies the type, status and priority filters *after*
+    ranking, by its own choice, so that the ``filtered`` block can report
+    how many ranked hits were dropped: the ranked hits are fetched and the
+    ones that do not match every supplied filter are dropped.  Ranking
+    order is preserved and scores are never altered or fabricated — a
+    filtered response simply carries fewer entries than ``top_k`` and
+    reports how many were dropped (see the ``filtered`` block below) so the
+    caller is never misled into reading an empty or short list as "nothing
+    was found".
 
     By default the ranker never ranks archived thoughts at all, so a
     post-rank ``lifecycle_status=ARCHIVED`` filter could never keep
     anything — it would always report a confident, misleading empty
     result.  To keep that value reachable, archived thoughts are
-    admitted into the ranked window only when ``lifecycle_status`` is
-    ``ARCHIVED``; every other value, including no filter at all, ranks
-    with the default archived-excluded behaviour.
+    admitted into the ranked window when ``include_archived`` is true or
+    ``lifecycle_status`` is ``ARCHIVED``.  Archived thoughts are excluded
+    from ranking only when ``include_archived`` is false *and*
+    ``lifecycle_status`` is not ``ARCHIVED``; with ``include_archived``
+    true and ``lifecycle_status=ACTIVE`` they are ranked, then filtered out.
+
+    Each hit carries its ``essence``, read for the whole window in one batch
+    after ranking and without counting as an access.  When the batch
+    completes, every row has been read before any hook runs, so a hook run
+    for one hit cannot change what an earlier or later position was read as.
+    An unfiltered search gives a hit whose record cannot be read a ``None``
+    essence: when its batch fails, the window is read again one id at a
+    time, which runs the hooks again and lets those reads see what earlier
+    hooks wrote (a hit deleted by an earlier hook then gets a ``None``
+    essence).  A filtered search fails the call on a failed record read,
+    since it needs the record to decide.
 
     Args:
         store: The store to query.
@@ -118,8 +212,8 @@ async def search_memory_impl(
         thought_type: When set, keep only hits of this type.
         lifecycle_status: When set, keep only hits in this lifecycle state.
             Setting this to ``ARCHIVED`` also admits archived thoughts
-            into the ranked window (see above); every other value ranks
-            with archived thoughts excluded, as if no filter were set.
+            into the ranked window (see above); any other value leaves the
+            window to ``include_archived``.
         priority: When set, keep only hits at this priority level.
         recency_now: Optional ISO-8601 timestamp used as "now" for the
             recency signal, letting a stateless consumer score recency by
@@ -130,11 +224,17 @@ async def search_memory_impl(
             not appear in ``backends_used``.  Supplying it is necessary
             rather than sufficient — a store whose configuration gives
             the recency signal no weight still ranks without it.
+        include_archived: When true, archived thoughts are admitted into the
+            ranked window alongside the others.  Not a filter: it never
+            appears in the ``filtered`` block.
 
     Returns:
-        A dict with a ``results`` list of ``{"thought_id", "score"}``
-        entries (ranking order preserved) and a ``backends_used`` list
-        naming the search backends that were available for the query.
+        A dict with a ``results`` list of ``{"thought_id", "score",
+        "essence"}`` entries (ranking order preserved) and a
+        ``backends_used`` list naming the search backends that were
+        available for the query.  ``essence`` is ``None`` when the
+        thought was deleted after ranking or its record could not be
+        read (an unfiltered search tolerates that per hit).
         When at least one filter is supplied, a ``filtered`` block is
         added carrying the active ``criteria`` and the ``scanned`` /
         ``matched`` / ``dropped`` counts over the ranked window, so a
@@ -144,6 +244,7 @@ async def search_memory_impl(
         OutOfRangeBoundError: If ``top_k`` is outside its accepted range.
         InvalidRecencyArgumentError: If ``recency_now`` is not a valid
             ISO-8601 timestamp.
+        ConnectionQuarantinedError: If the connection is quarantined.
 
     """
     _check_bound("top_k", top_k, minimum=1, maximum=MAX_TOP_K)
@@ -152,7 +253,7 @@ async def search_memory_impl(
         top_k=top_k,
         include_reflections=include_reflections,
         recency_now=recency_now,
-        include_archived=lifecycle_status is LifecycleStatus.ARCHIVED,
+        include_archived=include_archived or lifecycle_status is LifecycleStatus.ARCHIVED,
     )
     backends_used = sorted(result.backends_used)
 
@@ -161,25 +262,28 @@ async def search_memory_impl(
         lifecycle_status=lifecycle_status,
         priority=priority,
     )
+    hit_ids = [thought_id for thought_id, _score in result.results]
     if not criteria:
-        # Unfiltered path: byte-for-byte the original response shape.
+        essences = await _essences_tolerating_failures(store, hit_ids)
         return {
             "results": [
-                {"thought_id": thought_id, "score": score} for thought_id, score in result.results
+                {"thought_id": thought_id, "score": score, "essence": essence}
+                for (thought_id, score), essence in zip(result.results, essences, strict=True)
             ],
             "backends_used": backends_used,
         }
 
+    async with _reads_without_access(store):
+        records = await store.get_thoughts(hit_ids)
     kept: list[dict[str, Any]] = []
-    for thought_id, score in result.results:
-        thought = await store.get_thought(thought_id)
+    for (thought_id, score), thought in zip(result.results, records, strict=True):
         if thought is not None and _thought_matches(
             thought,
             thought_type=thought_type,
             lifecycle_status=lifecycle_status,
             priority=priority,
         ):
-            kept.append({"thought_id": thought_id, "score": score})
+            kept.append({"thought_id": thought_id, "score": score, "essence": thought.essence})
 
     scanned = len(result.results)
     return {

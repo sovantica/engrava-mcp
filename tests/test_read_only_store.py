@@ -7,20 +7,21 @@ deliberately separate:
 
 * **The view fits the protocol.**  ``TestTheViewSatisfiesTheReadSurface`` pins that
   :class:`~engrava.ReadOnlyEngrava` satisfies the protocol and accepts every parameter
-  the protocol names for each of its ten methods, derived from the protocol rather than
+  the protocol names for each of its eleven methods, derived from the protocol rather than
   listed by hand, so a method or keyword added to the protocol and missing from the view
   fails here.
 * **Correctness.**  ``TestReadsThroughAReadOnlyOpen`` runs all nine tool-level entry
-  points (ten store calls, since ``memory_stats`` makes two) against a database opened
+  points (eleven store calls, since ``memory_stats`` makes two and ``search_memory`` reads its
+  hits' records in one more) against a database opened
   by :func:`engrava.open_read_only`, the way the server opens it.
 * **No read stages a write.**  ``TestAccessTrackingIsSuppressed`` answers this against a
   store built with ``access_tracking_enabled=True`` behind the view, reading the counter
   back with raw SQL so no store method's own read can confound the measurement.
 
-  Only two of the ten methods actually buffer an access, ``get_thought`` and
-  ``search_hybrid``, verified by reading
+  Only three of the eleven methods actually buffer an access, ``get_thought``,
+  ``get_thoughts`` and ``search_hybrid``, verified by reading
   :meth:`~engrava.SqliteEngravaCore._buffer_accesses`'s call sites in the installed
-  library rather than assumed; the other eight never call it.  Each of those two gets
+  library rather than assumed; the other eight never call it.  Each of those three gets
   its own view/raw-store pair here, with the raw-store case as the positive control that
   proves the counter *would* have moved.
 """
@@ -165,7 +166,7 @@ async def view(tmp_path: Path) -> AsyncIterator[ReadOnlyEngrava]:
         yield reader
 
 
-#: The ten store calls the read tools make, which is every method
+#: The eleven store calls the read tools make, which is every method
 #: :class:`~engrava_mcp.read_only.ReadOnlyMcpStore` declares.
 _PROTOCOL_METHODS = sorted(
     name for name, member in vars(ReadOnlyMcpStore).items() if inspect.iscoroutinefunction(member)
@@ -175,10 +176,10 @@ _PROTOCOL_METHODS = sorted(
 class TestTheViewSatisfiesTheReadSurface:
     """engrava's read-only view fits the protocol this server's read tools are typed against."""
 
-    def test_the_protocol_still_names_ten_methods(self) -> None:
+    def test_the_protocol_still_names_eleven_methods(self) -> None:
         # Pins the derivation below: if the protocol grew or shrank, the parametrised
         # tests iterate the changed set, and this count says it happened on purpose.
-        assert len(_PROTOCOL_METHODS) == 10
+        assert len(_PROTOCOL_METHODS) == 11
 
     async def test_the_view_is_an_instance_of_the_protocol(self, view: ReadOnlyEngrava) -> None:
         assert isinstance(view, ReadOnlyMcpStore)
@@ -196,6 +197,8 @@ class TestTheViewSatisfiesTheReadSurface:
         self, view: ReadOnlyEngrava
     ) -> None:
         assert (await view.get_thought("ro-alpha")) is not None
+        batch = await view.get_thoughts(["ro-beta", "missing", "ro-alpha"])
+        assert [None if t is None else t.thought_id for t in batch] == ["ro-beta", None, "ro-alpha"]
         listed = await view.list_thoughts(
             priority=None,
             lifecycle_status="ACTIVE",
@@ -239,8 +242,9 @@ class TestTheViewSatisfiesTheReadSurface:
 class TestReadsThroughAReadOnlyOpen:
     """Every read tool returns the seeded data through the view a read-only open yields.
 
-    Covers all nine tool-level entry points, ten store calls since ``memory_stats``
-    makes two (``count_thoughts`` and ``metrics``), against a database opened by
+    Covers all nine tool-level entry points, eleven store calls since ``memory_stats``
+    makes two (``count_thoughts`` and ``metrics``) and ``search_memory`` adds one
+    (``get_thoughts``), against a database opened by
     :func:`engrava.open_read_only`.
     """
 
@@ -261,6 +265,8 @@ class TestReadsThroughAReadOnlyOpen:
     async def test_search_memory(self, view: ReadOnlyEngrava) -> None:
         result = await search_memory_impl(view, "tea")
         assert "ro-beta" in {r["thought_id"] for r in result["results"]}
+        essences = {r["thought_id"]: r["essence"] for r in result["results"]}
+        assert essences["ro-beta"] == "Tea steeping notes"
 
     async def test_get_edges(self, view: ReadOnlyEngrava) -> None:
         result = await get_edges_impl(view, "ro-alpha", direction="OUT")
@@ -388,6 +394,27 @@ class TestAccessTrackingIsSuppressed:
             assert result["results"], "the search must actually hit the seeded thought"
         await backend.flush_access_buffer()
         assert await _access_count(connection, "tracked-1") == 0
+
+    async def test_get_thoughts_through_the_view_leaves_the_counter_unchanged(
+        self, tracked: tuple[aiosqlite.Connection, SqliteEngravaCore]
+    ) -> None:
+        connection, backend = tracked
+        view = ReadOnlyEngrava(backend)
+        for _ in range(3):
+            records = await view.get_thoughts(["tracked-1"])
+            assert records[0] is not None
+        await backend.flush_access_buffer()
+        assert await _access_count(connection, "tracked-1") == 0
+
+    async def test_get_thoughts_on_the_raw_store_raises_the_counter(
+        self, tracked: tuple[aiosqlite.Connection, SqliteEngravaCore]
+    ) -> None:
+        connection, backend = tracked
+        for _ in range(3):
+            records = await backend.get_thoughts(["tracked-1"])
+            assert records[0] is not None
+        await backend.flush_access_buffer()
+        assert await _access_count(connection, "tracked-1") == 3
 
     async def test_search_hybrid_on_the_raw_store_raises_the_counter(
         self, tracked: tuple[aiosqlite.Connection, SqliteEngravaCore]

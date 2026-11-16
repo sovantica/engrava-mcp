@@ -12,6 +12,7 @@ from engrava import (
     LifecycleStatus,
     Priority,
     ThoughtType,
+    ThoughtVisibility,
     VerificationStatus,
 )
 from mcp.types import ToolAnnotations
@@ -36,10 +37,16 @@ from engrava_mcp.constants import (
     ExpiresAfterSeconds,
     Intent,
     JsonScalar,
+    MetadataPathEquals,
+    MetadataPathIn,
     PageLimit,
     PageOffset,
+    ProvenanceFilter,
+    ScopeName,
+    Scopes,
     Source,
     SuppliedId,
+    ThoughtMetadata,
     TopK,
     WireBool,
 )
@@ -75,6 +82,44 @@ _READ_ONLY = ToolAnnotations(read_only_hint=True)
 #: The description of an optional argument of an update tool (``update_thought``,
 #: ``update_action``): leaving it out and sending ``null`` mean the same.
 _UNCHANGED = "Omit, or send null, to leave unchanged."
+
+
+#: The one sentence every description that mentions scope carries.
+_SCOPE_IS_A_LABEL = (
+    "A scope is a label for organising memory, not access control: nothing stops a "
+    "call from reading another scope."
+)
+
+
+#: What a thought read's ``scopes`` argument means, for the argument's description.
+_SCOPES_ARGUMENT = (
+    "Read only thoughts in these scopes: a list of scope names, where null names the "
+    "default scope (thoughts stored without a scope). Omit, or send null, to read every "
+    "scope. " + _SCOPE_IS_A_LABEL
+)
+
+
+#: What ``metadata_equals`` means on a thought read.
+_METADATA_EQUALS_ARGUMENT = (
+    "Keep only thoughts whose metadata holds each of these values: a mapping of field "
+    "path to the value it must equal. A path names a field or a dotted path into nested "
+    "metadata, for example source.kind. The path scope is not accepted: use scopes."
+)
+
+
+#: What ``metadata_in`` means on a thought read.
+_METADATA_IN_ARGUMENT = (
+    "Keep only thoughts whose metadata holds, for each path, one of the listed values: a "
+    "mapping of field path to the allowed values. An empty list matches nothing. The path "
+    "scope is not accepted: use scopes."
+)
+
+
+#: What ``visibility`` means on a thought read.
+_VISIBILITY_FILTER_ARGUMENT = (
+    "Keep only thoughts whose own visibility field has this value. It filters the "
+    "thought's visibility field and is not access control."
+)
 
 
 #: Annotation for a non-idempotent, non-destructive write.  Covers creating
@@ -168,11 +213,18 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "memory. Returns ranked thought identifiers with scores, each hit's "
             "essence (null when the thought was deleted after ranking or its "
             "record could not be read) and the search backends that were "
-            "available. Optionally narrow the "
-            "ranked hits by thought type, lifecycle status, or priority; "
-            "these filters are applied after ranking, so a filtered call may "
-            "return fewer than top_k results and reports how many ranked hits "
-            "were dropped. Archived thoughts are excluded from ranking by "
+            "available. Optionally narrow it by thought type, lifecycle status, "
+            "priority, visibility, scopes, or metadata (metadata_equals and "
+            "metadata_in, which map a field path such as source.kind to a value "
+            "or a list of values). Every filter is applied before ranking, so "
+            "top_k returns up to that many matching thoughts, and a short list "
+            "means fewer matching thoughts ranked; a filtered response carries a "
+            "filtered block that repeats the filters you sent. One limit: "
+            "keyword (BM25) scores are computed over the whole store, so a "
+            "thought a filter excludes can still change an included thought's "
+            "keyword score, and with it which included thoughts are returned and "
+            "in what order; it never appears in the results. "
+            f"{_SCOPE_IS_A_LABEL} Archived thoughts are excluded from ranking by "
             "default; set include_archived=true to admit them alongside the "
             "others, or set lifecycle_status=ARCHIVED to search them instead. "
             "For an exhaustive, unranked, paginated listing by "
@@ -192,6 +244,16 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         priority: Priority | None = None,
         recency_now: str | None = None,
         include_archived: WireBool = False,
+        scopes: Annotated[Scopes | None, Field(description=_SCOPES_ARGUMENT)] = None,
+        metadata_equals: Annotated[
+            MetadataPathEquals | None, Field(description=_METADATA_EQUALS_ARGUMENT)
+        ] = None,
+        metadata_in: Annotated[
+            MetadataPathIn | None, Field(description=_METADATA_IN_ARGUMENT)
+        ] = None,
+        visibility: Annotated[
+            ThoughtVisibility | None, Field(description=_VISIBILITY_FILTER_ARGUMENT)
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await search_memory_impl(
@@ -204,6 +266,10 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 priority=priority,
                 recency_now=recency_now,
                 include_archived=include_archived,
+                scopes=scopes,
+                metadata_equals=metadata_equals,
+                metadata_in=metadata_in,
+                visibility=visibility,
             )
 
     @server.tool(
@@ -213,7 +279,16 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "pagination. Unlike search_memory this does no relevance ranking "
             f"and returns no scores: it is a plain browse over memory, "
             f"{_CYCLE_ORDERING_NOTE}. Filter by thought type, lifecycle status, "
-            "priority, and an updated-cycle range; page through results with "
+            "priority, an updated-cycle range, visibility, scopes, metadata "
+            "(metadata_equals and metadata_in, which map a field path such as "
+            "source.kind to a value or a list of values), and provenance_filter "
+            "(the session_id or actor_id a thought's writer recorded). Every "
+            "filter is applied before the order, the limit and the offset, so "
+            "pages stay full and partition the matching thoughts. Provenance is "
+            "an unverified hint recorded by whoever wrote the thought, not an "
+            "identity this server checks, and no tool of this server writes it, "
+            "so on a store written only through this server provenance_filter "
+            f"matches nothing. {_SCOPE_IS_A_LABEL} Page through results with "
             "limit and offset. Use this to enumerate memory by structured "
             "fields; use search_memory when you want the best matches for a "
             "query."
@@ -230,6 +305,26 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         include_expired: WireBool = False,
         limit: PageLimit = DEFAULT_LIST_LIMIT,
         offset: PageOffset = 0,
+        scopes: Annotated[Scopes | None, Field(description=_SCOPES_ARGUMENT)] = None,
+        metadata_equals: Annotated[
+            MetadataPathEquals | None, Field(description=_METADATA_EQUALS_ARGUMENT)
+        ] = None,
+        metadata_in: Annotated[
+            MetadataPathIn | None, Field(description=_METADATA_IN_ARGUMENT)
+        ] = None,
+        visibility: Annotated[
+            ThoughtVisibility | None, Field(description=_VISIBILITY_FILTER_ARGUMENT)
+        ] = None,
+        provenance_filter: Annotated[
+            ProvenanceFilter | None,
+            Field(
+                description=(
+                    "Keep only thoughts whose recorded provenance has these values: "
+                    "session_id, actor_id or both, each equal to the given text. "
+                    "Provenance is an unverified hint the writer recorded, not an identity."
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await list_memory_impl(
@@ -242,14 +337,21 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 include_expired=include_expired,
                 limit=limit,
                 offset=offset,
+                scopes=scopes,
+                metadata_equals=metadata_equals,
+                metadata_in=metadata_in,
+                visibility=visibility,
+                provenance_filter=provenance_filter,
             )
 
     @server.tool(
         name="search_keywords",
         description=(
             "Full-text BM25 keyword search over stored memory. Returns ranked "
-            "thought identifiers with scores. Archived thoughts are never "
-            "returned; this tool has no filter to widen that."
+            "thought identifiers with scores. It searches every scope and takes "
+            "no filter; use search_memory with scopes for a scoped search. "
+            "Archived thoughts are never returned; this tool has no filter to "
+            "widen that."
         ),
         annotations=_READ_ONLY,
     )
@@ -280,7 +382,9 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "return each matching row once while the matching rows and their "
             "sort values do not change between calls; valid_now is resolved on "
             "each call, so page with a fixed valid_at instead when a validity "
-            "window might close between pages."
+            "window might close between pages. FIND has no scope or metadata "
+            "predicate, so it reads every scope; for a scoped read use "
+            "list_memory (thoughts) or list_edges (edges)."
         ),
         annotations=_READ_ONLY,
     )
@@ -341,13 +445,19 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         name="list_edges",
         description=(
             "List stored edges with optional filters. Filter by edge type, by "
-            "knowledge source, and by edge metadata: metadata_equals takes a "
-            "mapping of field name to a required value (exact match on every "
-            "pair), and metadata_in takes a mapping of field name to a list of "
-            "allowed values (the field must equal one of them). Metadata keys "
-            "are simple field names and values are JSON scalars. Returns full "
-            "edge records including their metadata, and a count. "
-            f"{_EDGE_ORDERING_NOTE}."
+            "knowledge source, by edge metadata, and by scope. metadata_equals "
+            "takes a mapping of field name to a required value (exact match on "
+            "every pair), and metadata_in takes a mapping of field name to a "
+            "list of allowed values (the field must equal one of them). "
+            "Metadata keys are simple field names and values are JSON scalars. "
+            "scopes keeps only edges whose two endpoints both exist and are in "
+            "one of the listed scopes (null is the default scope); it is the "
+            "scope of the thoughts at the ends, not of the edge's own metadata. "
+            "Every filter is applied before the limit and the offset, so pages "
+            "stay full and partition the matching edges. Page through results "
+            "with limit and offset; the response carries the limit and offset "
+            "that were applied. Returns full edge records including their "
+            f"metadata, and a count. {_EDGE_ORDERING_NOTE}. {_SCOPE_IS_A_LABEL}"
         ),
         annotations=_READ_ONLY,
     )
@@ -357,6 +467,18 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         metadata_equals: dict[str, JsonScalar] | None = None,
         metadata_in: dict[str, list[JsonScalar]] | None = None,
         limit: PageLimit = DEFAULT_EDGE_LIST_LIMIT,
+        *,
+        offset: PageOffset = 0,
+        scopes: Annotated[
+            Scopes | None,
+            Field(
+                description=(
+                    "Keep only edges whose two endpoints both exist and are in these scopes: "
+                    "a list of scope names, where null names the default scope. Omit, or "
+                    "send null, to read every scope. " + _SCOPE_IS_A_LABEL
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await list_edges_impl(
@@ -366,6 +488,8 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 metadata_equals=metadata_equals,
                 metadata_in=metadata_in,
                 limit=limit,
+                offset=offset,
+                scopes=scopes,
             )
 
     @server.tool(
@@ -400,13 +524,23 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         description=(
             "Create a new thought node. Provide its essence (short canonical "
             "text) and full content; optionally set the thought type, "
-            "priority, source, confidence, and an expiry. Returns the created "
-            "thought's identifier, key fields and expires_at (null when the "
-            "thought has no expiry). Without expires_after_seconds the thought "
+            "priority, source, confidence, an expiry, metadata, a visibility "
+            "and a scope. metadata is a mapping of field names to JSON scalars "
+            "or objects of the same shape, with no lists, and it cannot hold the "
+            "key scope; visibility is private, selective or public, and "
+            "selective when omitted; scope sets the memory scope, the default "
+            "scope when omitted. "
+            f"{_SCOPE_IS_A_LABEL} Returns the created "
+            "thought's identifier, key fields, expires_at (null when the "
+            "thought has no expiry), scope (null for the default scope) and "
+            "visibility. Without expires_after_seconds the thought "
             "gets the store's configured default expiry, if it has one. With "
             "deduplicate, an existing thought "
-            "with the same content may be returned unchanged, its expiry "
-            "included, and expires_after_seconds is then ignored. An expired "
+            "with the same content in the same scope may be returned unchanged, its expiry "
+            "included, and expires_after_seconds is then ignored; its metadata "
+            "and visibility are returned as they are, and the metadata and "
+            "visibility you send are ignored too. The same content in two "
+            "scopes is two thoughts. An expired "
             "thought is hidden from search_memory and, by default, from "
             "list_memory (include_expired). It is still returned by "
             "get_thought and by query_memory FIND. It stays stored until "
@@ -441,6 +575,39 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 )
             ),
         ] = None,
+        metadata: Annotated[
+            ThoughtMetadata | None,
+            Field(
+                description=(
+                    "Metadata to store with the thought: field names (letters, digits and "
+                    "underscores) to JSON scalars or to objects of the same shape; no lists. "
+                    "It cannot hold the key scope: use the scope argument. Omit, or send "
+                    "null, for none. With deduplicate, a matched thought keeps its own "
+                    "metadata."
+                )
+            ),
+        ] = None,
+        visibility: Annotated[
+            ThoughtVisibility | None,
+            Field(
+                description=(
+                    "The thought's visibility field. Omit, or send null, for the default, "
+                    "selective. With deduplicate, a matched thought keeps its own visibility. "
+                    "It is not access control."
+                )
+            ),
+        ] = None,
+        scope: Annotated[
+            ScopeName | None,
+            Field(
+                description=(
+                    "The memory scope to store the thought in: a name of 1 to 64 characters "
+                    "of lowercase letters, digits and _ . : -, starting with a letter or a "
+                    "digit. Omit, or send null, for the default scope. With deduplicate, only "
+                    "a thought of the same scope is matched. " + _SCOPE_IS_A_LABEL
+                )
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors(entity="thought"):
             return await store_thought_impl(
@@ -454,6 +621,9 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 thought_id=thought_id,
                 deduplicate=deduplicate,
                 expires_after_seconds=expires_after_seconds,
+                metadata=metadata,
+                visibility=visibility,
+                scope=scope,
             )
 
     @server.tool(
@@ -462,8 +632,12 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "Update fields of an existing thought by identifier. Only the "
             "fields you supply change; omit the rest, or send null, to leave "
             "a field as it is. Can change essence, content, priority, "
-            "lifecycle status, and confidence. To remove the confidence, name "
-            "it in clear."
+            "lifecycle status, confidence, visibility and metadata. metadata "
+            "replaces the stored metadata whole and cannot hold the key scope. "
+            "This tool takes no scope argument and keeps the scope the thought "
+            "has, so a metadata change or a clear of metadata leaves the scope "
+            "in place. To remove the confidence or the metadata, name it in "
+            "clear."
         ),
         annotations=_WRITE,
     )
@@ -475,12 +649,25 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         lifecycle_status: Annotated[LifecycleStatus | None, Field(description=_UNCHANGED)] = None,
         *,
         confidence: Annotated[Confidence | None, Field(description=_UNCHANGED)] = None,
+        metadata: Annotated[
+            ThoughtMetadata | None,
+            Field(
+                description=(
+                    "New metadata, replacing the stored metadata whole: field names (letters, "
+                    "digits and underscores) to JSON scalars or to objects of the same shape; "
+                    "no lists. The thought's scope is kept. It cannot hold the key scope. "
+                    + _UNCHANGED
+                )
+            ),
+        ] = None,
+        visibility: Annotated[ThoughtVisibility | None, Field(description=_UNCHANGED)] = None,
         clear: Annotated[
             list[ClearableThoughtField] | None,
             Field(
                 description=(
-                    "Fields to remove from the thought, by name. Only confidence can be "
-                    "removed. Do not also give a value for a field you clear."
+                    "Fields to remove from the thought, by name. Confidence and metadata can "
+                    "be removed; clearing metadata keeps the thought's scope. Do not also give "
+                    "a value for a field you clear."
                 )
             ),
         ] = None,
@@ -494,6 +681,8 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 priority=priority,
                 lifecycle_status=lifecycle_status,
                 confidence=confidence,
+                metadata=metadata,
+                visibility=visibility,
                 clear=clear,
             )
 

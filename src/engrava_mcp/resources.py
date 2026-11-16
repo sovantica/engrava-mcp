@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from engrava_mcp.constants import _RECENT_ORDERING_NOTE, RESOURCE_MIME_TYPE
+from engrava_mcp.constants import _RECENT_ORDERING_NOTE, DEFAULT_SCOPE_LITERAL, RESOURCE_MIME_TYPE
 from engrava_mcp.provider import StoreProvider
+from engrava_mcp.tools.filters import parse_scope_list
 from engrava_mcp.tools.thoughts import get_thought_impl, memory_stats_impl, recent_thoughts_impl
 
 if TYPE_CHECKING:
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 def register_resources(server: MCPServer, provider: StoreProvider) -> None:
     """Register the read-only MCP resources on a server.
 
-    Three resources are registered.  They are reads by definition, so —
+    Four resources are registered.  They are reads by definition, so —
     unlike the write tools — they are *not* gated by the read-only
     environment flag and are advertised in every deployment:
 
@@ -30,6 +31,12 @@ def register_resources(server: MCPServer, provider: StoreProvider) -> None:
         The stored thoughts, ordered by when each was last written or
         changed, most recent first (:data:`_RECENT_ORDERING_NOTE`), as a
         JSON document.
+    ``engrava://recent/{+scopes}``
+        The same, for the scopes the URI names: one or more scope names, or
+        ``_default`` for the default scope, separated by commas.  The scope
+        selection is made in the store's query before the limit applies.  It is
+        written with the ``+`` operator (RFC 6570 reserved expansion) because the
+        plain form does not match a literal comma in a URI.
 
     Each handler returns a JSON string with the ``application/json`` MIME
     type, so clients receive a stable, machine-parseable payload.
@@ -79,4 +86,23 @@ def register_resources(server: MCPServer, provider: StoreProvider) -> None:
     )
     async def recent_resource() -> str:
         payload = await recent_thoughts_impl(provider.require_read())
+        return json.dumps(payload)
+
+    @server.resource(
+        "engrava://recent/{+scopes}",
+        name="recent_in_scopes",
+        title="Recent thoughts in scopes",
+        description=(
+            f"Returns the stored thoughts of the named scopes as a JSON document, the "
+            f"thoughts {_RECENT_ORDERING_NOTE}. The scopes are one or more scope names "
+            f"separated by commas, and {DEFAULT_SCOPE_LITERAL} for the default scope, "
+            "for example role-a,_default. A scope is a label for organising memory, not "
+            "access control."
+        ),
+        mime_type=RESOURCE_MIME_TYPE,
+    )
+    async def recent_scoped_resource(scopes: str) -> str:
+        payload = await recent_thoughts_impl(
+            provider.require_read(), scopes=parse_scope_list(scopes)
+        )
         return json.dumps(payload)

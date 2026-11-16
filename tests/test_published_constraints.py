@@ -23,6 +23,7 @@ from __future__ import annotations
 import random
 from typing import TYPE_CHECKING, Any
 
+import aiosqlite
 import pytest
 from engrava import (
     ActionRecord,
@@ -32,21 +33,23 @@ from engrava import (
     EdgeType,
     LifecycleStatus,
     Priority,
+    SqliteEngravaCore,
     ThoughtRecord,
     ThoughtType,
+    ThoughtVisibility,
     VerificationStatus,
 )
+from engrava.domain.scope import SCOPE_GRAMMAR
 from jsonschema import Draft202012Validator
 from mcp.server.mcpserver import MCPServer
 from pydantic import TypeAdapter, ValidationError
 
-from engrava_mcp.constants import SuppliedId
+from engrava_mcp.constants import SCOPE_NAME_PATTERN, SuppliedId
 from engrava_mcp.provider import StoreProvider
 from engrava_mcp.registration import register_tools
 from tests.inprocess_client import connect_client
 
 if TYPE_CHECKING:
-    from engrava import SqliteEngravaCore
     from mcp import Client
 
 #: Marker in the text of an error the schema layer raises before the tool runs.
@@ -410,3 +413,154 @@ class TestARefusedWriteChangesNothing:
         after = await store.get_thought("thought-alpha")
         assert after is not None
         assert after.essence == before.essence
+
+
+class TestThoughtMetadataVisibilityAndScope:
+    """The rows of the scope cohort: what the schema publishes and where it differs from engrava."""
+
+    async def test_the_schema_publishes_each_row(self) -> None:
+        async with connect_client(_server()) as client:
+            tools = {
+                tool.name: tool.input_schema["properties"]
+                for tool in (await client.list_tools()).tools
+            }
+        for tool in ("store_thought", "update_thought"):
+            metadata = next(b for b in tools[tool]["metadata"]["anyOf"] if b["type"] == "object")
+            assert metadata["propertyNames"]["pattern"] == "^[A-Za-z0-9_]+$"
+            value_types = {branch["type"] for branch in metadata["additionalProperties"]["anyOf"]}
+            assert value_types == {"string", "integer", "number", "boolean", "object", "null"}
+        scope = next(b for b in tools["store_thought"]["scope"]["anyOf"] if b["type"] == "string")
+        assert scope["pattern"] == SCOPE_NAME_PATTERN == SCOPE_GRAMMAR
+        for tool in ("store_thought", "update_thought", "search_memory", "list_memory"):
+            visibility = tools[tool]["visibility"]
+            enum = next(b for b in visibility["anyOf"] if "$ref" in b)
+            assert enum["$ref"].endswith("ThoughtVisibility")
+
+    def test_the_scope_grammar_equals_engravas(self) -> None:
+        assert SCOPE_NAME_PATTERN == SCOPE_GRAMMAR
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "x",
+            "",
+            0,
+            1,
+            2**40,
+            1.5,
+            True,
+            False,
+            {},
+            {"a": 1},
+            {"a": {"b": {"c": "d"}}},
+            [],
+            [1],
+            [{"a": 1}],
+        ],
+        ids=lambda v: repr(v)[:30],
+    )
+    async def test_a_top_level_metadata_value_is_accepted_by_both_alike(self, value: Any) -> None:  # noqa: ANN401
+        async with connect_client(_server()) as client:
+            stored = await _server_accepts(
+                client, "store_thought", {**STORE_BASE, "metadata": {"key": value}}
+            )
+            updated = await _server_accepts(
+                client, "update_thought", {**UPDATE_BASE, "metadata": {"key": value}}
+            )
+        assert stored == updated == _thought_accepts(metadata={"key": value})
+
+    async def test_a_null_metadata_value_is_accepted_by_both(self) -> None:
+        async with connect_client(_server()) as client:
+            stored = await _server_accepts(
+                client, "store_thought", {**STORE_BASE, "metadata": {"key": None}}
+            )
+        assert stored is True
+        assert _thought_accepts(metadata={"key": None}) is True
+
+    @pytest.mark.parametrize("key", ["a-b", "a.b", "", "a b", "\u00e9", "a\n"])
+    async def test_the_key_pattern_is_the_stated_exception_engrava_takes_any_key(
+        self, key: str
+    ) -> None:
+        async with connect_client(_server()) as client:
+            wire = await _server_accepts(
+                client, "store_thought", {**STORE_BASE, "metadata": {key: 1}}
+            )
+        assert _thought_accepts(metadata={key: 1}) is True
+        assert wire is False
+
+    async def test_a_nested_array_is_checked_by_the_body_not_the_schema(self) -> None:
+        # The schema does not recurse, so a nested array reaches the tool; engrava's model
+        # refuses it, and the tool body refuses it first with the dotted path.
+        async with connect_client(_server()) as client:
+            wire = await _server_accepts(
+                client, "store_thought", {**STORE_BASE, "metadata": {"a": {"b": [1]}}}
+            )
+        assert wire is True
+        assert _thought_accepts(metadata={"a": {"b": [1]}}) is False
+
+    @pytest.mark.parametrize(
+        "value", ["private", "selective", "public", "PRIVATE", "Public", "", "x", 5, True]
+    )
+    async def test_visibility(self, value: Any) -> None:  # noqa: ANN401 -- any JSON value
+        async with connect_client(_server()) as client:
+            stored = await _server_accepts(
+                client, "store_thought", {**STORE_BASE, "visibility": value}
+            )
+            updated = await _server_accepts(
+                client, "update_thought", {**UPDATE_BASE, "visibility": value}
+            )
+        assert stored == updated == _thought_accepts(visibility=value)
+
+    async def test_a_null_visibility_is_the_stated_exception_it_means_the_default(self) -> None:
+        async with connect_client(_server()) as client:
+            wire = await _server_accepts(
+                client, "store_thought", {**STORE_BASE, "visibility": None}
+            )
+        assert wire is True
+        assert _thought_accepts(visibility=None) is False
+
+    def test_the_schema_values_are_engravas_enum(self) -> None:
+        schema = TypeAdapter(ThoughtVisibility).json_schema()
+        assert set(schema["enum"]) == {member.value for member in ThoughtVisibility}
+
+
+#: The scope values of the write-API parity test: each the wire refuses and each it accepts.
+SCOPE_VALUES: list[Any] = ["Role A", "", "-a", "a" * 65, 1, "role-a", "a" * 64, "a.b:c_d-e", None]
+
+
+class TestTheScopeAgreesWithEngravasWriteApi:
+    """``scope`` is exempt from model parity, so it is checked against ``create_thought``."""
+
+    @pytest.mark.parametrize("value", SCOPE_VALUES, ids=lambda v: repr(v)[:20])
+    async def test_engrava_refuses_exactly_the_values_the_wire_refuses_and_stores_nothing(
+        self,
+        value: Any,  # noqa: ANN401 -- any JSON value
+    ) -> None:
+        async with connect_client(_server()) as client:
+            wire = await _server_accepts(client, "store_thought", {**STORE_BASE, "scope": value})
+        connection = await aiosqlite.connect(":memory:")
+        connection.row_factory = aiosqlite.Row
+        try:
+            store = SqliteEngravaCore(connection)
+            await store.ensure_schema()
+            record = ThoughtRecord(
+                thought_id="t",
+                thought_type=ThoughtType.NOTE,
+                essence="e",
+                content="c",
+                priority=Priority.P3,
+                lifecycle_status=LifecycleStatus.CREATED,
+                source="agent",
+                metadata={} if value is None else {"scope": value},
+            )
+            try:
+                await store.create_thought(record)
+                engrava_accepts = True
+            except ValueError:
+                engrava_accepts = False
+            rows = await connection.execute_fetchall("SELECT COUNT(*) FROM thought")
+            stored = int(rows[0][0])
+        finally:
+            await connection.close()
+        assert wire == engrava_accepts
+        assert stored == (1 if engrava_accepts else 0)

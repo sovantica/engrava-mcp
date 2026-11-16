@@ -310,27 +310,21 @@ class TestSearchMemoryFilters:
         )
         assert miss["results"] == []
 
-    async def test_ranking_honesty_reports_dropped_hits(self, store: SqliteEngravaCore) -> None:
-        # Filtering "notes" to P1 drops alpha (P2). The response must say so
-        # truthfully rather than silently returning a short list.
+    async def test_the_filter_is_applied_before_ranking_and_the_block_repeats_it(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # Filtering "notes" to P1 ranks only beta (P2 alpha is excluded inside the search),
+        # so there is nothing to count as dropped: the block carries the criteria only.
         result = await search_memory_impl(store, "notes", priority=Priority.P1)
-        filtered = result["filtered"]
-        assert filtered["criteria"] == {"priority": "P1"}
-        assert filtered["scanned"] == 2
-        assert filtered["matched"] == 1
-        assert filtered["dropped"] == 1
-        # matched must equal the number of returned results — no padding.
-        assert filtered["matched"] == len(result["results"])
+        assert [entry["thought_id"] for entry in result["results"]] == ["thought-beta"]
+        assert result["filtered"] == {"criteria": {"priority": "P1"}}
 
-    async def test_ranking_honesty_when_filter_removes_all(self, store: SqliteEngravaCore) -> None:
-        # A filter that matches nothing returns an empty list, but the
-        # counts make clear hits *were* ranked and then dropped (so an empty
-        # result is not mistaken for "the query ranked nothing").
+    async def test_a_filter_that_matches_nothing_gives_an_empty_list_and_the_criteria(
+        self, store: SqliteEngravaCore
+    ) -> None:
         result = await search_memory_impl(store, "notes", thought_type=ThoughtType.TASK)
         assert result["results"] == []
-        assert result["filtered"]["scanned"] == 2
-        assert result["filtered"]["matched"] == 0
-        assert result["filtered"]["dropped"] == 2
+        assert result["filtered"] == {"criteria": {"thought_type": "TASK"}}
 
     async def test_filtered_results_preserve_score_and_order(
         self, store: SqliteEngravaCore
@@ -372,7 +366,7 @@ class TestSearchMemoryArchivedFilter:
         )
 
         assert [entry["thought_id"] for entry in result["results"]] == ["thought-alpha"]
-        assert result["filtered"]["matched"] == 1
+        assert result["filtered"] == {"criteria": {"lifecycle_status": "ARCHIVED"}}
 
     async def test_unfiltered_search_still_excludes_archived(
         self, store: SqliteEngravaCore
@@ -396,12 +390,7 @@ class TestSearchMemoryArchivedFilter:
     async def test_non_archived_filters_never_rank_an_archived_thought(
         self, store: SqliteEngravaCore, status: LifecycleStatus
     ) -> None:
-        # A non-ARCHIVED filter must exclude the archived thought from the
-        # ranked window itself, not merely drop it after ranking: both would
-        # leave ``results`` empty, but only the former also reports
-        # scanned == matched == dropped == 0. A ``dropped`` count above zero
-        # here would mean the ranked window was wrongly widened for a filter
-        # value that never asked for archived thoughts.
+        # A non-ARCHIVED filter never admits the archived thought into the ranked window.
         await update_thought_impl(
             store,
             "thought-alpha",
@@ -411,12 +400,7 @@ class TestSearchMemoryArchivedFilter:
         result = await search_memory_impl(store, "coffee", lifecycle_status=status)
 
         assert result["results"] == []
-        assert result["filtered"] == {
-            "criteria": {"lifecycle_status": status.value},
-            "scanned": 0,
-            "matched": 0,
-            "dropped": 0,
-        }
+        assert result["filtered"] == {"criteria": {"lifecycle_status": status.value}}
 
 
 @pytest.fixture

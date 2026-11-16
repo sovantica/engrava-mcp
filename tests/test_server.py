@@ -443,11 +443,8 @@ class TestFilterAndListOverTransport:
         assert filtered.structured_content is not None
         kept = {entry["thought_id"] for entry in filtered.structured_content["results"]}
         assert kept == {"created-note", "active-note"}
-        # Ranking honesty: the dropped TASK hit is accounted for truthfully.
-        block = filtered.structured_content["filtered"]
-        assert block["criteria"] == {"thought_type": "NOTE"}
-        assert block["matched"] == 2
-        assert block["dropped"] == 1
+        # The TASK hit never ranks, and the block repeats the criteria and nothing else.
+        assert filtered.structured_content["filtered"] == {"criteria": {"thought_type": "NOTE"}}
 
     async def test_list_memory_round_trip(
         self,

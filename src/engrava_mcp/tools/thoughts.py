@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from engrava import LifecycleStatus, Priority, ThoughtRecord, ThoughtType
+from engrava import (
+    LifecycleStatus,
+    Priority,
+    ThoughtNotFoundError,
+    ThoughtRecord,
+    ThoughtType,
+    ThoughtVisibility,
+)
 from mcp.server.mcpserver.exceptions import ToolError
 
 from engrava_mcp.constants import (
@@ -15,24 +24,44 @@ from engrava_mcp.constants import (
     MAX_EXPIRES_AFTER_SECONDS,
     MAX_PAGE_LIMIT,
     MIN_EXPIRES_AFTER_SECONDS,
+    SCOPE_METADATA_KEY,
+    SCOPE_NAME_PATTERN,
     SQLITE_MAX_BOUND_INT,
     SQLITE_MIN_BOUND_INT,
 )
 from engrava_mcp.errors import (
     _CLEAR_AND_VALUE_MESSAGE,
     _check_bound,
+    _clear_and_value_message,
+    _damaged_record_message,
+    _decode_metadata_column,
     _delete_thought_guard,
+    _read_stored_row,
     _residual_write_guard,
+)
+from engrava_mcp.tools.filters import (
+    provenance_filter_of,
+    thought_filter,
+    validated_thought_metadata,
 )
 from engrava_mcp.tools.timestamps import parse_valid_until
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Mapping, Sequence
 
-    from engrava import SqliteEngravaCore
+    from engrava import RevisionToken, SqliteEngravaCore
 
-    from engrava_mcp.constants import ClearableThoughtField
+    from engrava_mcp.constants import ClearableThoughtField, JsonScalar, ProvenanceFilter
     from engrava_mcp.read_only import ReadOnlyMcpStore
+
+
+#: The scope grammar as a compiled pattern, for judging a scope read from a stored row.
+_SCOPE_NAME = re.compile(SCOPE_NAME_PATTERN)
+
+
+#: The visibility a thought gets when ``store_thought`` is not given one: engrava's own
+#: default, which a test pins equal to the record's.
+_DEFAULT_VISIBILITY = ThoughtVisibility.SELECTIVE
 
 
 async def get_thought_impl(store: ReadOnlyMcpStore, thought_id: str) -> dict[str, Any]:
@@ -105,6 +134,7 @@ async def recent_thoughts_impl(
     store: ReadOnlyMcpStore,
     *,
     limit: int = DEFAULT_RECENT_LIMIT,
+    scopes: Sequence[str | None] | None = None,
 ) -> dict[str, Any]:
     """Return the most recently written or changed thoughts.
 
@@ -118,10 +148,16 @@ async def recent_thoughts_impl(
     and keeps its place (:data:`_RECENT_ORDERING_NOTE`).  Expired thoughts
     stay hidden.
 
+    With ``scopes`` the thoughts are those of the named scopes, selected inside
+    the store's query before the limit applies, so a page is full whenever enough
+    thoughts in those scopes exist.
+
     Args:
         store: The store to query.
         limit: Maximum number of thoughts to return, most recently written
             or changed first.
+        scopes: The scopes to read, ``None`` for the default scope; ``None`` as the
+            whole argument reads every scope.
 
     Returns:
         A dict with a ``thoughts`` list of JSON-serialisable thoughts
@@ -133,7 +169,9 @@ async def recent_thoughts_impl(
 
     """
     _check_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
-    thoughts = await store.list_thoughts(limit=limit, order_by="updated_at")
+    thoughts = await store.list_thoughts(
+        limit=limit, order_by="updated_at", filters=thought_filter(scopes, None, None)
+    )
     return {
         "thoughts": [thought.model_dump(mode="json") for thought in thoughts],
         "limit": limit,
@@ -151,6 +189,11 @@ async def list_memory_impl(
     include_expired: bool = False,
     limit: int = DEFAULT_LIST_LIMIT,
     offset: int = 0,
+    scopes: Sequence[str | None] | None = None,
+    metadata_equals: Mapping[str, JsonScalar] | None = None,
+    metadata_in: Mapping[str, Sequence[JsonScalar]] | None = None,
+    visibility: ThoughtVisibility | None = None,
+    provenance_filter: ProvenanceFilter | None = None,
 ) -> dict[str, Any]:
     """List thoughts with filters and pagination.
 
@@ -164,6 +207,9 @@ async def list_memory_impl(
     thought is written, changed, deleted or expires between calls, and a
     thought that expires between two pages shifts the later ones
     (:data:`_CYCLE_ORDERING_NOTE`).
+    Every filter, the scope included, is applied in the store's query before the
+    order, the limit and the offset, so a page is full whenever enough matching
+    thoughts remain and the pages partition the matches.
     Unlike :func:`search_memory_impl` this is a plain
     browse: there is no relevance ranking and therefore no score.  It is
     the right tool when a caller wants an exhaustive, paginated slice of
@@ -181,6 +227,14 @@ async def list_memory_impl(
             Defaults to ``False`` so expired thoughts stay hidden.
         limit: Maximum number of thoughts to return (page size).
         offset: Number of leading thoughts to skip (page start).
+        scopes: When set, keep only thoughts in these scopes, ``None`` naming the
+            default scope.
+        metadata_equals: Field path to the value its metadata must equal.
+        metadata_in: Field path to the values its metadata may equal.
+        visibility: When set, keep only thoughts with this visibility.
+        provenance_filter: When set, keep only thoughts whose recorded provenance
+            holds these identities.  Provenance is an unverified hint the writer
+            recorded; no tool of this server writes it.
 
     Returns:
         A dict with a ``thoughts`` list of JSON-serialisable thoughts
@@ -191,6 +245,8 @@ async def list_memory_impl(
     Raises:
         OutOfRangeBoundError: If ``limit``, ``offset``, ``min_cycle``, or
             ``max_cycle`` is outside its accepted range.
+        ToolError: Naming the argument and the path, if a metadata path or value
+            is refused.
 
     """
     _check_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
@@ -210,6 +266,11 @@ async def list_memory_impl(
         min_cycle=min_cycle,
         max_cycle=max_cycle,
         include_expired=include_expired,
+        visibility=visibility.value if visibility is not None else None,
+        provenance_filter=(
+            provenance_filter_of(provenance_filter) if provenance_filter is not None else None
+        ),
+        filters=thought_filter(scopes, metadata_equals, metadata_in),
         limit=limit,
         offset=offset,
     )
@@ -234,6 +295,9 @@ async def store_thought_impl(
     thought_id: str | None = None,
     deduplicate: bool = False,
     expires_after_seconds: int | None = None,
+    metadata: Mapping[str, object] | None = None,
+    visibility: ThoughtVisibility | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Create a new thought node in the store.
 
@@ -262,18 +326,32 @@ async def store_thought_impl(
             :data:`~engrava_mcp.constants.MAX_EXPIRES_AFTER_SECONDS`.  It
             applies only to a row this call inserts: a deduplication hit
             returns the existing thought with its own expiry unchanged.
+        metadata: Optional mapping stored as the thought's metadata: field names
+            to JSON scalars or objects of the same shape, not lists.  It cannot
+            hold the key ``scope``.  A deduplication hit leaves the existing
+            thought's metadata as it was.
+        visibility: Optional visibility, engrava's default when omitted.  A
+            deduplication hit leaves the existing thought's visibility as it was.
+        scope: Optional memory scope, the default scope when omitted.  Stored as
+            ``metadata["scope"]``; with ``deduplicate`` only a thought of the same
+            scope can be matched.  A label for organising memory, not access
+            control.
 
     Returns:
         A dict with a ``thought`` entry carrying the persisted thought's
         ``thought_id``, ``essence``, ``thought_type``, ``priority``,
-        ``lifecycle_status`` and ``expires_at`` (the stored expiry as an
-        ISO-8601 string, ``None`` when the thought has none).  When
+        ``lifecycle_status``, ``expires_at`` (the stored expiry as an
+        ISO-8601 string, ``None`` when the thought has none), ``scope`` (the
+        stored scope, ``None`` for the default scope) and ``visibility``.  When
         deduplication collapses onto an existing record, that record's
-        identifier and expiry are returned.
+        values are returned.
 
     Raises:
         OutOfRangeBoundError: If ``expires_after_seconds`` is outside its
             accepted range; raised before the store is called.
+        ToolError: Naming the dotted path of the key or value, if ``metadata`` holds
+            a list, a key that is not a field name, or the key ``scope``; raised
+            before the store is called.
         ValidationError: If a supplied field fails domain validation while
             :class:`~engrava.ThoughtRecord` is constructed -- before the
             guarded store call, so this propagates unchanged, never reshaped
@@ -304,6 +382,9 @@ async def store_thought_impl(
             minimum=MIN_EXPIRES_AFTER_SECONDS,
             maximum=MAX_EXPIRES_AFTER_SECONDS,
         )
+    stored_metadata = validated_thought_metadata(metadata) if metadata is not None else {}
+    if scope is not None:
+        stored_metadata[SCOPE_METADATA_KEY] = scope
     record = ThoughtRecord(
         thought_id=thought_id if thought_id is not None else str(uuid.uuid4()),
         thought_type=thought_type,
@@ -315,6 +396,8 @@ async def store_thought_impl(
         updated_cycle=INITIAL_CYCLE,
         source=source,
         confidence=confidence,
+        metadata=stored_metadata,
+        visibility=visibility if visibility is not None else _DEFAULT_VISIBILITY,
     )
     async with _residual_write_guard(
         store=store, tool="store_thought", thought_id=record.thought_id, deduplicate=deduplicate
@@ -330,8 +413,64 @@ async def store_thought_impl(
             "priority": created.priority.value,
             "lifecycle_status": created.lifecycle_status.value,
             "expires_at": created.model_dump(mode="json")["expires_at"],
+            "scope": created.metadata.get(SCOPE_METADATA_KEY),
+            "visibility": created.visibility.value,
         }
     }
+
+
+@dataclasses.dataclass(frozen=True)
+class _StoredScope:
+    """What an update needs from a thought's stored metadata to keep its scope."""
+
+    revision: RevisionToken
+    """The revision token the write is guarded with."""
+
+    carried: dict[str, object]
+    """The part of the stored metadata the write keeps: the ``scope`` key, when present."""
+
+    valid: bool
+    """Whether the stored scope is the default scope or a name within the grammar."""
+
+
+async def _read_stored_scope(store: SqliteEngravaCore, thought_id: str) -> _StoredScope:
+    """Read the revision token and the stored scope an update of the metadata keeps.
+
+    The token comes from ``get_thought_versioned``, with access tracking suppressed.
+    The scope comes from the stored row, through a ``FIND`` that runs no hook: the
+    versioned record is what a configured ``on_retrieve`` hook produced, and a hook
+    that changes or removes the scope would otherwise rewrite the stored one.  The
+    write is then guarded by the token, so a write by another caller in between makes
+    engrava refuse it and write nothing; a scope read after the token cannot be stale
+    for a write that succeeds.
+
+    Args:
+        store: The store to read from.
+        thought_id: The id of the thought to update.
+
+    Returns:
+        The token, the scope key to carry and whether the stored scope is valid.
+
+    Raises:
+        ThoughtNotFoundError: If no thought has the id.
+        ToolError: With the damaged-record message, when the stored ``metadata_json``
+            is not a JSON object.
+
+    """
+    async with store.suppress_access_tracking():
+        versioned = await store.get_thought_versioned(thought_id)
+    if versioned is None:
+        raise ThoughtNotFoundError(thought_id)
+    row = await _read_stored_row(store, thought_id)
+    if row is None:
+        raise ThoughtNotFoundError(thought_id)
+    stored = _decode_metadata_column(row["metadata_json"])
+    if stored is None:
+        raise ToolError(_damaged_record_message("thought"))
+    carried = {key: stored[key] for key in (SCOPE_METADATA_KEY,) if key in stored}
+    scope = carried.get(SCOPE_METADATA_KEY)
+    valid = scope is None or (isinstance(scope, str) and _SCOPE_NAME.fullmatch(scope) is not None)
+    return _StoredScope(revision=versioned.token, carried=carried, valid=valid)
 
 
 async def update_thought_impl(
@@ -343,6 +482,8 @@ async def update_thought_impl(
     priority: Priority | None = None,
     lifecycle_status: LifecycleStatus | None = None,
     confidence: float | None = None,
+    metadata: Mapping[str, object] | None = None,
+    visibility: ThoughtVisibility | None = None,
     clear: Collection[ClearableThoughtField] | None = None,
 ) -> dict[str, Any]:
     """Update selected fields of an existing thought.
@@ -351,6 +492,11 @@ async def update_thought_impl(
     argument, and every argument given as ``None``, leaves its stored value
     untouched.  A nullable field is removed by naming it in ``clear``.  Field
     changes are applied with the store's optimistic-concurrency guard.
+
+    ``metadata`` replaces the stored mapping whole, as engrava does, except that
+    the stored ``scope`` key is kept: this tool takes no scope argument, and a
+    thought stays in the scope it has.  Keeping it is a read-modify-write, so the
+    write carries the revision token read first (see :func:`_read_stored_scope`).
 
     Args:
         store: The store to write to.
@@ -362,20 +508,26 @@ async def update_thought_impl(
             string name of a :class:`~engrava.LifecycleStatus` member; the
             store validates that the transition is allowed.
         confidence: New reliability estimate in ``[0.0, 1.0]``, if changing.
-        clear: Names of the fields to remove.  Only ``"confidence"`` can be
-            removed.  An empty collection and a repeated name clear nothing
-            more than the set of names it holds.
+        metadata: New metadata, replacing the stored mapping apart from its scope.
+            It cannot hold the key ``scope``.
+        visibility: New visibility, if changing.
+        clear: Names of the fields to remove.  ``"confidence"`` is removed, and
+            ``"metadata"`` empties the mapping apart from its scope.  An empty
+            collection and a repeated name clear nothing more than the set of names
+            it holds.
 
     Returns:
         A dict with a ``thought`` entry carrying the updated thought's
-        ``thought_id``, ``essence``, ``priority``, ``lifecycle_status`` and
+        ``thought_id``, ``essence``, ``priority``, ``lifecycle_status``,
         ``confidence`` -- the value the store holds after the write, so a
-        removal is visible as ``None``.
+        removal is visible as ``None`` -- and the stored ``scope`` and
+        ``visibility``.
 
     Raises:
-        ToolError: When ``confidence`` is given a value and also named in
-            ``clear``, carrying :data:`_CLEAR_AND_VALUE_MESSAGE`; the store is
-            not called.
+        ToolError: When a field is given a value and also named in ``clear``,
+            carrying :func:`_clear_and_value_message`; the store is not called.
+            Also, naming the dotted path, when ``metadata`` holds a list, a key that
+            is not a field name or the key ``scope``; the store is not called.
         ToolError: When ``store.update_thought`` raises an ``Exception``:
             engrava's own commit is followed by steps that can themselves
             write and fail (re-embedding, re-binding a reflection, a cleanup
@@ -396,27 +548,43 @@ async def update_thought_impl(
             failed, values-in-place and does-not-show messages.
 
     """
-    clearing_confidence = "confidence" in (clear or ())
-    if clearing_confidence and confidence is not None:
+    clearing_metadata = "metadata" in (clear or ())
+    if "confidence" in (clear or ()) and confidence is not None:
         raise ToolError(_CLEAR_AND_VALUE_MESSAGE)
-    changes: dict[str, Any] = {}
-    if essence is not None:
-        changes["essence"] = essence
-    if content is not None:
-        changes["content"] = content
-    if priority is not None:
-        changes["priority"] = priority
-    if lifecycle_status is not None:
-        changes["lifecycle_status"] = lifecycle_status
-    if confidence is not None:
-        changes["confidence"] = confidence
-    elif clearing_confidence:
+    if clearing_metadata and metadata is not None:
+        raise ToolError(_clear_and_value_message("metadata"))
+    checked = validated_thought_metadata(metadata) if metadata is not None else None
+    changes: dict[str, Any] = {
+        name: value
+        for name, value in (
+            ("essence", essence),
+            ("content", content),
+            ("priority", priority),
+            ("lifecycle_status", lifecycle_status),
+            ("confidence", confidence),
+            ("visibility", visibility),
+        )
+        if value is not None
+    }
+    if confidence is None and "confidence" in (clear or ()):
         changes["confidence"] = None
 
+    guarded: dict[str, Any] = {}
+    legacy_scope = False
+    if checked is not None or clearing_metadata:
+        stored = await _read_stored_scope(store, thought_id)
+        changes["metadata"] = {**(checked or {}), **stored.carried}
+        guarded["expected_revision"] = stored.revision
+        legacy_scope = not stored.valid
+
     async with _residual_write_guard(
-        store=store, tool="update_thought", thought_id=thought_id, expected=changes
+        store=store,
+        tool="update_thought",
+        thought_id=thought_id,
+        expected=changes,
+        legacy_scope=legacy_scope,
     ):
-        updated = await store.update_thought(thought_id, **changes)
+        updated = await store.update_thought(thought_id, **changes, **guarded)
     return {
         "thought": {
             "thought_id": updated.thought_id,
@@ -424,6 +592,8 @@ async def update_thought_impl(
             "priority": updated.priority.value,
             "lifecycle_status": updated.lifecycle_status.value,
             "confidence": updated.confidence,
+            "scope": updated.metadata.get(SCOPE_METADATA_KEY),
+            "visibility": updated.visibility.value,
         }
     }
 

@@ -22,6 +22,7 @@ import os
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
+from engrava.domain.scope import SCOPE_GRAMMAR
 from mcp.types import TextContent
 
 from engrava_mcp import build_server
@@ -87,9 +88,21 @@ def _valid(leaf: dict[str, Any]) -> Any:  # noqa: ANN401 -- a JSON value of any 
 
 #: The sentence a refusal of each kind of value must be, written from the schema
 #: and not from the server's own code, so the two can disagree.
+#: What a scope name is, in the words a refusal says it.  The grammar itself is engrava's
+#: (``SCOPE_GRAMMAR``), so a server whose own copy drifts is not recognised here and its
+#: refusal is the wrong sentence.
+_SCOPE_RULE = (
+    "1 to 64 characters of lowercase letters, digits and the characters _ . : -, "
+    "starting with a letter or a digit"
+)
+
+#: The key rule of a metadata filter, as the schema publishes it, and the sentence for it.
+_PATH_KEY_PATTERN = r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$"
+
 _WHOLE_NUMBER = "a whole number, not true, false or text"
 _NUMBER = "a number, not true, false or text"
 _SCALARS = "text, a number, true, false or null"
+_SCALARS_OR_OBJECT = "text, a number, true, false, null or an object"
 
 
 def _listing(values: list[Any]) -> str:
@@ -152,7 +165,11 @@ def _string_rules(argument: str, leaf: dict[str, Any]) -> list[tuple[str, Any, s
         count = leaf["maxLength"]
         long = SECRET + "x" * (count + 1 - len(SECRET))
         out.append(("too long", long, f"{argument} must have at most {_characters(count)}."))
-    if "pattern" in leaf:
+    if leaf.get("pattern") == SCOPE_GRAMMAR:
+        out.append(
+            ("pattern miss", f"{SECRET} NOPE", f"{argument} must be a name of {_SCOPE_RULE}.")
+        )
+    elif "pattern" in leaf:
         out.append(
             ("pattern miss", " \t ", f"{argument} must contain a character other than whitespace.")
         )
@@ -167,40 +184,84 @@ def _array_rules(
         ("wrong type: text", f"{SECRET}-text", f"{argument} must be a list.")
     ]
     item = _resolve(leaf.get("items", {}), defs)
-    if "const" in item:
+    allowed = item.get("enum", [item["const"]] if "const" in item else [])
+    if allowed:
         out.append(
             (
                 "outside the allowed values",
                 [f"{SECRET}-NOPE"],
-                f"{argument} may only contain {_listing([item['const']])}.",
+                f"{argument} may only contain {_listing(allowed)}.",
             )
         )
+    if "minItems" in leaf:
+        count = leaf["minItems"]
+        unit = "item" if count == 1 else "items"
+        out.append(("empty list", [], f"{argument} must list at least {count} {unit}."))
+    branches = [_resolve(branch, defs) for branch in item.get("anyOf", [])]
+    if any(branch.get("pattern") == SCOPE_GRAMMAR for branch in branches):
+        sentence = f"Each item in {argument} must be null or a name of {_SCOPE_RULE}."
+        out.append(("item pattern miss", [f"{SECRET} NOPE"], sentence))
+        out.append(("item wrong type", [5], sentence))
     return out
+
+
+def _key_rule(argument: str, leaf: dict[str, Any]) -> str:
+    """Return the sentence for a key that breaks the key rule the schema publishes."""
+    if leaf["propertyNames"]["pattern"] == _PATH_KEY_PATTERN:
+        return (
+            f"A key in {argument} must be a field name or a dotted path of field names, "
+            "using letters, digits and underscores."
+        )
+    return f"A key in {argument} may use letters, digits and underscores only."
+
+
+def _closed_object_rules(argument: str, leaf: dict[str, Any]) -> list[tuple[str, Any, str]]:
+    """Return the cases of an object with a fixed set of keys and at least one required."""
+    names = list(leaf["properties"])
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+    return [
+        ("wrong type: number", 5, f"{argument} must be an object."),
+        ("empty object", {}, f"{argument} must give {listed}, at least one."),
+        ("unknown key", {f"{SECRET}_k": "x"}, f"{argument} may only contain {listed}."),
+        ("non-string value", {names[0]: 5}, f"{names[0]} in {argument} must be text."),
+        ("null value", {names[0]: None}, f"{names[0]} in {argument} must be text."),
+    ]
 
 
 def _object_rules(
     argument: str, leaf: dict[str, Any], defs: dict[str, Any]
 ) -> list[tuple[str, Any, str]]:
     """Return a refused value and its sentence per rule class of a metadata-shaped object."""
+    if leaf.get("additionalProperties") is False and "properties" in leaf:
+        return _closed_object_rules(argument, leaf)
     out: list[tuple[str, Any, str]] = [("wrong type: number", 5, f"{argument} must be an object.")]
-    key_rule = f"A key in {argument} may use letters, digits and underscores only."
+    key_rule = _key_rule(argument, leaf) if "propertyNames" in leaf else ""
     if "propertyNames" in leaf:
         out.append(("bad key", {f"{SECRET}.bad key": 1}, key_rule))
-    if _resolve(leaf.get("additionalProperties", {}), defs).get("type") == "array":
+    values = _resolve(leaf.get("additionalProperties", {}), defs)
+    if values.get("type") == "array":
         in_list = f"Each value in {argument} must be a list of items that are {_SCALARS}."
         out.append(("value is not a list", {f"{SECRET}_k": f"{SECRET}-text"}, in_list))
         out.append(("nested list item", {f"{SECRET}_k": [{f"{SECRET}_n": 1}]}, in_list))
-    else:
-        value_rule = f"A value in {argument} must be {_SCALARS}."
-        out.append(("nested value", {f"{SECRET}_k": {f"{SECRET}_n": 1}}, value_rule))
-        dotted = {f"{SECRET}.secret.token": {SECRET: 1}}
-        out.append(
-            (
-                "nested value, dotted key",
-                dotted,
-                key_rule if "propertyNames" in leaf else value_rule,
-            )
+        return out
+    if any(branch.get("type") == "object" for branch in values.get("anyOf", [])):
+        # An object is a legal value here, so an array is the value the schema refuses.
+        value_rule = f"A value in {argument} must be {_SCALARS_OR_OBJECT}."
+        out.append(("array value", {f"{SECRET}_k": [1]}, value_rule))
+        return out
+    value_rule = f"A value in {argument} must be {_SCALARS}."
+    out.append(("nested value", {f"{SECRET}_k": {f"{SECRET}_n": 1}}, value_rule))
+    dotted = {f"{SECRET}.secret.token": {SECRET: 1}}
+    dotted_is_a_valid_key = "propertyNames" in leaf and leaf["propertyNames"]["pattern"] == (
+        _PATH_KEY_PATTERN
+    )
+    out.append(
+        (
+            "nested value, dotted key",
+            dotted,
+            key_rule if "propertyNames" in leaf and not dotted_is_a_valid_key else value_rule,
         )
+    )
     return out
 
 

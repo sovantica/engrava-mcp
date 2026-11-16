@@ -80,6 +80,14 @@ EXPECTED_RULES = frozenset(
         "nested value",
         "value is not a list",
         "nested list item",
+        "array value",
+        "empty list",
+        "item pattern miss",
+        "item wrong type",
+        "empty object",
+        "unknown key",
+        "non-string value",
+        "null value",
     }
 )
 
@@ -107,6 +115,22 @@ EXPECTED_ARGUMENTS = frozenset(
         ("store_action", "source_thought_id"),
         ("update_action", "status"),
         ("update_action", "verification_status"),
+        ("store_thought", "scope"),
+        ("store_thought", "metadata"),
+        ("store_thought", "visibility"),
+        ("update_thought", "metadata"),
+        ("update_thought", "visibility"),
+        ("search_memory", "scopes"),
+        ("search_memory", "metadata_equals"),
+        ("search_memory", "metadata_in"),
+        ("search_memory", "visibility"),
+        ("list_memory", "scopes"),
+        ("list_memory", "metadata_equals"),
+        ("list_memory", "metadata_in"),
+        ("list_memory", "visibility"),
+        ("list_memory", "provenance_filter"),
+        ("list_edges", "scopes"),
+        ("list_edges", "offset"),
     }
 )
 
@@ -135,7 +159,7 @@ WRITE_TOOLS = frozenset(
 
 #: Rule classes only the write tools' schemas have.
 WRITE_ONLY_RULES = frozenset(
-    {"pattern miss", "bad key", "outside the allowed values", "too short", "too long"}
+    {"pattern miss", "outside the allowed values", "too short", "too long", "array value"}
 )
 
 
@@ -236,7 +260,12 @@ async def test_the_rules_are_worded_from_the_schema(serving: Path) -> None:
                 "text, a number, true, false or null."
             ),
         ),
-        ("update_thought", "clear", ["essence"], "clear may only contain 'confidence'."),
+        (
+            "update_thought",
+            "clear",
+            ["essence"],
+            "clear may only contain 'confidence' or 'metadata'.",
+        ),
     ]
     async with connect_client(build_server()) as client:
         for tool, argument, value, sentence in expected:
@@ -403,9 +432,11 @@ async def test_the_two_refusals_of_the_prompt_limit_differ_and_neither_reads_the
     store_reads: list[int] = []
     real = prompts_module.recent_thoughts_impl
 
-    async def _recording(store: SqliteEngravaCore, *, limit: int) -> dict[str, object]:
+    async def _recording(
+        store: SqliteEngravaCore, *, limit: int, scopes: object = None
+    ) -> dict[str, object]:
         store_reads.append(limit)
-        return await real(store, limit=limit)
+        return await real(store, limit=limit, scopes=scopes)
 
     monkeypatch.setattr(prompts_module, "recent_thoughts_impl", _recording)
     async with connect_client(build_server()) as client:

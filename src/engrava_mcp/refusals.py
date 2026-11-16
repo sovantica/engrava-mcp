@@ -27,7 +27,14 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 from pydantic import ValidationError, validate_call
 
-from engrava_mcp.constants import WireIntegerError
+from engrava_mcp.constants import (
+    METADATA_PATH_PATTERN,
+    SCOPE_NAME_PATTERN,
+    SCOPE_NAME_RULE,
+    EmptyProvenanceFilterError,
+    ProvenanceFilter,
+    WireIntegerError,
+)
 from engrava_mcp.text_arguments import TextPassingMetadata
 
 if TYPE_CHECKING:
@@ -74,6 +81,12 @@ _SCALAR_TYPES = frozenset({"string_type", "int_type", "float_type", "bool_type"}
 #: How deep a failing metadata value is: the argument, the key, the union member.
 _SCALAR_DEPTH = 3
 
+#: What a metadata value on a thought may be: the scalars, or an object of the same shape.
+_SCALAR_OR_OBJECT = "text, a number, true, false, null or an object"
+
+#: The argument that is an object with a closed set of keys, and the model that names them.
+_CLOSED_OBJECTS = {"provenance_filter": ProvenanceFilter}
+
 #: What this says about an error type it has no sentence for.
 _UNMAPPED = "{argument} does not match this tool's input schema."
 
@@ -103,6 +116,8 @@ def _failures(error: ValidationError) -> list[_Failure]:
         kind = detail["type"]
         if kind == "value_error" and isinstance(context.get("error"), WireIntegerError):
             kind = "wire_integer"
+        if kind == "value_error" and isinstance(context.get("error"), EmptyProvenanceFilterError):
+            kind = "empty_provenance_filter"
         failures.append(_Failure(kind, tuple(detail["loc"]), context))
     return failures
 
@@ -112,18 +127,62 @@ def _count(count: int, unit: str) -> str:
     return f"{count} {unit}" if count == 1 else f"{count} {unit}s"
 
 
-def _nested_sentence(failure: _Failure) -> str:
+def _either(names: list[str]) -> str:
+    """Say a list of names as ``a``, ``a or b`` or ``a, b or c``."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+
+
+def _key_sentence(argument: str, pattern: object) -> str:
+    """Say the rule a dictionary key of an argument failed, by the pattern it failed."""
+    if pattern == METADATA_PATH_PATTERN.pattern:
+        return (
+            f"A key in {argument} must be a field name or a dotted path of field names, "
+            "using letters, digits and underscores."
+        )
+    return f"A key in {argument} may use letters, digits and underscores only."
+
+
+def _closed_object_sentence(failure: _Failure) -> str | None:
+    """Say a failing check inside an object with a closed set of keys, or ``None``.
+
+    The sentence names the argument and its declared keys, never the key the caller
+    sent.  Such an object can fail inside only in two ways: a key it does not declare,
+    or a declared key whose value is not text.
+    """
+    model = _CLOSED_OBJECTS.get(failure.argument)
+    if model is None:
+        return None
+    if failure.kind == "extra_forbidden":
+        return f"{failure.argument} may only contain {_either(list(model.model_fields))}."
+    return f"{failure.location[-1]} in {failure.argument} must be text."
+
+
+def _nested_sentence(failure: _Failure, *, objects_allowed: bool) -> str:
     """Say a failing check inside an argument's own structure, never naming a key."""
     argument = failure.argument
     kind = failure.kind
     location = failure.location
+    closed = _closed_object_sentence(failure)
+    if closed is not None:
+        return closed
     if kind == "string_pattern_mismatch" and location[-1] == "[key]":
-        return f"A key in {argument} may use letters, digits and underscores only."
+        return _key_sentence(argument, failure.context.get("pattern"))
+    if isinstance(location[-1], int) and kind in {"string_pattern_mismatch", "string_type"}:
+        return f"Each item in {argument} must be null or a name of {SCOPE_NAME_RULE}."
+    return _value_sentence(failure, objects_allowed=objects_allowed)
+
+
+def _value_sentence(failure: _Failure, *, objects_allowed: bool) -> str:
+    """Say a failing check on a value inside a metadata mapping, or on a list in it."""
+    argument = failure.argument
+    kind = failure.kind
+    location = failure.location
     in_scalar_union = (
         kind in _SCALAR_TYPES and len(location) >= _SCALAR_DEPTH and location[-1] in _SCALAR_MEMBERS
     )
     if in_scalar_union and not isinstance(location[-2], int):
-        return f"A value in {argument} must be {_SCALAR}."
+        allowed = _SCALAR_OR_OBJECT if objects_allowed else _SCALAR
+        return f"A value in {argument} must be {allowed}."
     if in_scalar_union or kind == "list_type":
         return f"Each value in {argument} must be a list of items that are {_SCALAR}."
     if kind == "literal_error":
@@ -136,10 +195,20 @@ def _top_level_sentence(failure: _Failure, *, whole_number: str) -> str:
     context = failure.context
     shortest = _count(context.get("min_length", 0), "character")
     longest = _count(context.get("max_length", 0), "character")
+    pattern_rule = (
+        f"must be a name of {SCOPE_NAME_RULE}"
+        if context.get("pattern") == SCOPE_NAME_PATTERN
+        else "must contain a character other than whitespace"
+    )
     rules = {
         "missing": "is required",
         "missing_argument": "is required",
-        "string_pattern_mismatch": "must contain a character other than whitespace",
+        "string_pattern_mismatch": pattern_rule,
+        "too_short": f"must list at least {_count(context.get('min_length', 0), 'item')}",
+        "model_type": "must be an object",
+        "empty_provenance_filter": (
+            f"must give {_either(list(ProvenanceFilter.model_fields))}, at least one"
+        ),
         "string_type": "must be text",
         "dict_type": "must be an object",
         "list_type": "must be a list",
@@ -154,12 +223,12 @@ def _top_level_sentence(failure: _Failure, *, whole_number: str) -> str:
         **dict.fromkeys(_BOOLEAN_TYPES, "must be true or false"),
     }
     rule = rules.get(failure.kind)
-    if rule is None:
+    if rule is None or (failure.kind == "model_type" and not failure.location):
         return _UNMAPPED.format(argument=failure.argument)
     return f"{failure.argument} {rule}."
 
 
-def _sentence(failure: _Failure, *, whole_number: str) -> str:
+def _sentence(failure: _Failure, *, whole_number: str, objects_allowed: bool = False) -> str:
     """Say one failing check as one sentence about its argument.
 
     The sentence is built from the check's type and its constraint values, never
@@ -167,7 +236,7 @@ def _sentence(failure: _Failure, *, whole_number: str) -> str:
     A type this has no sentence for still names the argument.
     """
     if len(failure.location) > 1:
-        return _nested_sentence(failure)
+        return _nested_sentence(failure, objects_allowed=objects_allowed)
     return _top_level_sentence(failure, whole_number=whole_number)
 
 
@@ -199,12 +268,27 @@ def describe_refusal(
     """
     first: dict[str, _Failure] = {}
     stray = False
-    for failure in _failures(error):
+    failures = _failures(error)
+    # An object is a member of the union a metadata value is checked against exactly
+    # where objects are allowed there, so its failure says which sentence is true.
+    objects_allowed = {
+        failure.argument
+        for failure in failures
+        if failure.kind == "dict_type" and len(failure.location) == _SCALAR_DEPTH
+    }
+    for failure in failures:
         if failure.location and failure.argument not in declared:
             stray = True
         else:
             first.setdefault(failure.argument, failure)
-    sentences = [_sentence(failure, whole_number=whole_number) for failure in first.values()]
+    sentences = [
+        _sentence(
+            failure,
+            whole_number=whole_number,
+            objects_allowed=failure.argument in objects_allowed,
+        )
+        for failure in first.values()
+    ]
     return " ".join([*sentences, undeclared] if stray else sentences)
 
 

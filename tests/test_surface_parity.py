@@ -5,7 +5,7 @@ internal modules.  These tests pin the externally observable surface so the
 package keeps exposing exactly what an MCP client (and the registry listing)
 expects:
 
-* the full **19 tools / 3 resources / 3 prompts** in the default deployment;
+* the full **19 tools / 4 resources / 3 prompts** in the default deployment;
 * write-gating via ``ENGRAVA_MCP_READ_ONLY`` (the nine write tools and the journal check disappear
   while the nine read tools, resources, and prompts remain);
 * runnable entry points for both the console script and ``python -m`` running;
@@ -113,7 +113,6 @@ EXPECTED_SERVER_ALL = frozenset(
         "_sigint_state",
         "_store_thought_busy_message",
         "_summarize_recent_prompt",
-        "_thought_matches",
         "_tool_errors",
         "_with_limit",
         "build_server",
@@ -176,11 +175,13 @@ EXPECTED_WRITE_TOOLS = frozenset(
 EXPECTED_JOURNAL_TOOLS = frozenset({"verify_journal"})
 EXPECTED_TOOLS = EXPECTED_READ_TOOLS | EXPECTED_WRITE_TOOLS | EXPECTED_JOURNAL_TOOLS
 
-#: Every resource URI the server must advertise (3).
+#: Every resource URI the server must advertise (4).
 EXPECTED_RESOURCE_URIS = frozenset(
     {"engrava://stats", "engrava://recent"}
-)  # plus the templated engrava://thought/{thought_id}, asserted separately
-EXPECTED_RESOURCE_TEMPLATE_URIS = frozenset({"engrava://thought/{thought_id}"})
+)  # plus the templated URIs, asserted separately
+EXPECTED_RESOURCE_TEMPLATE_URIS = frozenset(
+    {"engrava://thought/{thought_id}", "engrava://recent/{+scopes}"}
+)
 
 #: Every prompt the server must advertise (3).
 EXPECTED_PROMPTS = frozenset({"summarize_recent_memory", "find_related", "reflect_on_topic"})
@@ -192,6 +193,7 @@ EXPECTED_PROMPTS = frozenset({"summarize_recent_memory", "find_related", "reflec
 _PUBLIC_ENGRAVA_PREFIXES = (
     "engrava.domain.enums",
     "engrava.domain.models",
+    "engrava.domain.scope",
     "engrava.mindql",
 )
 
@@ -204,8 +206,8 @@ def _bare_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
 
 
-async def test_default_surface_is_nineteen_tools_three_resources_three_prompts() -> None:
-    """The default deployment exposes exactly 19 tools, 3 resources, 3 prompts."""
+async def test_default_surface_is_nineteen_tools_four_resources_three_prompts() -> None:
+    """The default deployment exposes exactly 19 tools, 4 resources, 3 prompts."""
     server = build_server()
     async with connect_client(server) as client:
         tools = await client.list_tools()
@@ -221,7 +223,7 @@ async def test_default_surface_is_nineteen_tools_three_resources_three_prompts()
     template_uris = {str(template.uri_template) for template in templates.resource_templates}
     assert static_uris == EXPECTED_RESOURCE_URIS
     assert template_uris == EXPECTED_RESOURCE_TEMPLATE_URIS
-    assert len(static_uris) + len(template_uris) == 3
+    assert len(static_uris) + len(template_uris) == 4
 
     prompt_names = {prompt.name for prompt in prompts.prompts}
     assert prompt_names == EXPECTED_PROMPTS

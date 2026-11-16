@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import re
 import sqlite3
 from contextlib import asynccontextmanager
@@ -34,6 +35,7 @@ from engrava import (
     WriteLockTimeoutError,
     parse,
 )
+from engrava.domain.scope import first_pair_wins
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
@@ -290,6 +292,24 @@ def _check_prompt_bound(name: str, value: int, *, minimum: int, maximum: int | N
         raise _PromptBoundError(exc) from exc
 
 
+class _ScopesArgumentError(MCPError, ToolError):
+    """A ``scopes`` written in a resource URI or a prompt argument that names no scope.
+
+    The same reason :class:`_PromptBoundError` has two bases: a prompt's rendering
+    step and a resource read pass an :class:`MCPError` through unchanged and wrap
+    anything else, so the message reaches the client only as this protocol error.
+    The :class:`ToolError` base lets a caller that reaches the parser without the
+    protocol layer treat it as a curated refusal.
+
+    Args:
+        message: The curated message, which names the argument and the rule.
+
+    """
+
+    def __init__(self, message: str) -> None:
+        MCPError.__init__(self, code=INVALID_PARAMS, message=message)
+
+
 #: ``sqlite3.IntegrityError.sqlite_errorcode`` value for a PRIMARY KEY
 #: violation (``SQLITE_CONSTRAINT_PRIMARYKEY``).  Used in :func:`_tool_errors`
 #: to distinguish an ``edge_id`` collision from the edge table's other UNIQUE
@@ -375,13 +395,28 @@ _SUPERSEDES_LINK_MESSAGE = (
 )
 
 
+def _clear_and_value_message(field: str) -> str:
+    """Build the message for ``update_thought`` given a value for a field and ``clear`` naming it.
+
+    The two ask for opposite things.
+
+    Args:
+        field: The field both a value and ``clear`` name.
+
+    Returns:
+        The client-facing message.
+
+    """
+    return (
+        f"update_thought was given a value for {field} and also named {field} "
+        "in clear. Give a value to change it, or name it in clear to remove it, "
+        "not both. Nothing was changed."
+    )
+
+
 #: Client-facing message for ``update_thought`` given a value for ``confidence``
-#: and also ``confidence`` in ``clear``: the two ask for opposite things.
-_CLEAR_AND_VALUE_MESSAGE = (
-    "update_thought was given a value for confidence and also named confidence "
-    "in clear. Give a value to change it, or name it in clear to remove it, "
-    "not both. Nothing was changed."
-)
+#: and also ``confidence`` in ``clear``.
+_CLEAR_AND_VALUE_MESSAGE = _clear_and_value_message("confidence")
 
 
 #: Client-facing message for a busy ``sqlite3.OperationalError`` from
@@ -1064,21 +1099,91 @@ async def _post_write_read_back(
         exception, except cancellation, which propagates.
 
     """
-    quoted = thought_id.replace("'", "''")
     try:
-        query = parse(f"FIND thoughts WHERE thought_id = '{quoted}'")
-        async with store.suppress_access_tracking():
-            result = await store.execute_mindql(query)
+        stored = await _read_stored_row(store, thought_id)
     except CorruptRecordError:
         return _PostWriteOutcome.DAMAGED
     except Exception:  # noqa: BLE001 -- the read-back itself can fail for any reason
         return _PostWriteOutcome.READ_FAILED
-    if not result.rows:
+    if stored is None:
         return _PostWriteOutcome.NOT_FOUND
-    stored = result.rows[0]
-    if all(_holds(stored[field], value) for field, value in expected.items()):
-        return _PostWriteOutcome.MATCHES
-    return _PostWriteOutcome.MISMATCH
+    holds = []
+    for field, value in expected.items():
+        if field == "metadata":
+            decoded = _decode_metadata_column(stored["metadata_json"])
+            if decoded is None:
+                return _PostWriteOutcome.READ_FAILED
+            holds.append(_same_json(decoded, value))
+        else:
+            holds.append(_holds(stored[field], value))
+    return _PostWriteOutcome.MATCHES if all(holds) else _PostWriteOutcome.MISMATCH
+
+
+async def _read_stored_row(
+    store: SqliteEngravaCore, thought_id: str
+) -> Mapping[str, object] | None:
+    """Read a thought's stored columns with a MindQL ``FIND``, running no hook.
+
+    ``get_thought`` returns the record a configured ``on_retrieve`` hook produced,
+    which can differ from what is stored.  A ``FIND`` returns the stored columns and
+    runs no hook.  Access tracking is suppressed: this is the server's own
+    diagnostic and carry read, never a caller retrieval.
+
+    Args:
+        store: The store to read from.
+        thought_id: The id of the thought, quoted here with doubled single quotes.
+
+    Returns:
+        The row's columns by name, or ``None`` when no thought has the id.
+
+    Raises:
+        CorruptRecordError: If a TEXT column is not valid UTF-8.
+
+    """
+    quoted = thought_id.replace("'", "''")
+    query = parse(f"FIND thoughts WHERE thought_id = '{quoted}'")
+    async with store.suppress_access_tracking():
+        result = await store.execute_mindql(query)
+    return result.rows[0] if result.rows else None
+
+
+def _decode_metadata_column(text: object) -> dict[str, object] | None:
+    """Decode a stored ``metadata_json`` column into the mapping it holds.
+
+    Args:
+        text: The column value the ``FIND`` returned.
+
+    Returns:
+        The decoded mapping, or ``None`` when the column does not hold a JSON object:
+        it is not text, is not valid JSON, is nested too deeply to decode, or holds
+        another JSON type.
+
+    """
+    try:
+        decoded = json.loads(
+            text,  # type: ignore[arg-type]  # a non-text column raises TypeError
+            object_pairs_hook=first_pair_wins,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _same_json(stored: object, requested: object) -> bool:
+    """Say whether two JSON values are the same, ``true`` and ``1`` being different.
+
+    Python treats ``True == 1`` and ``1 == 1.0``; the stored text tells them apart,
+    so the comparison is of the canonical text.
+
+    Args:
+        stored: The decoded stored value.
+        requested: The value the call asked for.
+
+    Returns:
+        ``True`` when both serialise to the same canonical JSON text.
+
+    """
+    return json.dumps(stored, sort_keys=True) == json.dumps(requested, sort_keys=True)
 
 
 def _holds(stored: object, requested: object) -> bool:
@@ -1140,13 +1245,50 @@ _INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL = (
 )
 
 
-def _mismatch_detail(exc: Exception, *, tool: str = "update_thought") -> str | None:
+#: What is added to a read-back that does not show the requested values when the thought
+#: held a scope outside the grammar before the call: engrava refuses any change to the
+#: metadata of such a row, and nothing in this server can rewrite the scope.
+_LEGACY_SCOPE_SENTENCE = (
+    "The thought's stored scope is not valid in this version, and it can be repaired "
+    "only outside this server."
+)
+
+
+def _thought_metadata_too_large_message(text: str) -> str:
+    """Build the message for a thought ``metadata`` over engrava's serialized-size limit.
+
+    Args:
+        text: The text of engrava's ``ValueError``.
+
+    Returns:
+        The client-facing message, which names the thought's ``metadata``.  It states
+        the two byte counts when engrava's text carries them.
+
+    """
+    match = _METADATA_SIZE_PATTERN.search(text)
+    counts = (
+        f": {match.group(1)} bytes were supplied, but the maximum is {match.group(2)} bytes"
+        if match
+        else " for the store's size limit"
+    )
+    return (
+        f"Thought metadata is too large{counts}. Store less data in metadata, or keep "
+        "the bulk of it in content or in your own system and store only a reference here."
+    )
+
+
+def _mismatch_detail(
+    exc: Exception, *, tool: str = "update_thought", legacy_scope: bool = False
+) -> str | None:
     """Return the one-sentence report :data:`_PostWriteOutcome.MISMATCH` adds for ``exc``.
 
     Args:
         exc: The exception the guarded write raised.
         tool: The tool whose write failed. Only ``invalidate_thought`` adds a
             sentence for a ``ValueError`` that is not one of the types above.
+        legacy_scope: Whether the thought held a scope outside the grammar before the
+            call, which makes engrava refuse a change to its metadata with a
+            ``ValueError``.
 
     Returns:
         For ``InvalidTransitionError``, :func:`_invalid_transition_message`'s
@@ -1154,8 +1296,11 @@ def _mismatch_detail(exc: Exception, *, tool: str = "update_thought") -> str | N
         ``allowed_transitions()``, never a second, hand-written copy). For a
         type :data:`_MISMATCH_DETAIL_BY_TYPE` or :class:`~pydantic.ValidationError`
         names, their own detail sentence. For ``invalidate_thought``, any other
-        ``ValueError`` gets :data:`_INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL`.
-        Otherwise ``None`` (no detail at all -- never a guess at what an
+        ``ValueError`` gets :data:`_INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL`. For
+        ``update_thought``, a ``ValueError`` about the size of the thought's metadata
+        gets :func:`_thought_metadata_too_large_message`, and any other one gets
+        :data:`_LEGACY_SCOPE_SENTENCE` when the thought held a scope outside the
+        grammar. Otherwise ``None`` (no detail at all -- never a guess at what an
         unrecognised type means).
 
     """
@@ -1169,9 +1314,33 @@ def _mismatch_detail(exc: Exception, *, tool: str = "update_thought") -> str | N
     for exc_type, detail in _MISMATCH_DETAIL_BY_TYPE:
         if isinstance(exc, exc_type):
             return detail
-    if tool == "invalidate_thought" and isinstance(exc, ValueError):
-        return _INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL
+    if isinstance(exc, ValueError):
+        return _value_error_detail(exc, tool=tool, legacy_scope=legacy_scope)
     return None
+
+
+def _value_error_detail(exc: ValueError, *, tool: str, legacy_scope: bool) -> str | None:
+    """Return the sentence a bare ``ValueError`` adds to a read-back that shows a mismatch.
+
+    Args:
+        exc: The ``ValueError`` the guarded write raised, which is not a pydantic
+            ``ValidationError``.
+        tool: ``"invalidate_thought"`` or ``"update_thought"``.
+        legacy_scope: Whether the thought held a scope outside the grammar before the
+            call.
+
+    Returns:
+        For ``invalidate_thought``, its three-cause sentence.  For ``update_thought``,
+        the size sentence when engrava reports thought metadata over its limit, else
+        the stored-scope sentence when the thought held a scope outside the grammar,
+        else ``None``.
+
+    """
+    if tool == "invalidate_thought":
+        return _INVALIDATE_THOUGHT_VALUE_ERROR_DETAIL
+    if str(exc).startswith("metadata serialized size "):
+        return _thought_metadata_too_large_message(str(exc))
+    return _LEGACY_SCOPE_SENTENCE if legacy_scope else None
 
 
 def _damaged_record_message(record_kind: str | None) -> str:
@@ -1224,6 +1393,7 @@ async def _update_thought_post_write_message(
     exc: Exception,
     *,
     tool: str = "update_thought",
+    legacy_scope: bool = False,
 ) -> str:
     """Build the client-facing message for an ``update_thought`` or ``invalidate_thought`` failure.
 
@@ -1250,6 +1420,8 @@ async def _update_thought_post_write_message(
             damaged-read messages do not depend on it.
         tool: ``"update_thought"`` or ``"invalidate_thought"``. It selects the
             sentence :func:`_mismatch_detail` adds for a ``ValueError``.
+        legacy_scope: Whether the thought held a scope outside the grammar before the
+            call, forwarded to :func:`_mismatch_detail`.
 
     Returns:
         The message text, unprefixed by MCPServer's own
@@ -1286,7 +1458,7 @@ async def _update_thought_post_write_message(
             "so the call need not be repeated. The call itself still reported an "
             f"error.{width}"
         )
-    detail = _mismatch_detail(exc, tool=tool)
+    detail = _mismatch_detail(exc, tool=tool, legacy_scope=legacy_scope)
     tail = f" {detail}" if detail else ""
     return (
         f"A read just now does not show the requested values for {thought_id!r}, and "
@@ -1303,6 +1475,7 @@ async def _residual_write_guard(
     thought_id: str,
     deduplicate: bool = False,
     expected: Mapping[str, object] | None = None,
+    legacy_scope: bool = False,
 ) -> AsyncIterator[None]:
     """Classify a ``create_thought`` failure once; answer an ``update_thought`` failure from a read.
 
@@ -1392,6 +1565,9 @@ async def _residual_write_guard(
             name -> value mapping the call asked to set, forwarded to
             :func:`_update_thought_post_write_message`. Unused for
             ``store_thought``.
+        legacy_scope: For ``update_thought``: whether the thought held a scope outside
+            the grammar before the call, forwarded to
+            :func:`_update_thought_post_write_message`.
 
     Yields:
         ``None``; the caller runs the guarded store call inside the ``with``.
@@ -1423,7 +1599,7 @@ async def _residual_write_guard(
             raise ToolError(message) from exc
         if tool != "store_thought":
             message = await _update_thought_post_write_message(
-                store, thought_id, expected or {}, exc, tool=tool
+                store, thought_id, expected or {}, exc, tool=tool, legacy_scope=legacy_scope
             )
             raise ToolError(message) from exc
         try:
@@ -2170,6 +2346,11 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
                 "written."
             )
             raise ToolError(msg) from exc
+        if text.startswith("metadata serialized size ") and entity == "thought":
+            # store_thought metadata over the same limit: the message names the
+            # thought's metadata, and the advice to keep a bulk payload in content
+            # is true for a thought.
+            raise ToolError(_thought_metadata_too_large_message(text)) from exc
         if text.startswith("metadata serialized size "):
             # link_thoughts metadata over engrava's serialized-size limit. The
             # store's own message also suggests moving the payload into

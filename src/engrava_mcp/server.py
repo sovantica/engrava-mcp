@@ -13,17 +13,19 @@ Nine read-only tools are exposed:
 ``search_memory``
     Hybrid (lexical + vector + recency) ranked search; each hit carries
     its essence, and ``include_archived`` admits archived thoughts.
-    Optional ``thought_type`` / ``lifecycle_status`` / ``priority``
-    filters narrow the ranked hits *after* ranking (this server's choice,
-    so the filtered block can report the dropped count), so a filtered
-    call may return fewer than ``top_k`` results and reports how many
-    ranked hits it dropped.
+    Optional ``thought_type`` / ``lifecycle_status`` / ``priority`` /
+    ``visibility`` / ``scopes`` / ``metadata_equals`` / ``metadata_in``
+    filters run inside engrava's search, before ranking, so ``top_k``
+    returns up to that many matching thoughts; the ``filtered`` block
+    repeats the filters the caller sent.
 ``search_keywords``
     Pure full-text BM25 keyword search.
 ``list_memory``
     Unranked browse over stored thoughts with the full
     filter matrix (``thought_type``, ``lifecycle_status``, ``priority``,
-    updated-cycle range) and ``limit`` / ``offset`` pagination.  Returns
+    updated-cycle range, ``visibility``, ``scopes``, ``metadata_equals`` /
+    ``metadata_in`` and ``provenance_filter``, all applied before the order,
+    the limit and the offset) and ``limit`` / ``offset`` pagination.  Returns
     thoughts ordered by highest cognitive cycle first, ties by descending
     ``thought_id``, with no score — the clean home for "list memory by
     structured field", complementing the ranked ``search_memory``.  Thoughts
@@ -53,9 +55,10 @@ Nine read-only tools are exposed:
     Fetch the edges connected to a thought (``IN`` / ``OUT`` / ``BOTH``),
     returning full edge records including their metadata.
 ``list_edges``
-    Browse stored edges filtered by edge type, knowledge source, and
-    edge metadata (``metadata_equals`` / ``metadata_in``), returning full
-    edge records including their metadata.
+    Browse stored edges filtered by edge type, knowledge source, edge
+    metadata (``metadata_equals`` / ``metadata_in``) and the ``scopes`` of
+    their endpoints, one page at a time with ``limit`` / ``offset``, returning
+    full edge records including their metadata.
 ``get_actions``
     List the action records of a thought, one page at a time with ``limit`` and
     ``offset``, in ``action_id`` order, which carries no meaning beyond stable
@@ -64,9 +67,11 @@ Nine read-only tools are exposed:
 Nine write tools complete the surface:
 
 ``store_thought``
-    Create a new thought node.
+    Create a new thought node, optionally with ``metadata``, a ``visibility``
+    and a ``scope``.
 ``update_thought``
-    Mutate selected fields of an existing thought.
+    Mutate selected fields of an existing thought, ``metadata`` and
+    ``visibility`` included; the thought keeps its scope.
 ``link_thoughts``
     Create a typed edge between two existing thoughts.
 ``delete_thought``
@@ -101,7 +106,7 @@ read-only view of it, so a read never stages a write of its own either, includin
 a deferred access-count update a store with access tracking on would otherwise
 buffer and flush on close.
 
-Three read-only *resources* round out the surface.  Where tools are
+Four read-only *resources* round out the surface.  Where tools are
 *invoked*, resources are addressable ``engrava://`` URIs that clients
 surface as attachable context:
 
@@ -114,6 +119,9 @@ surface as attachable context:
 ``engrava://recent``
     The stored thoughts, ordered by when each was last written or changed,
     most recent first (:data:`_RECENT_ORDERING_NOTE`), as a JSON document.
+``engrava://recent/{+scopes}``
+    The same, for the scopes the URI names (scope names, or ``_default``,
+    separated by commas).
 
 Resources are reads by definition, so — unlike the write tools — they are
 *not* gated by :data:`READ_ONLY_ENV_VAR`; they are advertised in both the
@@ -128,7 +136,7 @@ write path and call no store method:
 ``summarize_recent_memory``
     Summarise the most recently written or changed thoughts
     (:data:`_RECENT_ORDERING_NOTE`).  Takes an optional ``limit`` (how many
-    to consider).
+    to consider) and an optional ``scopes``.
 ``find_related``
     Find and synthesise thoughts related to a required ``topic``.
 ``reflect_on_topic``
@@ -265,7 +273,6 @@ from engrava_mcp.tools.query import (
 )
 from engrava_mcp.tools.search import (
     _filter_criteria,
-    _thought_matches,
     search_keywords_impl,
     search_memory_impl,
 )
@@ -364,7 +371,6 @@ __all__ = [
     "_sigint_state",
     "_store_thought_busy_message",
     "_summarize_recent_prompt",
-    "_thought_matches",
     "_tool_errors",
     "_with_limit",
     "build_server",
@@ -798,18 +804,21 @@ def build_server(
             "hybrid and keyword search, list thoughts with structured filters "
             "and pagination, run structured MindQL FIND queries, and read "
             "store statistics. Hybrid search (search_memory) can also be "
-            "narrowed by thought type, lifecycle status, or priority, but it "
-            "filters after ranking; for an exhaustive unranked listing by "
-            "those fields use list_memory. Read the edges of the memory graph "
+            "narrowed by thought type, lifecycle status, priority, visibility, "
+            "scope or metadata, and every filter is applied before ranking; "
+            "for an exhaustive unranked listing by "
+            "those fields use list_memory. A scope is a label for organising "
+            "memory, not access control. Read the edges of the memory graph "
             "with get_edges (the edges connected to a thought) and list_edges "
-            "(browse edges filtered by type, source, or metadata). Unless the "
+            "(browse edges filtered by type, source, metadata or scope). Unless the "
             "server is started in "
             "read-only mode, you can also store new thoughts, update existing "
             "thoughts, link thoughts with typed edges, and delete thoughts or "
             "edges. Read-only resources are also available as attachable "
             "context: a single thought (engrava://thought/{thought_id}), store "
             "statistics (engrava://stats), and the most recently written or "
-            "changed thoughts (engrava://recent). Guided prompts scaffold common retrieval "
+            "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
+            "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
             "workflows: summarize_recent_memory, find_related, and "
             "reflect_on_topic."
         ),

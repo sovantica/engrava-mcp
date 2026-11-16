@@ -415,6 +415,23 @@ class TestImplLevelBounds:
         with pytest.raises(OutOfRangeBoundError):
             await list_memory_impl(store, offset=-1)
 
+    async def test_list_edges_negative_offset(self, store: SqliteEngravaCore) -> None:
+        with pytest.raises(OutOfRangeBoundError):
+            await list_edges_impl(store, offset=-1)
+
+    @pytest.mark.parametrize("offset", OUT_OF_RANGE_OFFSETS)
+    async def test_list_edges_offset_above_sqlite_bind_ceiling(
+        self, store: SqliteEngravaCore, offset: int
+    ) -> None:
+        with pytest.raises(OutOfRangeBoundError):
+            await list_edges_impl(store, offset=offset)
+
+    async def test_list_edges_offset_at_the_sqlite_ceiling_is_valid(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        result = await list_edges_impl(store, offset=SQLITE_MAX_BOUND_INT)
+        assert result["offset"] == SQLITE_MAX_BOUND_INT
+
     async def test_list_memory_zero_offset_is_valid(self, store: SqliteEngravaCore) -> None:
         # Zero is a legitimate page start and must not be rejected.
         result = await list_memory_impl(store, offset=0)
@@ -563,6 +580,9 @@ class TestBoundErrorsAreCleanAtTheBoundary:
             ("search_keywords", {"query": "coffee", "top_k": -1}),
             ("search_memory", {"query_text": "coffee", "top_k": -1}),
             ("list_edges", {"limit": -1}),
+            ("list_edges", {"offset": -1}),
+            ("list_edges", {"offset": SQLITE_MAX_BOUND_INT + 1}),
+            ("list_edges", {"offset": 2**63}),
             ("query_memory", {"query": FIND_ALL, "limit": -1}),
             ("list_memory", {"limit": 10**18}),
             ("search_keywords", {"query": "coffee", "top_k": MAX_TOP_K + 1}),
@@ -609,10 +629,10 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         real_recent_thoughts = server_module.recent_thoughts_impl
 
         async def _recording_recent_thoughts(
-            store: SqliteEngravaCore, *, limit: int
+            store: SqliteEngravaCore, *, limit: int, scopes: object = None
         ) -> dict[str, object]:
             store_reads.append(limit)
-            return await real_recent_thoughts(store, limit=limit)
+            return await real_recent_thoughts(store, limit=limit, scopes=scopes)
 
         # summarize_recent_memory calls recent_thoughts_impl through
         # engrava_mcp.prompts, which holds its own imported reference.
@@ -696,8 +716,10 @@ class TestBoundsAdvertisedInToolSchema:
         assert memory_schema["top_k"]["minimum"] == 1
         assert memory_schema["top_k"]["maximum"] == MAX_TOP_K
 
-        # Both ends of the edge-listing page size, not just the ceiling.
+        # Both ends of the edge-listing page size, not just the ceiling, and its offset.
         edges_schema = tools["list_edges"].input_schema["properties"]
+        assert edges_schema["offset"]["minimum"] == 0
+        assert edges_schema["offset"]["maximum"] == SQLITE_MAX_BOUND_INT
         assert edges_schema["limit"]["minimum"] == 1
         assert edges_schema["limit"]["maximum"] == MAX_PAGE_LIMIT
 

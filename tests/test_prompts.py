@@ -151,10 +151,10 @@ class TestPromptListing:
                 argument.name: bool(argument.required) for argument in (prompt.arguments or [])
             }
 
-        # topic is required for both topic prompts; limit is optional.
+        # topic is required for both topic prompts; limit and scopes are optional.
         assert required_by_name["find_related"] == {"topic": True}
         assert required_by_name["reflect_on_topic"] == {"topic": True}
-        assert required_by_name["summarize_recent_memory"] == {"limit": False}
+        assert required_by_name["summarize_recent_memory"] == {"limit": False, "scopes": False}
 
 
 class TestPromptRendering:

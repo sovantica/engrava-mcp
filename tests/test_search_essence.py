@@ -11,8 +11,9 @@ structural checks of the store surfaces inspect the classes directly and start n
   scores are those of the ranking call itself.
 * **Access counting.**  No record read the tool makes stages an access, in either mode.
 * **``include_archived``.**  A strict boolean, default false, never a filter criterion.
-* **Failure handling.**  An unfiltered search gives a hit whose record cannot be read a
-  null essence; a filtered search fails the call on a failed record read.
+* **Failure handling.**  A hit whose record cannot be read gets a null essence, with or
+  without filters, because every filter runs inside the search and no record is needed to
+  decide a match.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ from engrava import (
 )
 from mcp.server.mcpserver import MCPServer
 
-from engrava_mcp.errors import _damaged_record_message
 from engrava_mcp.provider import StoreProvider
 from engrava_mcp.read_only import ReadOnlyMcpStore
 from engrava_mcp.registration import register_tools
@@ -50,15 +50,6 @@ if TYPE_CHECKING:
 
     from mcp import Client
     from mcp.types import CallToolResult
-
-#: What every unrecognised failure of a tool call is reported as.
-GENERIC_FAILURE = "Error executing tool search_memory"
-
-#: What a stored value that fails hydration (here an empty essence) is reported as.
-INVALID_ESSENCE_MESSAGE = (
-    "One or more fields are invalid (check: essence). Correct the value(s) and retry"
-    " \u2014 see the tool's argument descriptions for the accepted types and ranges."
-)
 
 #: The three seeded thoughts: id, essence, content, all sharing the query word "notes".
 SEEDS = (
@@ -248,14 +239,16 @@ class TestNoRecordReadStagesAnAccess:
 
     CASES = (
         pytest.param({}, {}, id="unfiltered"),
-        pytest.param({"priority": "P2"}, {}, id="filtered"),
+        pytest.param({"priority": "P2"}, {"priority": "P2"}, id="filtered"),
         pytest.param(
-            {"lifecycle_status": "ARCHIVED"}, {"include_archived": True}, id="lifecycle-archived"
+            {"lifecycle_status": "ARCHIVED"},
+            {"include_archived": True, "lifecycle_status": "ARCHIVED"},
+            id="lifecycle-archived",
         ),
         pytest.param({"include_archived": True}, {"include_archived": True}, id="include-archived"),
         pytest.param(
             {"include_archived": True, "thought_type": "BELIEF"},
-            {"include_archived": True},
+            {"include_archived": True, "thought_type": "BELIEF"},
             id="include-archived-filtered",
         ),
     )
@@ -394,7 +387,7 @@ class TestAHookOnOneHitDoesNotChangeWhatAnotherWasReadAs:
             ("t-b", "Beta essence notes"),
         ]
         assert result.structured_content is not None
-        assert result.structured_content["filtered"]["dropped"] == 0
+        assert result.structured_content["filtered"] == {"criteria": {"priority": "P2"}}
 
 
 def _quarantine() -> ConnectionQuarantinedError:
@@ -567,9 +560,18 @@ class TestUnfilteredReadFailures:
 
 
 class TestFilteredReadFailures:
-    """A filtered search needs the record, so a failed read fails the call."""
+    """A filtered search follows the unfiltered rule for a record that cannot be read.
 
-    async def test_a_hit_deleted_between_ranking_and_the_read_is_dropped_and_counted(
+    No record is needed to decide whether a hit matches, since the filters ran inside the
+    search.  When the batch read fails the window is read again one id at a time, and a hit
+    gets a null essence only when its own read fails or finds no record.
+    """
+
+    @staticmethod
+    def _essences(result: CallToolResult) -> dict[str, str | None]:
+        return {hit["thought_id"]: hit["essence"] for hit in _hits(result)}
+
+    async def test_a_hit_deleted_between_ranking_and_the_read_stays_with_a_null_essence(
         self,
     ) -> None:
         async with _open() as (store, _hooks):
@@ -579,25 +581,26 @@ class TestFilteredReadFailures:
 
             store.after_rank = delete_b
             result = await _search(store, priority="P2")
-        assert [hit["thought_id"] for hit in _hits(result)] == ["t-a", "t-c"]
-        assert result.structured_content is not None
-        assert result.structured_content["filtered"] == {
-            "criteria": {"priority": "P2"},
-            "scanned": 3,
-            "matched": 2,
-            "dropped": 1,
+        assert self._essences(result) == {
+            "t-a": "Alpha essence notes",
+            "t-b": None,
+            "t-c": "Gamma essence notes",
         }
+        assert result.structured_content is not None
+        assert result.structured_content["filtered"] == {"criteria": {"priority": "P2"}}
 
-    async def test_a_damaged_record_fails_the_call_with_the_damaged_record_response(self) -> None:
+    async def test_a_damaged_record_gives_that_hit_a_null_essence(self) -> None:
         async with _open() as (store, _hooks):
             await _damage(store, "t-b", "metadata_json = X'FF' || CAST('zz' AS BLOB)")
             result = await _search(store, priority="P2")
-        assert result.is_error is True
-        assert _error_text(result.content) == (
-            f"{GENERIC_FAILURE}: {_damaged_record_message('thought')}"
-        )
+        assert result.is_error is False
+        assert self._essences(result) == {
+            "t-a": "Alpha essence notes",
+            "t-b": None,
+            "t-c": "Gamma essence notes",
+        }
 
-    async def test_a_hook_that_would_repair_a_later_row_cannot_do_it_in_time(self) -> None:
+    async def test_a_hit_an_earlier_hook_repaired_gets_its_repaired_essence(self) -> None:
         hooks = _Hooks()
         async with _open(hooks=hooks) as (store, _hooks):
             store.order = ["t-a", "t-b", "t-c"]
@@ -609,13 +612,16 @@ class TestFilteredReadFailures:
 
             hooks.on_retrieve_behaviour = repair_b
             result = await _search(store, priority="P2")
-        assert hooks.calls == []
-        assert result.is_error is True
-        assert _error_text(result.content) == (
-            f"{GENERIC_FAILURE}: {_damaged_record_message('thought')}"
-        )
+        # The batch read failed on the damaged row before any hook ran, then each id was
+        # read on its own, in ranking order: the first hook repaired the second row.
+        assert hooks.calls == ["t-a", "t-b", "t-c"]
+        assert self._essences(result) == {
+            "t-a": "Alpha essence notes",
+            "t-b": "Beta essence notes",
+            "t-c": "Gamma essence notes",
+        }
 
-    async def test_a_raising_hook_fails_the_call(self) -> None:
+    async def test_a_raising_hook_gives_that_hit_a_null_essence(self) -> None:
         hooks = _Hooks()
         async with _open(hooks=hooks) as (store, _hooks):
 
@@ -626,12 +632,36 @@ class TestFilteredReadFailures:
 
             hooks.on_retrieve_behaviour = boom
             result = await _search(store, priority="P2")
-        assert result.is_error is True
-        assert _error_text(result.content) == GENERIC_FAILURE
+        assert self._essences(result) == {
+            "t-a": "Alpha essence notes",
+            "t-b": None,
+            "t-c": "Gamma essence notes",
+        }
 
-    async def test_an_empty_stored_essence_fails_the_call(self) -> None:
+    async def test_an_empty_stored_essence_gives_that_hit_a_null_essence(self) -> None:
         async with _open() as (store, _hooks):
             await _damage(store, "t-b", "essence = ''")
             result = await _search(store, priority="P2")
-        assert result.is_error is True
-        assert _error_text(result.content) == f"{GENERIC_FAILURE}: {INVALID_ESSENCE_MESSAGE}"
+        assert self._essences(result) == {
+            "t-a": "Alpha essence notes",
+            "t-b": None,
+            "t-c": "Gamma essence notes",
+        }
+
+    async def test_the_fallback_reads_of_a_filtered_search_stage_no_access(self) -> None:
+        hooks = _Hooks()
+        async with _open(tracking=True, hooks=hooks) as (store, _hooks):
+            await _damage(store, "t-b", "metadata_json = X'FF' || CAST('zz' AS BLOB)")
+            ranked = await store.search_hybrid(
+                "notes", top_k=10, include_reflections=True, priority="P2"
+            )
+            expected = await _access_rows(store)
+            await store._db.execute("UPDATE thought SET access_count = 0")
+            await store._db.commit()
+            result = await _search(store, priority="P2")
+            assert self._essences(result)["t-a"] == "Alpha essence notes"
+            after = await _access_rows(store)
+        assert {thought_id for thought_id, _score in ranked.results} == {"t-a", "t-b", "t-c"}
+        assert {key: count for key, (count, _stamp) in after.items()} == {
+            key: count for key, (count, _stamp) in expected.items()
+        }

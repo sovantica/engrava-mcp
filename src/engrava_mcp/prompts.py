@@ -5,16 +5,22 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from engrava_mcp.constants import _RECENT_ORDERING_NOTE, DEFAULT_SUMMARY_LIMIT, MAX_PAGE_LIMIT
+from engrava_mcp.constants import (
+    _RECENT_ORDERING_NOTE,
+    DEFAULT_SCOPE_LITERAL,
+    DEFAULT_SUMMARY_LIMIT,
+    MAX_PAGE_LIMIT,
+)
 from engrava_mcp.errors import _check_prompt_bound, _tool_errors
 from engrava_mcp.provider import StoreProvider
+from engrava_mcp.tools.filters import parse_scope_list
 from engrava_mcp.tools.thoughts import recent_thoughts_impl
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
 
-def _summarize_recent_prompt(limit: int, recent: dict[str, Any]) -> str:
+def _summarize_recent_prompt(limit: int, recent: dict[str, Any], *, scoped: bool = False) -> str:
     """Build the ``summarize_recent_memory`` prompt text.
 
     The text embeds the most recently written or changed thoughts already gathered
@@ -29,6 +35,8 @@ def _summarize_recent_prompt(limit: int, recent: dict[str, Any]) -> str:
         recent: The payload returned by :func:`recent_thoughts_impl`,
             carrying a ``thoughts`` list ordered the same way
             (:data:`_RECENT_ORDERING_NOTE`).
+        scoped: Whether the thoughts were read from named scopes only, which
+            changes what an empty list means.
 
     Returns:
         A ready-to-send instruction asking for a concise summary of the
@@ -42,6 +50,8 @@ def _summarize_recent_prompt(limit: int, recent: dict[str, Any]) -> str:
             f"Here are the {len(thoughts)} thoughts ({_RECENT_ORDERING_NOTE}), "
             f"as JSON:\n\n{snapshot}\n\n"
         )
+    elif scoped:
+        data_section = "The store holds no thoughts in those scopes to summarise.\n\n"
     else:
         data_section = "The store currently holds no thoughts to summarise.\n\n"
     return (
@@ -119,7 +129,9 @@ def register_prompts(server: MCPServer, provider: StoreProvider) -> None:
 
     ``summarize_recent_memory``
         Summarise the most recently written or changed thoughts
-        (:data:`_RECENT_ORDERING_NOTE`).  Takes an optional ``limit``; this
+        (:data:`_RECENT_ORDERING_NOTE`).  Takes an optional ``limit`` and an
+        optional ``scopes`` (one or more scope names, or ``_default`` for the
+        default scope, separated by commas; every scope without it); this
         is the one prompt that reads the store, embedding those thoughts
         (read-only) so the assistant can summarise them inline.
     ``find_related``
@@ -139,10 +151,15 @@ def register_prompts(server: MCPServer, provider: StoreProvider) -> None:
         name="summarize_recent_memory",
         title="Summarise recent memory",
         description=(
-            f"Summarise the thoughts {_RECENT_ORDERING_NOTE}. Optionally set how many to consider."
+            f"Summarise the thoughts {_RECENT_ORDERING_NOTE}. Optionally set how many to "
+            "consider, and which scopes to read: one or more scope names separated by "
+            f"commas, and {DEFAULT_SCOPE_LITERAL} for the default scope. Without scopes "
+            "every scope is read."
         ),
     )
-    async def summarize_recent_memory(limit: int = DEFAULT_SUMMARY_LIMIT) -> str:
+    async def summarize_recent_memory(
+        limit: int = DEFAULT_SUMMARY_LIMIT, scopes: str | None = None
+    ) -> str:
         # ``limit`` is wire-supplied, so an out-of-range value must surface as a
         # curated message rather than a raw typed error — guarded like the
         # tools, but not *through* the tools' own ``PageLimit`` annotation: a
@@ -155,9 +172,14 @@ def register_prompts(server: MCPServer, provider: StoreProvider) -> None:
         # still never reached for a rejected value, and the client still gets
         # an actionable message.
         _check_prompt_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
+        # ``scopes`` arrives as text, so its syntax is checked here, as the resource's is,
+        # and refused as a protocol error for the same reason ``limit`` is.
+        selected = parse_scope_list(scopes) if scopes is not None else None
         async with _tool_errors():
-            recent = await recent_thoughts_impl(provider.require_read(), limit=limit)
-            return _summarize_recent_prompt(limit, recent)
+            recent = await recent_thoughts_impl(
+                provider.require_read(), limit=limit, scopes=selected
+            )
+            return _summarize_recent_prompt(limit, recent, scoped=selected is not None)
 
     @server.prompt(
         name="find_related",

@@ -138,6 +138,8 @@ class TestTheSummary:
             "priority",
             "lifecycle_status",
             "expires_at",
+            "scope",
+            "visibility",
         }
 
     async def test_a_whole_number_sent_as_a_float_is_kept(self, serving: Path) -> None:

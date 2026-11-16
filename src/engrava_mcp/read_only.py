@@ -82,12 +82,18 @@ class ReadOnlyMcpStore(Protocol):
         thought_type: str | None = None,
         min_cycle: int | None = None,
         max_cycle: int | None = None,
+        visibility: str | None = None,
         include_expired: bool = False,
+        provenance_filter: MetadataFilter | None = None,
+        filters: MetadataFilter | None = None,
         order_by: Literal["updated_cycle", "updated_at", "created_at"] = "updated_cycle",
         limit: int = 50,
         offset: int = 0,
     ) -> list[ThoughtRecord]:
         """List thoughts matching the given filters.
+
+        Every filter is applied in the query, before the order, the limit and the
+        offset.
 
         Args:
             priority: Filter by priority level.
@@ -95,7 +101,10 @@ class ReadOnlyMcpStore(Protocol):
             thought_type: Filter by thought type.
             min_cycle: Minimum ``updated_cycle`` (inclusive).
             max_cycle: Maximum ``updated_cycle`` (inclusive).
+            visibility: Include only thoughts with this visibility.
             include_expired: If ``True``, include expired thoughts.
+            provenance_filter: Optional typed filter over the provenance column.
+            filters: Optional typed filter over the thought's metadata.
             order_by: What the listing is ordered by, newest first; ties
                 always break by descending ``thought_id``.
             limit: Maximum number of results to return.
@@ -135,8 +144,15 @@ class ReadOnlyMcpStore(Protocol):
         include_reflections: bool = True,
         recency_now: str | None = None,
         include_archived: bool = False,
+        thought_type: str | None = None,
+        lifecycle_status: str | None = None,
+        priority: str | None = None,
+        filters: MetadataFilter | None = None,
+        thought_visibility: str | None = None,
     ) -> HybridSearchResult:
         """Run a hybrid (lexical + vector + recency) ranked search.
+
+        Every filter is applied inside the search, before ranking.
 
         Args:
             query_text: Natural-language query text.
@@ -146,6 +162,11 @@ class ReadOnlyMcpStore(Protocol):
             recency_now: Optional ISO-8601 instant driving transaction-time
                 recency.
             include_archived: When ``True``, re-admit archived thoughts.
+            thought_type: Rank only thoughts of this type.
+            lifecycle_status: Rank only thoughts in this state.
+            priority: Rank only thoughts at this priority level.
+            filters: Optional typed filter over the thought's metadata.
+            thought_visibility: Rank only thoughts with this visibility.
 
         Returns:
             The ranked search result.
@@ -184,15 +205,20 @@ class ReadOnlyMcpStore(Protocol):
         edge_type: EdgeType | None = None,
         source: KnowledgeSource | None = None,
         filters: MetadataFilter | None = None,
+        endpoint_filters: MetadataFilter | None = None,
         limit: int = 5000,
+        offset: int = 0,
     ) -> list[EdgeRecord]:
         """List edges matching optional filters.
 
         Args:
             edge_type: If given, restrict to this edge type.
             source: If given, restrict to this knowledge source.
-            filters: Optional typed metadata filter.
+            filters: Optional typed metadata filter over the edge's own metadata.
+            endpoint_filters: Optional typed filter over the edge's endpoints: an
+                edge is kept only when both endpoints exist and match.
             limit: Maximum number of edges to return.
+            offset: Number of edges to skip.
 
         Returns:
             The matching edge records.

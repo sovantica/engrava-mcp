@@ -290,8 +290,8 @@ GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-sta
   `invalidate_thought`, `invalidate_edge` (write, gated by
   `ENGRAVA_MCP_READ_ONLY`); `verify_journal`
   (reads only, but registered with the write tools: not offered in read-only mode).
-- **Resources (3):** `engrava://thought/{thought_id}`, `engrava://stats`,
-  `engrava://recent`.
+- **Resources (4):** `engrava://thought/{thought_id}`, `engrava://stats`,
+  `engrava://recent`, `engrava://recent/{+scopes}`.
 - **Prompts (3):** `summarize_recent_memory`, `find_related`, `reflect_on_topic`.
 
 `query_memory` accepts only MindQL `FIND` queries; raw SQL and every other
@@ -321,6 +321,49 @@ last written or changed, most recent first, and by descending `thought_id` among
 with the same stored time. `update_thought` and `invalidate_thought` bring a thought to
 the front; a `store_thought` that `deduplicate` matches to an existing thought leaves
 its place unchanged, and so do reads, new edges and new action records.
+
+`store_thought` takes an optional `metadata`: field names, written with letters, digits
+and underscores, to JSON scalars or to objects of the same shape, with no lists, and it
+cannot hold the key `scope`. It takes an optional `visibility` (`private`, `selective` or
+`public`; `selective` when omitted) and an optional `scope`, a name of 1 to 64 characters
+of lowercase letters, digits and `_ . : -`, starting with a letter or a digit; without one
+the thought is in the default scope. A scope is a label for organising memory, not access
+control: nothing stops a call from reading another scope. The response carries `scope`
+(`null` for the default scope) and `visibility`. With `deduplicate`, only a thought in the
+same scope can be matched. The same content in two scopes is two thoughts. With
+`deduplicate`, its metadata and visibility are returned as they are, and the metadata and
+visibility you send are ignored too.
+
+`update_thought` also takes `metadata` and `visibility`, and `clear` can name `metadata`.
+`metadata` replaces the stored metadata whole. This tool takes no scope argument and keeps
+the scope the thought has, so a change or a clear of the metadata leaves the scope in place.
+
+`search_memory` and `list_memory` accept `scopes` (a list of scope names with at least one
+item, where `null` names the default scope; leave it out to read every scope),
+`metadata_equals` and `metadata_in` (a field path such as `source.kind`, mapped to a value
+or to a list of values) and `visibility`. `list_memory` also accepts `provenance_filter`
+(`session_id`, `actor_id` or both). Every filter is applied before ranking, so `top_k`
+returns up to that many matching thoughts, and a `search_memory` response with filters
+carries a `filtered` block that repeats the filters you sent. One limit: keyword (BM25)
+scores are computed over the whole store, so a thought a filter excludes can still change
+an included thought's keyword score, and with it which included thoughts are returned and
+in what order; it never appears in the results. Every filter is applied before the order,
+the limit and the offset, so pages stay full and partition the matching thoughts.
+Provenance is an unverified hint recorded by whoever wrote the thought, not an identity
+this server checks, and no tool of this server writes it, so on a store written only
+through this server provenance_filter matches nothing.
+
+`list_edges` also accepts `scopes`, which keeps only edges whose two endpoints both exist
+and are in one of the listed scopes, and `offset`; the response carries the `limit` and
+`offset` that were applied. Every filter is applied before the limit and the offset, so
+pages stay full and partition the matching edges.
+`engrava://recent/{+scopes}` and the `scopes` argument of `summarize_recent_memory` read
+the most recently written or changed thoughts of the scopes you name: scope names, or
+`_default` for the default scope, separated by commas, as in `role-a,_default`.
+`query_memory` reads every scope: FIND has no scope or metadata predicate, so it reads
+every scope; for a scoped read use list_memory (thoughts) or list_edges (edges).
+`search_keywords` searches every scope and takes no filter; use search_memory with scopes
+for a scoped search.
 
 `get_edges` traverses a thought's edges by direction (`IN` / `OUT` / `BOTH`);
 with `limit`, at most that many edges, the highest-weight ones first, and

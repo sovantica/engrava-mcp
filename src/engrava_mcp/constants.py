@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BeforeValidator, Field, Strict
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, Strict, model_validator
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 #: Direction of edge traversal for ``get_edges``.  ``OUT`` follows edges whose
 #: source is the given thought, ``IN`` follows edges whose target is it, and
@@ -221,6 +224,11 @@ CycleFilterBound = Annotated[
 METADATA_FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 
 
+#: A field path in a thought's metadata, as a filter names it: one or more field
+#: names joined by dots, for example ``source.kind``.
+METADATA_PATH_PATTERN = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$")
+
+
 #: Longest ``essence`` engrava stores, in characters.
 MAX_ESSENCE_LENGTH = 200
 
@@ -276,8 +284,8 @@ _WHITESPACE_CLASS = (
 SuppliedId = Annotated[str, Field(pattern=f"[^{_WHITESPACE_CLASS}]")]
 
 
-def _state_metadata_key_rule(schema: dict[str, Any]) -> None:
-    """Move the key rule of an edge's metadata from ``patternProperties`` to ``propertyNames``.
+def _state_key_rule(pattern: str, stray: str) -> Callable[[dict[str, Any]], None]:
+    """Build the edit that moves a dictionary's key rule into ``propertyNames``.
 
     Pydantic turns a pattern on a dictionary's key type into
     ``patternProperties``, which a JSON Schema validator reads as "keys matching
@@ -292,16 +300,29 @@ def _state_metadata_key_rule(schema: dict[str, Any]) -> None:
     second clause refuses it in every dialect.
 
     Args:
-        schema: The JSON schema pydantic generated for the dictionary; edited
-            in place.
+        pattern: The key pattern, anchored.
+        stray: A character class that matches any character the pattern's keys
+            may not contain.
+
+    Returns:
+        A function that edits the schema pydantic generated, in place.
 
     """
-    (value_schema,) = schema.pop("patternProperties").values()
-    schema["additionalProperties"] = value_schema
-    schema["propertyNames"] = {
-        "pattern": METADATA_FIELD_NAME_PATTERN.pattern,
-        "not": {"pattern": "[^A-Za-z0-9_]"},
-    }
+
+    def state(schema: dict[str, Any]) -> None:
+        (value_schema,) = schema.pop("patternProperties").values()
+        schema["additionalProperties"] = value_schema
+        schema["propertyNames"] = {"pattern": pattern, "not": {"pattern": stray}}
+
+    return state
+
+
+#: The key rule of an edge's metadata and of a thought's metadata: simple field names.
+_state_metadata_key_rule = _state_key_rule(METADATA_FIELD_NAME_PATTERN.pattern, "[^A-Za-z0-9_]")
+
+
+#: The key rule of a metadata filter: a field path.
+_state_metadata_path_rule = _state_key_rule(METADATA_PATH_PATTERN.pattern, "[^A-Za-z0-9_.]")
 
 
 #: The ``metadata`` of an edge written through ``link_thoughts``: keys are simple
@@ -317,8 +338,114 @@ EdgeMetadata = Annotated[
 
 
 #: The fields ``update_thought`` can clear.  Among the fields that tool updates,
-#: only ``confidence`` is nullable in engrava.
-ClearableThoughtField = Literal["confidence"]
+#: ``confidence`` and ``metadata`` are the ones engrava lets be emptied.
+ClearableThoughtField = Literal["confidence", "metadata"]
+
+
+#: The grammar of a memory scope name, repeated from engrava, which exports it only
+#: from a module this server may not import.  A name is 1 to 64 characters of
+#: lowercase letters, digits and ``_ . : -``, starting with a letter or digit.  A
+#: test pins this string equal to engrava's.  Pydantic applies it with ``$`` as the
+#: end of the input, so a name with a trailing newline is refused.
+SCOPE_NAME_PATTERN = "^[a-z0-9][a-z0-9_.:-]{0,63}$"
+
+
+#: What a scope name is, in the words of a refusal and of a description.
+SCOPE_NAME_RULE = (
+    "1 to 64 characters of lowercase letters, digits and the characters _ . : -, "
+    "starting with a letter or a digit"
+)
+
+
+#: The metadata key that carries a thought's scope.  It is set by the ``scope``
+#: argument and kept by ``update_thought``, so a caller's ``metadata`` may not name it.
+SCOPE_METADATA_KEY = "scope"
+
+
+#: What a resource URI or a prompt argument writes for the default scope.  A URI has
+#: no JSON ``null``, and no scope name can be this, because a name starts with a
+#: letter or a digit.
+DEFAULT_SCOPE_LITERAL = "_default"
+
+
+#: A memory scope name supplied over the wire.  The default scope is ``None`` where
+#: a tool takes ``ScopeName | None``.  Scope is a label for organising memory, not
+#: access control.
+ScopeName = Annotated[str, Field(pattern=SCOPE_NAME_PATTERN)]
+
+
+#: The scopes a read selects: at least one item, each a scope name or ``null`` for
+#: the default scope.  Used as ``Scopes | None``; omitted or ``null`` means every scope.
+Scopes = Annotated[list[ScopeName | None], Field(min_length=1)]
+
+
+#: A thought's ``metadata`` on ``store_thought`` and ``update_thought``: keys are
+#: simple field names, and a value is a JSON scalar or an object of the same shape.
+#: Arrays are refused.  The schema states the top level; the tool body checks the
+#: nested levels, because a recursive schema is not read by every client.
+ThoughtMetadata = Annotated[
+    dict[
+        Annotated[str, Field(pattern=METADATA_FIELD_NAME_PATTERN.pattern)],
+        JsonScalar | dict[str, object],
+    ],
+    Field(json_schema_extra=_state_metadata_key_rule),
+]
+
+
+#: A ``metadata_equals`` filter on a thought: field path to the required scalar.
+MetadataPathEquals = Annotated[
+    dict[Annotated[str, Field(pattern=METADATA_PATH_PATTERN.pattern)], JsonScalar],
+    Field(json_schema_extra=_state_metadata_path_rule),
+]
+
+
+#: A ``metadata_in`` filter on a thought: field path to the list of allowed scalars.
+MetadataPathIn = Annotated[
+    dict[Annotated[str, Field(pattern=METADATA_PATH_PATTERN.pattern)], list[JsonScalar]],
+    Field(json_schema_extra=_state_metadata_path_rule),
+]
+
+
+class EmptyProvenanceFilterError(ValueError):
+    """A ``provenance_filter`` that names no identity to match.
+
+    A distinct type, so the refusal is recognised by what it is when it is
+    reported, not by its text.  Pydantic reports it as a ``value_error`` whose
+    context carries this exception.
+    """
+
+
+class ProvenanceFilter(BaseModel):
+    """The ``provenance_filter`` of ``list_memory``: the identity a thought's provenance records.
+
+    Provenance is an unverified hint the writer recorded, not an identity this
+    server checks.  The two keys are the scalar identity fields of engrava's
+    provenance record.  Each is text when given; a ``null`` is refused, and at
+    least one key must be given.
+    """
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"minProperties": 1})
+
+    # Absent is allowed and null is not, so the default is not a str: the keys the
+    # caller gave are ``model_fields_set``, and the compiler reads only those.
+    session_id: str = Field(default=None)  # type: ignore[assignment]  # absent, never null
+    actor_id: str = Field(default=None)  # type: ignore[assignment]  # absent, never null
+
+    @model_validator(mode="after")
+    def _name_an_identity(self) -> ProvenanceFilter:
+        """Refuse a filter that has no key to match.
+
+        Returns:
+            The filter itself.
+
+        Raises:
+            EmptyProvenanceFilterError: If no key was given.
+
+        """
+        if not self.model_fields_set:
+            msg = "provenance_filter must name session_id, actor_id or both"
+            raise EmptyProvenanceFilterError(msg)
+        return self
 
 
 #: Default number of thoughts the ``summarize_recent_memory`` prompt asks

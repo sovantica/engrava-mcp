@@ -150,6 +150,8 @@ class TestOmittedAndNullLeaveTheValue:
             "priority": "P1",
             "lifecycle_status": "CREATED",
             "confidence": 0.7,
+            "scope": None,
+            "visibility": "selective",
         }
 
     async def test_null_leaves_it(self, seeded: SqliteEngravaCore) -> None:
@@ -311,10 +313,18 @@ class TestTheSchemaDescribesIt:
         array = properties["clear"]["anyOf"][0]
         assert (array["type"], array["items"]) == (
             "array",
-            {"const": "confidence", "type": "string"},
+            {"enum": ["confidence", "metadata"], "type": "string"},
         )
         assert "clear" not in tools["update_thought"].input_schema.get("required", [])
-        for name in ("essence", "content", "priority", "lifecycle_status", "confidence"):
+        for name in (
+            "essence",
+            "content",
+            "priority",
+            "lifecycle_status",
+            "confidence",
+            "metadata",
+            "visibility",
+        ):
             assert "null" in properties[name]["description"], name
             assert "unchanged" in properties[name]["description"], name
         assert "description" not in properties["thought_id"]

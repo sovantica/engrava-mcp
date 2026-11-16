@@ -351,7 +351,7 @@ class TestListEdges:
             async with _tool_errors():
                 await list_edges_impl(edge_store, metadata_equals={"topic": {"nested": 1}})  # type: ignore[dict-item]
         text = str(excinfo.value)
-        assert "metadata filter is invalid" in text.lower()
+        assert text.startswith("metadata_equals has a value that is not accepted, at 'topic'")
         assert "FieldOp" not in text
         assert "$" not in text
 

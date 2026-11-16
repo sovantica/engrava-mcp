@@ -9,12 +9,14 @@ from engrava import ConnectionQuarantinedError, LifecycleStatus
 
 from engrava_mcp.constants import DEFAULT_TOP_K, MAX_TOP_K
 from engrava_mcp.errors import _check_bound
+from engrava_mcp.tools.filters import thought_filter
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
-    from engrava import Priority, ThoughtRecord, ThoughtType
+    from engrava import Priority, ThoughtType, ThoughtVisibility
 
+    from engrava_mcp.constants import JsonScalar
     from engrava_mcp.read_only import ReadOnlyMcpStore
 
 
@@ -99,61 +101,48 @@ def _filter_criteria(
     thought_type: ThoughtType | None,
     lifecycle_status: LifecycleStatus | None,
     priority: Priority | None,
-) -> dict[str, str]:
-    """Collect the active thought filters as a JSON-friendly mapping.
+    visibility: ThoughtVisibility | None = None,
+    scopes: Sequence[str | None] | None = None,
+    metadata_equals: Mapping[str, JsonScalar] | None = None,
+    metadata_in: Mapping[str, Sequence[JsonScalar]] | None = None,
+) -> dict[str, object]:
+    """Collect the active filters as a JSON-friendly mapping, as the caller sent them.
 
-    Only the filters the caller actually supplied appear in the result;
-    each enum is reduced to its string value so the mapping serialises
-    cleanly into a tool response.
+    Only the filters the caller actually supplied appear in the result; each enum
+    is reduced to its string value so the mapping serialises cleanly into a tool
+    response.  An empty ``metadata_equals`` or ``metadata_in`` mapping is echoed as
+    sent, though it narrows nothing.
 
     Args:
         thought_type: Thought-type filter, or ``None`` if not filtering.
         lifecycle_status: Lifecycle-status filter, or ``None``.
         priority: Priority filter, or ``None``.
+        visibility: Visibility filter, or ``None``.
+        scopes: Scope filter, or ``None``.
+        metadata_equals: Metadata equality filter, or ``None``.
+        metadata_in: Metadata membership filter, or ``None``.
 
     Returns:
-        A dict mapping each supplied filter's field name to its string
-        value.  Empty when no filter was supplied.
+        A dict mapping each supplied filter's argument name to its value.  Empty
+        when no filter was supplied.
 
     """
-    criteria: dict[str, str] = {}
+    criteria: dict[str, object] = {}
     if thought_type is not None:
         criteria["thought_type"] = thought_type.value
     if lifecycle_status is not None:
         criteria["lifecycle_status"] = lifecycle_status.value
     if priority is not None:
         criteria["priority"] = priority.value
+    if visibility is not None:
+        criteria["visibility"] = visibility.value
+    if scopes is not None:
+        criteria["scopes"] = list(scopes)
+    if metadata_equals is not None:
+        criteria["metadata_equals"] = dict(metadata_equals)
+    if metadata_in is not None:
+        criteria["metadata_in"] = {path: list(values) for path, values in metadata_in.items()}
     return criteria
-
-
-def _thought_matches(
-    thought: ThoughtRecord,
-    *,
-    thought_type: ThoughtType | None,
-    lifecycle_status: LifecycleStatus | None,
-    priority: Priority | None,
-) -> bool:
-    """Report whether a thought satisfies every supplied filter.
-
-    A ``None`` filter is not applied, so a thought matches when it equals
-    each filter that *was* supplied (logical AND).  With no filters
-    supplied this trivially returns ``True``.
-
-    Args:
-        thought: The thought record to test.
-        thought_type: Required thought type, or ``None`` to ignore.
-        lifecycle_status: Required lifecycle state, or ``None`` to ignore.
-        priority: Required priority level, or ``None`` to ignore.
-
-    Returns:
-        ``True`` when the thought matches every supplied filter.
-
-    """
-    if thought_type is not None and thought.thought_type is not thought_type:
-        return False
-    if lifecycle_status is not None and thought.lifecycle_status is not lifecycle_status:
-        return False
-    return not (priority is not None and thought.priority is not priority)
 
 
 async def search_memory_impl(
@@ -167,54 +156,53 @@ async def search_memory_impl(
     priority: Priority | None = None,
     recency_now: str | None = None,
     include_archived: bool = False,
+    scopes: Sequence[str | None] | None = None,
+    metadata_equals: Mapping[str, JsonScalar] | None = None,
+    metadata_in: Mapping[str, Sequence[JsonScalar]] | None = None,
+    visibility: ThoughtVisibility | None = None,
 ) -> dict[str, Any]:
     """Run a hybrid ranked search over stored memory.
 
-    This server applies the type, status and priority filters *after*
-    ranking, by its own choice, so that the ``filtered`` block can report
-    how many ranked hits were dropped: the ranked hits are fetched and the
-    ones that do not match every supplied filter are dropped.  Ranking
-    order is preserved and scores are never altered or fabricated — a
-    filtered response simply carries fewer entries than ``top_k`` and
-    reports how many were dropped (see the ``filtered`` block below) so the
-    caller is never misled into reading an empty or short list as "nothing
-    was found".
+    Every filter runs inside engrava's search, before ranking: the thought type,
+    lifecycle status and priority are the search's own parameters, the scope and the
+    metadata predicates one metadata filter, and the visibility its own parameter.  A
+    row a filter excludes takes no slot in any candidate window and adds no score
+    term, so ``top_k`` returns up to that many *matching* thoughts and never a
+    ranking cut down afterwards.  Ranking order is preserved and scores are never
+    altered or fabricated.
 
-    By default the ranker never ranks archived thoughts at all, so a
-    post-rank ``lifecycle_status=ARCHIVED`` filter could never keep
-    anything — it would always report a confident, misleading empty
-    result.  To keep that value reachable, archived thoughts are
-    admitted into the ranked window when ``include_archived`` is true or
-    ``lifecycle_status`` is ``ARCHIVED``.  Archived thoughts are excluded
-    from ranking only when ``include_archived`` is false *and*
-    ``lifecycle_status`` is not ``ARCHIVED``; with ``include_archived``
-    true and ``lifecycle_status=ACTIVE`` they are ranked, then filtered out.
+    One limit is declared: the lexical (BM25) scores are computed over the whole
+    store, so a thought a filter excludes can still change an included thought's
+    keyword score, and with it which included thoughts are returned and in what
+    order.  It can never appear in the result or take a slot.
+
+    By default the ranker never ranks archived thoughts at all.  Archived thoughts
+    are admitted into the ranked window when ``include_archived`` is true or
+    ``lifecycle_status`` is ``ARCHIVED``, which engrava refuses without
+    ``include_archived``.
 
     Each hit carries its ``essence``, read for the whole window in one batch
     after ranking and without counting as an access.  When the batch
     completes, every row has been read before any hook runs, so a hook run
     for one hit cannot change what an earlier or later position was read as.
-    An unfiltered search gives a hit whose record cannot be read a ``None``
-    essence: when its batch fails, the window is read again one id at a
+    A hit whose record cannot be read gets a ``None`` essence, with or without
+    filters: when the batch fails, the window is read again one id at a
     time, which runs the hooks again and lets those reads see what earlier
     hooks wrote (a hit deleted by an earlier hook then gets a ``None``
-    essence).  A filtered search fails the call on a failed record read,
-    since it needs the record to decide.
+    essence, and a hit an earlier hook repaired gets its repaired essence).
 
     Args:
         store: The store to query.
         query_text: Natural-language query text.
-        top_k: Maximum number of ranked results to consider.  Filters are
-            applied to this ranked window, so the returned list may be
-            shorter when filters drop hits.
+        top_k: Maximum number of ranked results to return.
         include_reflections: Whether consolidated reflection thoughts may
             appear in the results.
-        thought_type: When set, keep only hits of this type.
-        lifecycle_status: When set, keep only hits in this lifecycle state.
-            Setting this to ``ARCHIVED`` also admits archived thoughts
-            into the ranked window (see above); any other value leaves the
-            window to ``include_archived``.
-        priority: When set, keep only hits at this priority level.
+        thought_type: When set, rank only thoughts of this type.
+        lifecycle_status: When set, rank only thoughts in this lifecycle state.
+            Setting this to ``ARCHIVED`` also admits archived thoughts into the
+            ranked window; any other value leaves the window to
+            ``include_archived``.
+        priority: When set, rank only thoughts at this priority level.
         recency_now: Optional ISO-8601 timestamp used as "now" for the
             recency signal, letting a stateless consumer score recency by
             transaction time instead of a cognitive-cycle clock.  This
@@ -227,23 +215,28 @@ async def search_memory_impl(
         include_archived: When true, archived thoughts are admitted into the
             ranked window alongside the others.  Not a filter: it never
             appears in the ``filtered`` block.
+        scopes: When set, rank only thoughts in these scopes, ``None`` naming the
+            default scope.
+        metadata_equals: Field path to the value the thought's metadata must equal.
+        metadata_in: Field path to the values the thought's metadata may equal.
+        visibility: When set, rank only thoughts with this visibility.
 
     Returns:
         A dict with a ``results`` list of ``{"thought_id", "score",
         "essence"}`` entries (ranking order preserved) and a
         ``backends_used`` list naming the search backends that were
         available for the query.  ``essence`` is ``None`` when the
-        thought was deleted after ranking or its record could not be
-        read (an unfiltered search tolerates that per hit).
-        When at least one filter is supplied, a ``filtered`` block is
-        added carrying the active ``criteria`` and the ``scanned`` /
-        ``matched`` / ``dropped`` counts over the ranked window, so a
-        short or empty list is never mistaken for "no hits ranked".
+        thought was deleted after ranking or its record could not be read.
+        When at least one filter is supplied, a ``filtered`` block carries the
+        active ``criteria``, as the caller sent them.  A short list means fewer
+        matching thoughts ranked.
 
     Raises:
         OutOfRangeBoundError: If ``top_k`` is outside its accepted range.
         InvalidRecencyArgumentError: If ``recency_now`` is not a valid
             ISO-8601 timestamp.
+        ToolError: Naming the argument and the path, if a metadata path or value
+            is refused.
         ConnectionQuarantinedError: If the connection is quarantined.
 
     """
@@ -254,48 +247,34 @@ async def search_memory_impl(
         include_reflections=include_reflections,
         recency_now=recency_now,
         include_archived=include_archived or lifecycle_status is LifecycleStatus.ARCHIVED,
+        thought_type=thought_type.value if thought_type is not None else None,
+        lifecycle_status=lifecycle_status.value if lifecycle_status is not None else None,
+        priority=priority.value if priority is not None else None,
+        filters=thought_filter(scopes, metadata_equals, metadata_in),
+        thought_visibility=visibility.value if visibility is not None else None,
     )
-    backends_used = sorted(result.backends_used)
-
+    essences = await _essences_tolerating_failures(
+        store, [thought_id for thought_id, _score in result.results]
+    )
+    response: dict[str, Any] = {
+        "results": [
+            {"thought_id": thought_id, "score": score, "essence": essence}
+            for (thought_id, score), essence in zip(result.results, essences, strict=True)
+        ],
+        "backends_used": sorted(result.backends_used),
+    }
     criteria = _filter_criteria(
         thought_type=thought_type,
         lifecycle_status=lifecycle_status,
         priority=priority,
+        visibility=visibility,
+        scopes=scopes,
+        metadata_equals=metadata_equals,
+        metadata_in=metadata_in,
     )
-    hit_ids = [thought_id for thought_id, _score in result.results]
-    if not criteria:
-        essences = await _essences_tolerating_failures(store, hit_ids)
-        return {
-            "results": [
-                {"thought_id": thought_id, "score": score, "essence": essence}
-                for (thought_id, score), essence in zip(result.results, essences, strict=True)
-            ],
-            "backends_used": backends_used,
-        }
-
-    async with _reads_without_access(store):
-        records = await store.get_thoughts(hit_ids)
-    kept: list[dict[str, Any]] = []
-    for (thought_id, score), thought in zip(result.results, records, strict=True):
-        if thought is not None and _thought_matches(
-            thought,
-            thought_type=thought_type,
-            lifecycle_status=lifecycle_status,
-            priority=priority,
-        ):
-            kept.append({"thought_id": thought_id, "score": score, "essence": thought.essence})
-
-    scanned = len(result.results)
-    return {
-        "results": kept,
-        "backends_used": backends_used,
-        "filtered": {
-            "criteria": criteria,
-            "scanned": scanned,
-            "matched": len(kept),
-            "dropped": scanned - len(kept),
-        },
-    }
+    if criteria:
+        response["filtered"] = {"criteria": criteria}
+    return response
 
 
 async def search_keywords_impl(

@@ -10,6 +10,7 @@ from engrava import (
     EdgeType,
     FieldOp,
     FieldPredicate,
+    InvalidFilterError,
     InvalidFilterPathError,
     MetadataFilter,
 )
@@ -21,6 +22,7 @@ from engrava_mcp.constants import (
     INITIAL_CYCLE,
     MAX_PAGE_LIMIT,
     METADATA_FIELD_NAME_PATTERN,
+    SQLITE_MAX_BOUND_INT,
 )
 from engrava_mcp.errors import (
     _DELETE_BUSY_MESSAGE,
@@ -30,9 +32,12 @@ from engrava_mcp.errors import (
     _check_bound,
     _invalidate_edge_guard,
 )
+from engrava_mcp.tools.filters import scope_predicate, value_refusal
 from engrava_mcp.tools.timestamps import parse_valid_until
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from engrava import KnowledgeSource, SqliteEngravaCore
 
     from engrava_mcp.constants import EdgeDirection, JsonScalar
@@ -115,14 +120,20 @@ def _metadata_filter(
 
     Raises:
         InvalidFilterPathError: If a key is not a simple field name.
-        InvalidFilterError: If a value is not an accepted scalar.
+        ToolError: Naming the argument and the path, if a value is not an accepted scalar.
 
     """
     predicates: list[FieldPredicate] = []
-    for key, value in (metadata_equals or {}).items():
-        predicates.append(FieldPredicate(_metadata_path(key), FieldOp.EQ, value))
-    for key, values in (metadata_in or {}).items():
-        predicates.append(FieldPredicate(_metadata_path(key), FieldOp.IN, tuple(values)))
+    for argument, op, entries in (
+        ("metadata_equals", FieldOp.EQ, metadata_equals or {}),
+        ("metadata_in", FieldOp.IN, {k: tuple(v) for k, v in (metadata_in or {}).items()}),
+    ):
+        for key, value in entries.items():
+            path = _metadata_path(key)
+            try:
+                predicates.append(FieldPredicate(path, op, value))
+            except InvalidFilterError as exc:
+                raise value_refusal(argument, key) from exc
     if not predicates:
         return None
     return MetadataFilter(predicates)
@@ -156,6 +167,8 @@ async def list_edges_impl(
     metadata_equals: dict[str, JsonScalar] | None = None,
     metadata_in: dict[str, list[JsonScalar]] | None = None,
     limit: int = DEFAULT_EDGE_LIST_LIMIT,
+    offset: int = 0,
+    scopes: Sequence[str | None] | None = None,
 ) -> dict[str, Any]:
     """List edges with optional filters.
 
@@ -171,6 +184,10 @@ async def list_edges_impl(
     :func:`link_thoughts_impl` stamps ``created_cycle = 0``, so this server's
     own edges come back in descending ``edge_id`` order.
 
+    The scope and the edge metadata are applied in the store's query before the
+    limit and the offset, so a page is full whenever enough matching edges remain
+    and the pages partition the matches while the matching set does not change.
+
     Args:
         store: The store to query.
         edge_type: When set, keep only edges of this relationship type.
@@ -180,28 +197,41 @@ async def list_edges_impl(
         metadata_in: Field-name to allowed-values mapping applied to each
             edge's metadata (the field must equal one of the values).
         limit: Maximum number of edges to return.
+        offset: Number of leading edges to skip (page start).
+        scopes: When set, keep only edges whose two endpoints both exist and are in
+            these scopes, ``None`` naming the default scope.  The scope is the
+            endpoints' own metadata, not the edge's, so it is a separate filter
+            from ``metadata_equals`` and ``metadata_in``, and the two combine with
+            ``AND``.
 
     Returns:
         A dict with an ``edges`` list of JSON-serialisable edge records
         (each including its ``metadata``, ordered by descending
-        ``created_cycle`` and then descending ``edge_id``) and their ``count``.
+        ``created_cycle`` and then descending ``edge_id``), their ``count``, and
+        the ``limit`` and ``offset`` that were applied.
 
     Raises:
-        OutOfRangeBoundError: If ``limit`` is outside its accepted range.
+        OutOfRangeBoundError: If ``limit`` or ``offset`` is outside its accepted
+            range.
         InvalidFilterPathError: If a metadata key is not a simple field name.
-        InvalidFilterError: If a metadata value is not an accepted scalar.
+        ToolError: Naming the argument and the path, if a metadata value is refused.
 
     """
     _check_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
+    _check_bound("offset", offset, minimum=0, maximum=SQLITE_MAX_BOUND_INT)
     filters = _metadata_filter(metadata_equals, metadata_in)
     edges = await store.list_edges(
         edge_type=edge_type,
         source=source,
         filters=filters,
+        endpoint_filters=(
+            MetadataFilter([scope_predicate(scopes)]) if scopes is not None else None
+        ),
         limit=limit,
+        offset=offset,
     )
     serialised = [edge.model_dump(mode="json") for edge in edges]
-    return {"edges": serialised, "count": len(serialised)}
+    return {"edges": serialised, "count": len(serialised), "limit": limit, "offset": offset}
 
 
 async def link_thoughts_impl(

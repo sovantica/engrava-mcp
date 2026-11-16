@@ -7,45 +7,55 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from engrava import SqliteEngravaCore
 
-#: What no verification of the hash chain can cover, listed in every response.
-#: An entry's hash is computed from its sequence number, mutation type, target,
-#: recorded change and the hash of the entry before it, joined with a separator
-#: that is not escaped, so text moved from one field into the next is not found.
-#: It does not cover the entry's identifier or timestamp, and a chain cannot show
-#: that its newest entries are still there. The contract fixes the list at these two
-#: strings; the identifier is stated in the tool description and the README instead.
+#: What the check cannot cover, listed in every response. Each string is a limit
+#: of the check itself, true whether or not the journal holds such entries:
+#: a chain cannot show that its newest entries are still there or that every hash
+#: was recomputed; entries in the earlier hash format (written before engrava
+#: 0.8.0) do not bind their identifiers, timestamps, field boundaries or the exact
+#: stored text of the change; and the check covers the whole journal as recorded
+#: when it starts, so an entry added while it runs is left to the next call.
 JOURNAL_NOT_CHECKED = (
     "entries removed from the end of the journal",
-    "entry timestamps",
+    "a journal rewritten with every hash recomputed",
+    (
+        "entries in the earlier hash format: their identifiers, timestamps, "
+        "field boundaries and exact stored text"
+    ),
+    "entries added while the check runs",
 )
 
 
 async def verify_journal_impl(store: SqliteEngravaCore) -> dict[str, Any]:
     """Verify the journal's hash chain and report what was and was not checked.
 
-    The store's check reads the whole recorded chain, one hash per entry,
-    whether or not journaling is currently enabled.  No bound is applied: a
-    check of a prefix would report "verified" for a journal it had not read.
+    The store's check reads the whole journal as recorded when it starts, one
+    hash per entry, whether or not journaling is currently enabled.  This wrapper
+    applies no bound of its own and asks for the whole check (a check of a prefix
+    would report "verified" for a journal it had not read); engrava checks up to
+    the highest sequence present when it starts, so an entry added while it runs
+    is left to the next call.
 
     Args:
         store: The read-write store whose journal to verify.
 
     Returns:
-        A dict with ``status`` (``empty`` when no entry was checked, whatever
-        the store says about validity; otherwise ``verified`` or ``broken``),
-        ``entries_checked``, ``first_invalid_sequence`` and ``error`` (both
-        ``None`` unless the chain is broken; ``error`` is a fixed sentence naming
-        the sequence, never the store's own text, which can echo stored values), and
-        ``not_checked``, always the same two limits.
+        A dict with ``status`` (``broken`` whenever the store says the chain is
+        not valid, even when no entry was checked; ``empty`` when it is valid and
+        no entry was checked; otherwise ``verified``), ``entries_checked``,
+        ``legacy_entries`` (the store's count of entries accepted in the earlier
+        hash format), ``first_invalid_sequence`` and ``error`` (both ``None``
+        unless the chain is broken; ``error`` is a fixed sentence naming the
+        sequence when there is one, never the store's own text, which can echo
+        stored values), and ``not_checked``, always the same four limits.
 
     """
     result = await store.verify_journal()
-    if result.entries_checked == 0:
-        status = "empty"
-    elif result.valid:
-        status = "verified"
-    else:
+    if not result.valid:
         status = "broken"
+    elif result.entries_checked == 0:
+        status = "empty"
+    else:
+        status = "verified"
     error = None
     if status == "broken":
         where = (
@@ -55,11 +65,12 @@ async def verify_journal_impl(store: SqliteEngravaCore) -> dict[str, Any]:
         )
         error = (
             f"The hash chain of the journal is broken{where}: an entry does not match "
-            "its recorded hash or its link to the entry before it."
+            "its recorded hash or its link to the entry before it, or cannot be read."
         )
     return {
         "status": status,
         "entries_checked": result.entries_checked,
+        "legacy_entries": result.legacy_entries,
         "first_invalid_sequence": result.first_invalid_sequence,
         "error": error,
         "not_checked": list(JOURNAL_NOT_CHECKED),

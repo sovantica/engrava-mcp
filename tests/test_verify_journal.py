@@ -4,11 +4,16 @@ What these tests pin, over the wire unless a test says otherwise:
 
 * the tool takes no arguments, carries the read-only hint, and exists only in
   read-write mode;
-* ``empty`` on a store with no journal entries, whatever the store says about validity;
+* ``empty`` on a store with no journal entries, ``broken`` whenever the store says the
+  chain is not valid, even with no entry checked;
 * ``verified`` on a journal-enabled store after a few writes, also once the store is
   reopened with journaling off;
 * ``broken`` after one journal row is changed in the database, with
-  ``first_invalid_sequence`` naming it;
+  ``first_invalid_sequence`` naming it, for a change to any column of an entry in
+  the second hash format, an unreadable row and a ``sequence_number`` that is text;
+* ``legacy_entries`` counting the entries accepted in the first hash format, and the
+  limits of that format;
+* the entry check covers the journal as recorded when it starts;
 * the call changes nothing;
 * the wording stays within the vocabulary the journal check is described in.
 """
@@ -25,6 +30,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from engrava import JournalIntegrityResult, SqliteEngravaCore
+from engrava.infrastructure.sqlite.journal_writer import JournalWriter
 from mcp.server.mcpserver import MCPServer
 from mcp.types import TextContent
 
@@ -38,8 +44,22 @@ from tests.inprocess_client import connect_client
 if TYPE_CHECKING:
     from mcp import Client
 
-#: What no check of a hash chain can cover.
-NOT_CHECKED = ["entries removed from the end of the journal", "entry timestamps"]
+#: The limits of the check itself, in every response.
+NOT_CHECKED = [
+    "entries removed from the end of the journal",
+    "a journal rewritten with every hash recomputed",
+    (
+        "entries in the earlier hash format: their identifiers, timestamps, "
+        "field boundaries and exact stored text"
+    ),
+    "entries added while the check runs",
+]
+
+#: The fixed sentence for a broken journal, without a sequence.
+BROKEN_ERROR = (
+    "The hash chain of the journal is broken: an entry does not match its recorded "
+    "hash or its link to the entry before it, or cannot be read."
+)
 
 #: Words the journal check is never described with (compared case-insensitively).
 RESERVED_WORDS = ("audit", "attest", "compliance", "retention")
@@ -156,22 +176,25 @@ class TestEmpty:
         assert response == {
             "status": "empty",
             "entries_checked": 0,
+            "legacy_entries": 0,
             "first_invalid_sequence": None,
             "error": None,
             "not_checked": NOT_CHECKED,
         }
 
-    @pytest.mark.parametrize("valid", [True, False])
-    async def test_zero_entries_is_empty_whatever_the_store_says_about_validity(
-        self, valid: bool
+    @pytest.mark.parametrize(("valid", "status"), [(True, "empty"), (False, "broken")])
+    async def test_zero_entries_is_empty_only_when_the_store_says_valid(
+        self, valid: bool, status: str
     ) -> None:
         async def verify() -> JournalIntegrityResult:
             return JournalIntegrityResult(valid=valid, entries_checked=0)
 
         store = cast("SqliteEngravaCore", SimpleNamespace(verify_journal=verify))
         response = await verify_journal_impl(store)
-        assert response["status"] == "empty"
+        assert response["status"] == status
         assert response["entries_checked"] == 0
+        assert response["legacy_entries"] == 0
+        assert response["error"] == (None if valid else BROKEN_ERROR)
 
 
 class TestVerified:
@@ -190,6 +213,7 @@ class TestVerified:
         assert response == {
             "status": "verified",
             "entries_checked": len(recorded),
+            "legacy_entries": 0,
             "first_invalid_sequence": None,
             "error": None,
             "not_checked": NOT_CHECKED,
@@ -285,45 +309,100 @@ class TestChangesNothing:
         }
 
 
-class TestWhatTheHashCovers:
-    """The hash covers content and linkage; an entry identifier is outside it."""
+def _full_rows(database: Path) -> list[dict[str, Any]]:
+    """Return every journal row with all its columns, in sequence order."""
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute("SELECT * FROM journal_entry ORDER BY sequence_number").fetchall()
+    return [dict(row) for row in rows]
 
-    async def test_changing_only_an_entry_identifier_still_verifies(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        database = tmp_path / "entry-id.db"
+
+def _rewrite_chain(
+    database: Path,
+    legacy: int,
+    edits: dict[int, dict[str, object]] | None = None,
+    *,
+    also_legacy: tuple[int, ...] = (),
+) -> None:
+    """Rewrite a recorded chain so its first ``legacy`` rows are in the first hash format.
+
+    Each row is read, given ``edits`` (by sequence number, applied before hashing),
+    linked to the row before it and rehashed: in the first format for the first
+    ``legacy`` rows and for the positions in ``also_legacy``, in the second for
+    the others.
+    """
+    previous: str | None = None
+    for position, row in enumerate(_full_rows(database)):
+        row.update((edits or {}).get(row["sequence_number"], {}))
+        row["parent_hash"] = previous
+        if position < legacy or position in also_legacy:
+            row["entry_hash"] = JournalWriter.compute_hash(
+                row["sequence_number"],
+                row["mutation_type"],
+                row["target_id"],
+                json.loads(row["delta"]),
+                row["parent_hash"],
+            )
+        else:
+            row["entry_hash"] = JournalWriter.compute_entry_hash(
+                sequence_number=row["sequence_number"],
+                entry_id=row["entry_id"],
+                mutation_type=row["mutation_type"],
+                target_id=row["target_id"],
+                delta_text=row["delta"],
+                parent_hash=row["parent_hash"],
+                created_at=row["created_at"],
+            )
+        previous = row["entry_hash"]
+        _change(
+            database,
+            "UPDATE journal_entry SET entry_id = ?, mutation_type = ?, target_id = ?, "
+            "delta = ?, parent_hash = ?, entry_hash = ?, created_at = ? "
+            "WHERE sequence_number = ?",
+            row["entry_id"],
+            row["mutation_type"],
+            row["target_id"],
+            row["delta"],
+            row["parent_hash"],
+            row["entry_hash"],
+            row["created_at"],
+            row["sequence_number"],
+        )
+
+
+class TestSecondFormatCoverage:
+    """An edit to any column of an entry written by engrava 0.8.0 is found."""
+
+    async def _break(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, statement: str, *parameters: object
+    ) -> tuple[dict[str, Any], int]:
+        database = tmp_path / "second.db"
         _use_journal_config(monkeypatch, database)
         async with connect_client(build_server()) as client:
             await _write_thoughts(client, 4)
-            _change(
-                database,
-                "UPDATE journal_entry SET entry_id = 'replaced' WHERE sequence_number = 2",
-            )
-            response = await _verify(client)
-        assert response["status"] == "verified"
+            target = _journal_rows(database)[1][0]
+            _change(database, statement, *parameters, target)
+            return await _verify(client), target
 
-    async def test_the_description_and_readme_say_so(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("column", "value"),
+        [("entry_id", "replaced"), ("created_at", "2001-01-01T00:00:00+00:00")],
+    )
+    async def test_changing_only_one_column_is_found(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, column: str, value: str
     ) -> None:
-        _use_bare_route(monkeypatch, tmp_path / "covers.db")
-        async with connect_client(build_server()) as client:
-            tool = next(t for t in (await client.list_tools()).tools if t.name == "verify_journal")
-        assert tool.description is not None
-        assert "entry identifiers, which are not part of the hash" in tool.description
-        assert "that is not escaped, so text moved from one field into the next is not" in (
-            tool.description
+        response, target = await self._break(
+            monkeypatch,
+            tmp_path,
+            f"UPDATE journal_entry SET {column} = ? WHERE sequence_number = ?",  # noqa: S608 -- column is a test parameter
+            value,
         )
-        readme = README.read_text(encoding="utf-8")
-        assert "Entry identifiers and timestamps are not part of the hash." in readme
-        assert "separator that is not escaped, so text moved from one field into the next" in readme
-        assert "a change to those" not in tool.description
-        assert "a change to those" not in readme
+        assert response["status"] == "broken"
+        assert response["first_invalid_sequence"] == target
 
-    async def test_text_moved_across_a_field_boundary_still_verifies(
+    async def test_text_moved_across_a_field_boundary_is_found(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        # The hash joins the fields with a separator that is not escaped, so moving
-        # text from the target into the mutation type leaves the joined text alone.
         database = tmp_path / "boundary.db"
         _use_journal_config(monkeypatch, database)
         async with connect_client(build_server()) as client:
@@ -348,8 +427,379 @@ class TestWhatTheHashCovers:
                 sequence,
             )
             response = await _verify(client)
+        assert response["status"] == "broken"
+        assert response["first_invalid_sequence"] == sequence
+
+    async def test_a_delta_rewritten_to_an_equal_value_is_found(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "whitespace.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            target, delta = _journal_rows(database)[1]
+            _change(
+                database,
+                "UPDATE journal_entry SET delta = ? WHERE sequence_number = ?",
+                json.dumps(json.loads(delta), indent=2),
+                target,
+            )
+            response = await _verify(client)
+        assert response["status"] == "broken"
+        assert response["first_invalid_sequence"] == target
+
+
+class TestLegacyEntries:
+    """Entries in the first hash format verify, are counted, and carry that format's limits."""
+
+    @pytest.mark.parametrize("legacy", [1, 2, 3])
+    async def test_a_legacy_prefix_verifies_and_is_counted(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: int
+    ) -> None:
+        database = tmp_path / "legacy.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            _rewrite_chain(database, legacy)
+            response = await _verify(client)
+        assert response == {
+            "status": "verified",
+            "entries_checked": len(_journal_rows(database)),
+            "legacy_entries": legacy,
+            "first_invalid_sequence": None,
+            "error": None,
+            "not_checked": NOT_CHECKED,
+        }
+
+    async def test_a_first_format_row_after_a_second_format_row_is_broken(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "late-legacy.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            late = _journal_rows(database)[2][0]
+            _rewrite_chain(database, 1, also_legacy=(2,))
+            response = await _verify(client)
+        assert response["status"] == "broken"
+        assert response["first_invalid_sequence"] == late
+        assert response["legacy_entries"] == 1
+        assert response["error"] == BROKEN_ERROR.replace("broken:", f"broken at sequence {late}:")
+
+    async def test_a_broken_result_passes_the_stores_count_on(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "broken-count.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            _rewrite_chain(database, 2)
+            target = _journal_rows(database)[3][0]
+            _change(
+                database,
+                "UPDATE journal_entry SET mutation_type = 'x' WHERE sequence_number = ?",
+                target,
+            )
+            response = await _verify(client)
+        assert response["status"] == "broken"
+        assert response["first_invalid_sequence"] == target
+        assert response["legacy_entries"] == 2
+
+    async def test_the_legacy_count_is_passed_through_for_each_status(self) -> None:
+        async def verify() -> JournalIntegrityResult:
+            return JournalIntegrityResult(
+                valid=False,
+                entries_checked=5,
+                first_invalid_sequence=6,
+                error_message="not shown",
+                legacy_entries=4,
+            )
+
+        store = cast("SqliteEngravaCore", SimpleNamespace(verify_journal=verify))
+        response = await verify_journal_impl(store)
+        assert response["status"] == "broken"
+        assert response["legacy_entries"] == 4
+        assert "not shown" not in json.dumps(response)
+
+    @pytest.mark.parametrize(
+        ("column", "value"),
+        [("entry_id", "replaced"), ("created_at", "2001-01-01T00:00:00+00:00")],
+    )
+    async def test_the_first_format_does_not_cover_an_identifier_or_a_timestamp(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, column: str, value: str
+    ) -> None:
+        database = tmp_path / f"legacy-{column}.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            _rewrite_chain(database, 3)
+            _change(
+                database,
+                f"UPDATE journal_entry SET {column} = ? WHERE sequence_number = ?",  # noqa: S608 -- column is a test parameter
+                value,
+                _journal_rows(database)[1][0],
+            )
+            response = await _verify(client)
         assert response["status"] == "verified"
-        assert response["entries_checked"] == len(_journal_rows(database))
+        assert response["legacy_entries"] == 3
+
+    async def test_the_first_format_does_not_cover_a_field_boundary(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "legacy-boundary.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            stored = await client.call_tool(
+                "store_thought",
+                {"essence": "e", "content": "c", "thought_id": "part1|part2"},
+            )
+            assert not stored.is_error, _text(stored)
+            await _write_thoughts(client, 2)
+            _rewrite_chain(database, 2)
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                row = connection.execute(
+                    "SELECT sequence_number, mutation_type FROM journal_entry "
+                    "WHERE target_id = 'part1|part2'"
+                ).fetchone()
+            assert row is not None
+            sequence, mutation_type = row
+            _change(
+                database,
+                "UPDATE journal_entry SET mutation_type = ?, target_id = 'part2' "
+                "WHERE sequence_number = ?",
+                f"{mutation_type}|part1",
+                sequence,
+            )
+            response = await _verify(client)
+        assert response["status"] == "verified"
+        assert response["legacy_entries"] == 2
+
+    async def test_the_first_format_does_not_cover_the_stored_text_of_a_delta(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "legacy-delta.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            _rewrite_chain(database, 3)
+            target, delta = _journal_rows(database)[1]
+            _change(
+                database,
+                "UPDATE journal_entry SET delta = ? WHERE sequence_number = ?",
+                json.dumps(json.loads(delta), indent=2),
+                target,
+            )
+            response = await _verify(client)
+        assert response["status"] == "verified"
+        assert response["legacy_entries"] == 3
+
+    async def test_the_first_format_does_not_tell_an_empty_target_from_a_missing_one(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "legacy-target.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            target = _journal_rows(database)[1][0]
+            _rewrite_chain(database, 3, {target: {"target_id": ""}})
+            assert _full_rows(database)[1]["target_id"] == ""
+            assert (await _verify(client))["status"] == "verified"
+            _change(
+                database,
+                "UPDATE journal_entry SET target_id = NULL WHERE sequence_number = ?",
+                target,
+            )
+            response = await _verify(client)
+        assert response["status"] == "verified"
+        assert response["legacy_entries"] == 3
+
+
+class TestUnreadableRows:
+    """A row that cannot be read is ``broken`` at its sequence, with nothing stored in the error."""
+
+    @pytest.mark.parametrize(
+        ("column", "value"),
+        [
+            ("delta", "text that is not JSON"),
+            ("mutation_type", b"\xff\xfeblob"),
+            ("entry_id", b"x"),
+        ],
+    )
+    async def test_an_unreadable_column_is_broken_at_its_row(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        column: str,
+        value: str | bytes,
+    ) -> None:
+        database = tmp_path / f"unreadable-{column}.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 4)
+            target = _journal_rows(database)[1][0]
+            _change(
+                database,
+                f"UPDATE journal_entry SET {column} = ? WHERE sequence_number = ?",  # noqa: S608 -- column is a test parameter
+                value,
+                target,
+            )
+            response = await _verify(client)
+        assert response["status"] == "broken"
+        assert response["first_invalid_sequence"] == target
+        assert response["error"] == BROKEN_ERROR.replace("broken:", f"broken at sequence {target}:")
+        assert "text that is not JSON" not in json.dumps(response)
+        assert column not in json.dumps(response)
+
+    async def test_a_text_sequence_number_is_broken_with_nothing_checked(
+        self, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "text-sequence.db"
+        config_path = tmp_path / "text-sequence.yaml"
+        config_path.write_text(
+            f"database:\n  path: {database}\njournal:\n  enabled: true\n", encoding="utf-8"
+        )
+        store = await SqliteEngravaCore.from_config(str(config_path))
+        try:
+            server = MCPServer("verify-journal-text-sequence")
+            provider = StoreProvider()
+            provider.set(store)
+            register_tools(server, provider, read_only=False)
+            async with connect_client(server) as client:
+                await _write_thoughts(client, 3)
+                _change(
+                    database,
+                    "UPDATE journal_entry SET sequence_number = 'abc' WHERE sequence_number = 2",
+                )
+                before = store._db.total_changes
+                response = await _verify(client)
+                assert store._db.total_changes == before
+        finally:
+            await store.close()
+        assert response == {
+            "status": "broken",
+            "entries_checked": 0,
+            "legacy_entries": 0,
+            "first_invalid_sequence": None,
+            "error": BROKEN_ERROR,
+            "not_checked": NOT_CHECKED,
+        }
+        assert "abc" not in json.dumps(response)
+        assert "sequence_number" not in json.dumps(response)
+
+
+class TestConcurrentAppend:
+    """The check covers the journal as recorded when it starts."""
+
+    async def test_an_entry_added_while_it_runs_is_left_to_the_next_call(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "concurrent.db"
+        _use_journal_config(monkeypatch, database)
+        original = JournalWriter._text_codec
+        armed = False
+        appended: list[int] = []
+
+        async def paused(self: JournalWriter) -> str:
+            nonlocal armed
+            if armed:
+                armed = False
+                # The walk has read its upper bound; add an entry and damage it.
+                stored = await client.call_tool(
+                    "store_thought", {"essence": "late", "content": "late"}
+                )
+                assert not stored.is_error, _text(stored)
+                added = _journal_rows(database)[-1][0]
+                appended.append(added)
+                _change(
+                    database,
+                    "UPDATE journal_entry SET delta = 'damaged' WHERE sequence_number = ?",
+                    added,
+                )
+            return await original(self)
+
+        monkeypatch.setattr(JournalWriter, "_text_codec", paused)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 3)
+            before = len(_journal_rows(database))
+            armed = True
+            first = await _verify(client)
+            assert appended, "the entry was never added during the walk"
+            second = await _verify(client)
+        assert first["status"] == "verified"
+        assert first["entries_checked"] == before
+        assert second["status"] == "broken"
+        assert second["first_invalid_sequence"] == appended[0]
+
+
+class TestAWriteOverAnUnreadableTail:
+    """A journaled write over a chain tail whose hash cannot be read is refused by name."""
+
+    async def test_store_thought_reports_a_journal_entry_and_no_stored_text(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "tail.db"
+        _use_journal_config(monkeypatch, database)
+        async with connect_client(build_server()) as client:
+            await _write_thoughts(client, 2)
+            tail = _journal_rows(database)[-1][0]
+            _change(
+                database,
+                "UPDATE journal_entry SET entry_hash = ? WHERE sequence_number = ?",
+                b"\xff\xfeplanted",
+                tail,
+            )
+            refused = await client.call_tool(
+                "store_thought", {"essence": "after", "content": "after"}
+            )
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                written = connection.execute(
+                    "SELECT COUNT(*) FROM thought WHERE essence = 'after'"
+                ).fetchone()
+        assert refused.is_error
+        text = _text(refused)
+        assert "A journal entry could not be read" in text
+        assert "planted" not in text
+        assert "entry_hash" not in text
+        # engrava rolls the whole write back: the thought is not stored either.
+        assert written == (0,)
+
+
+class TestTheDescriptionAndReadme:
+    """The description and README state the second format and the limits of the check."""
+
+    FACTS = (
+        "including its identifier and timestamp",
+        "Entries written before engrava 0.8.0 verify in the earlier format",
+        "identifiers, timestamps, field boundaries or the exact stored text of their change",
+        (
+            "(an equal JSON value written differently, or an empty value in place of a "
+            "missing one, still verifies)"
+        ),
+        "legacy_entries",
+        "cannot be read",
+        "removed from the end of the journal",
+        "rewritten with every hash recomputed",
+        "added while it runs is checked by the next call",
+    )
+
+    async def test_the_description_states_them(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _use_bare_route(monkeypatch, tmp_path / "covers.db")
+        async with connect_client(build_server()) as client:
+            tool = next(t for t in (await client.list_tools()).tools if t.name == "verify_journal")
+        assert tool.description is not None
+        for fact in self.FACTS:
+            assert fact in tool.description, fact
+        assert "not escaped" not in tool.description
+        assert "are not part of the hash" not in tool.description
+
+    def test_the_readme_states_them_too(self) -> None:
+        readme = " ".join(README.read_text(encoding="utf-8").split())
+        for fact in self.FACTS:
+            assert fact.replace("legacy_entries", "`legacy_entries`") in readme, fact
+        assert "not escaped" not in readme
+        assert "are not part of the hash" not in readme
 
 
 class TestTheVocabulary:
@@ -432,7 +882,7 @@ class TestTheVocabulary:
             "`broken`",
             "`empty`",
             "`not_checked`",
-            "entries removed from the end of the journal, and entry timestamps",
+            "a journal rewritten with\nevery hash recomputed",
             "not\noffered in read-only mode",
         ):
             assert fact in readme, fact

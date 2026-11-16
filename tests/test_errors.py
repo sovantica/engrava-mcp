@@ -4155,10 +4155,15 @@ class TestCorruptRecord:
 
     @pytest.mark.parametrize(
         ("kind", "subject"),
-        [("thought", "A stored thought"), ("edge", "A stored edge"), (None, "A stored value")],
+        [
+            ("thought", "A stored thought"),
+            ("edge", "A stored edge"),
+            ("journal_entry", "A journal entry"),
+            (None, "A stored value"),
+        ],
     )
     async def test_the_message_is_chosen_by_record_kind(
-        self, kind: Literal["thought", "edge"] | None, subject: str
+        self, kind: Literal["thought", "edge", "journal_entry"] | None, subject: str
     ) -> None:
         err = CorruptRecordError(
             kind,

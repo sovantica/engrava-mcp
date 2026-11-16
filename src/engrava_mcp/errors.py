@@ -1182,7 +1182,8 @@ def _damaged_record_message(record_kind: str | None) -> str:
 
     Args:
         record_kind: ``CorruptRecordError.record_kind``: ``"thought"``,
-            ``"edge"`` or ``None``; ``None`` reads as a stored value.
+            ``"edge"``, ``"journal_entry"`` or ``None``; ``None`` reads as a stored
+            value.
 
     Returns:
         The client-facing message.
@@ -1192,6 +1193,8 @@ def _damaged_record_message(record_kind: str | None) -> str:
         subject = "A stored thought"
     elif record_kind == "edge":
         subject = "A stored edge"
+    elif record_kind == "journal_entry":
+        subject = "A journal entry"
     else:
         subject = "A stored value"
     return (

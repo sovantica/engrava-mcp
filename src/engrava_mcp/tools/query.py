@@ -75,11 +75,12 @@ async def query_memory_impl(
     query: str,
     *,
     limit: int | None = None,
+    offset: int | None = None,
 ) -> dict[str, Any]:
     """Run a MindQL ``FIND`` query over stored memory.
 
     Only the ``FIND`` command is accepted.  The grammar is
-    ``FIND <table> WHERE <field> <op> '<value>' [LIMIT n]``.
+    ``FIND <table> WHERE <field> <op> '<value>' [LIMIT n] [OFFSET n]``.
 
     Every call is capped at :data:`MAX_PAGE_LIMIT` rows regardless of what
     ``query`` asks for: a query with no ``LIMIT`` clause of its own gets the
@@ -90,9 +91,23 @@ async def query_memory_impl(
     so a caller that wants the query's own ``LIMIT`` honoured must omit the
     argument.
 
-    A query's own ``OFFSET`` is refused before execution when it falls outside
-    ``[0, SQLITE_MAX_BOUND_INT]``, the non-negative half of SQLite's signed
-    64-bit integer range.
+    The same precedence holds for ``offset``: the argument, when supplied,
+    replaces any ``OFFSET`` in ``query`` outright, and the two are never
+    combined.  When it is omitted the query's own ``OFFSET`` applies, and
+    when there is neither no ``OFFSET`` is sent and the offset is 0.  An
+    ``OFFSET`` taken from the query text is refused before execution when it
+    falls outside ``[0, SQLITE_MAX_BOUND_INT]``, the non-negative half of
+    SQLite's signed 64-bit integer range.
+
+    The response echoes the ``limit`` and ``offset`` actually executed.  At
+    engrava 0.8 every ``FIND`` has a total order: the table's id column is
+    appended as a tiebreak unless the query's ``ORDER BY`` already names it,
+    and a ``FIND`` with no ``ORDER BY`` returns rows by descending id.
+    Consecutive pages of the same query therefore return each matching row
+    once while the matching rows and their sort values do not change between
+    calls.  ``valid_now`` is resolved on each call, so a query paged with it
+    can shift when a validity window closes between pages; paging with a fixed
+    ``valid_at '<instant>'`` avoids that.  No ordering is injected.
 
     Args:
         store: The store to query.
@@ -102,9 +117,14 @@ async def query_memory_impl(
             ``[1, MAX_PAGE_LIMIT]`` range. When omitted, the query's own
             ``LIMIT`` is used if present and in range, or ``MAX_PAGE_LIMIT``
             is injected if the query carries none.
+        offset: Optional number of leading rows to skip.  When provided, it
+            overrides any ``OFFSET`` clause present in ``query`` and is
+            validated against ``[0, SQLITE_MAX_BOUND_INT]``.  When omitted, the
+            query's own ``OFFSET`` is used if present, else 0.
 
     Returns:
-        A dict with the result ``columns`` and matching ``rows``.
+        A dict with the result ``columns`` and matching ``rows``, and the
+        ``limit`` and ``offset`` that were executed.
 
     Raises:
         UnsupportedQueryError: If the query is not a ``FIND`` command.
@@ -113,8 +133,9 @@ async def query_memory_impl(
             cannot be returned in a JSON tool result (see that error's
             docstring).
         OutOfRangeBoundError: If ``limit``, or an in-query ``LIMIT`` used in
-            its place, is outside its accepted range; or if the query's own
-            ``OFFSET`` falls outside ``[0, SQLITE_MAX_BOUND_INT]``.
+            its place, is outside its accepted range; or if ``offset``, or
+            the query's own ``OFFSET`` used in its place, falls outside
+            ``[0, SQLITE_MAX_BOUND_INT]``.
         MindQLParseError: If the query is malformed and its own verb is not
             classified as ``FIND`` (see :func:`_query_declares_find`).
         MalformedFindError: If the query's own verb classifies as ``FIND``
@@ -159,14 +180,17 @@ async def query_memory_impl(
         _check_bound("the query's LIMIT clause", parsed.limit, minimum=1, maximum=MAX_PAGE_LIMIT)
         effective = parsed
 
-    # None of the three branches above touches OFFSET -- _with_limit only
-    # replaces limit -- so effective.offset is always parsed.offset here, and
-    # one check after the branch covers all three limit paths at once.
-    # engrava's executor interpolates OFFSET into the SQL text after checking
-    # only that it is not negative, so a value outside SQLite's integer range
-    # would otherwise reach sqlite3 unguarded and raise a raw, unmapped error
-    # instead of this curated one.
-    if effective.offset is not None:
+    # Offset follows the same precedence as limit: the `offset` argument, when
+    # supplied, replaces the query's own OFFSET outright and is never combined
+    # with it.  engrava's executor interpolates OFFSET into the SQL text after
+    # checking only that it is not negative, so a value outside SQLite's
+    # integer range would otherwise reach sqlite3 unguarded and raise a raw,
+    # unmapped error instead of this curated one.  Either source is checked
+    # before the query is built.
+    if offset is not None:
+        _check_bound("offset", offset, minimum=0, maximum=SQLITE_MAX_BOUND_INT)
+        effective = replace(effective, offset=offset)
+    elif effective.offset is not None:
         _check_bound(
             "the query's OFFSET clause", effective.offset, minimum=0, maximum=SQLITE_MAX_BOUND_INT
         )
@@ -186,7 +210,15 @@ async def query_memory_impl(
         result = await store.execute_mindql(effective)
     except MindQLParseError as exc:
         raise UnexecutableQueryError(str(exc)) from exc
-    return {"columns": result.columns, "rows": result.rows}
+    # The echo reports the values the executor was given, not the arguments:
+    # `effective.limit` is always set by the branches above, and an absent
+    # OFFSET is executed as 0.
+    return {
+        "columns": result.columns,
+        "rows": result.rows,
+        "limit": effective.limit,
+        "offset": effective.offset or 0,
+    }
 
 
 def _with_limit(parsed: MindQLQuery, limit: int) -> MindQLQuery:

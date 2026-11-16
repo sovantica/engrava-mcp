@@ -430,6 +430,36 @@ class TestImplLevelBounds:
         with pytest.raises(OutOfRangeBoundError):
             await list_memory_impl(store, offset=offset)
 
+    @pytest.mark.parametrize("offset", OUT_OF_RANGE_OFFSETS)
+    @pytest.mark.parametrize("limit", [None, 1])
+    async def test_query_memory_offset_argument(
+        self, store: SqliteEngravaCore, offset: int, limit: int | None
+    ) -> None:
+        # The argument is checked on its own, before the query is built, on both
+        # limit paths, and the error names the argument rather than the query text.
+        with pytest.raises(OutOfRangeBoundError) as exc_info:
+            await query_memory_impl(store, FIND_ACTIVE, limit=limit, offset=offset)
+        assert "offset" in str(exc_info.value)
+        assert "the query's OFFSET clause" not in str(exc_info.value)
+
+    async def test_query_memory_offset_argument_replaces_an_out_of_range_query_offset(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # The query's own OFFSET is not read once the argument replaces it, so an
+        # in-range argument makes a query that would be refused run.
+        result = await query_memory_impl(
+            store, f"{FIND_ACTIVE} OFFSET {OUT_OF_RANGE_QUERY_OFFSET}", offset=1
+        )
+        assert len(result["rows"]) == 1
+        assert result["offset"] == 1
+
+    async def test_query_memory_offset_at_the_sqlite_ceiling_is_valid(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        result = await query_memory_impl(store, FIND_ACTIVE, offset=SQLITE_MAX_BOUND_INT)
+        assert result["rows"] == []
+        assert result["offset"] == SQLITE_MAX_BOUND_INT
+
     async def test_list_memory_offset_at_the_sqlite_ceiling_is_valid(
         self, store: SqliteEngravaCore
     ) -> None:

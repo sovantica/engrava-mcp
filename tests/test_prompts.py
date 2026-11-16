@@ -27,6 +27,7 @@ from mcp.types import TextContent
 from engrava_mcp import build_server
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
 from engrava_mcp.server import (
+    _RECENT_ORDERING_NOTE,
     DEFAULT_SUMMARY_LIMIT,
     READ_ONLY_ENV_VAR,
     _find_related_prompt,
@@ -47,9 +48,11 @@ EXPECTED_PROMPT_NAMES = frozenset({"summarize_recent_memory", "find_related", "r
 async def _seed_two_thoughts(path: Path) -> None:
     """Create a database file with two thoughts updated in a known order.
 
-    The second thought carries the larger ``updated_cycle``, which lets the
-    ``summarize_recent_memory`` prompt embed a deterministic snapshot
-    ordered by highest cognitive cycle first.
+    The second thought carries the later ``updated_at`` (set directly, so no
+    test depends on two writes getting different clock readings), which lets
+    the ``summarize_recent_memory`` prompt embed a deterministic snapshot
+    ordered by when each thought was last written or changed, most recent
+    first.
 
     Args:
         path: Filesystem path for the new database.
@@ -69,6 +72,7 @@ async def _seed_two_thoughts(path: Path) -> None:
             lifecycle_status=LifecycleStatus.ACTIVE,
             created_cycle=1,
             updated_cycle=1,
+            updated_at="2026-01-01T00:00:00+00:00",
             source="test",
         )
     )
@@ -82,6 +86,7 @@ async def _seed_two_thoughts(path: Path) -> None:
             lifecycle_status=LifecycleStatus.ACTIVE,
             created_cycle=2,
             updated_cycle=2,
+            updated_at="2026-01-02T00:00:00+00:00",
             source="test",
         )
     )
@@ -204,7 +209,7 @@ class TestPromptRendering:
 
         text = _single_text(result)
         # With no limit supplied the prompt falls back to the default.
-        assert f"{DEFAULT_SUMMARY_LIMIT} highest-cognitive-cycle" in text
+        assert f"{DEFAULT_SUMMARY_LIMIT} most recently written or changed memories" in text
         assert "engrava://recent" in text
         # The embedded snapshot is read-only data drawn from the store.
         assert "newer-thought" in text
@@ -226,7 +231,7 @@ class TestPromptRendering:
             result = await client.get_prompt("summarize_recent_memory", {"limit": "2"})
 
         text = _single_text(result)
-        assert "2 highest-cognitive-cycle" in text
+        assert "2 most recently written or changed memories" in text
         # limit=2 covers both seeded thoughts, so both appear in the snapshot.
         assert "newer-thought" in text
         assert "older-thought" in text
@@ -284,13 +289,13 @@ class TestPromptTextBuilders:
 
     def test_summarize_recent_handles_empty_store(self) -> None:
         text = _summarize_recent_prompt(7, {"thoughts": [], "limit": 7})
-        assert "7 highest-cognitive-cycle" in text
+        assert "7 most recently written or changed memories" in text
         assert "no thoughts to summarise" in text
 
     def test_summarize_recent_embeds_thoughts(self) -> None:
         recent = {"thoughts": [{"thought_id": "abc", "essence": "Note"}], "limit": 1}
         text = _summarize_recent_prompt(1, recent)
-        assert "1 thoughts (ordered by highest cognitive cycle first" in text
+        assert f"1 thoughts ({_RECENT_ORDERING_NOTE})" in text
         assert "abc" in text
 
     def test_find_related_builder_includes_topic_and_tool(self) -> None:

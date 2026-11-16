@@ -296,10 +296,31 @@ GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-sta
 
 `query_memory` accepts only MindQL `FIND` queries; raw SQL and every other
 command are rejected. It returns at most 5000 rows. A `limit` argument replaces
-the query's own `LIMIT`; without one, a `LIMIT` outside 1–5000 is refused.
+the query's own `LIMIT`; without one, a `LIMIT` outside 1–5000 is refused. An `offset`
+argument likewise replaces the query's own `OFFSET`; the two are never combined, and
+with neither the offset is 0. The response carries the `limit` and `offset` actually
+executed. Every `FIND` has a total order, with or without an `ORDER BY`, so consecutive
+pages of the same query return each matching row once while the matching rows and their
+sort values do not change between calls. `valid_now` is resolved on each call, so a query
+paged with it can shift when a validity window closes between pages; paging with a fixed
+`valid_at '<instant>'` avoids that.
 `FIND thoughts` and `FIND edges` also take the temporal predicates
 `valid_at '<ISO-8601 timestamp>'` and `valid_now`, which keep the rows whose validity
 window covers that moment; `FIND actions` refuses them. For example `FIND thoughts WHERE valid_at '2026-02-01T00:00:00Z'`.
+
+`list_memory` orders thoughts by highest cognitive cycle first and, among thoughts that
+share a cycle, by descending `thought_id`. Every thought written through this server
+has cycle 0, so they come back in descending `thought_id` order, which says nothing
+about when they were written. Consecutive `limit`/`offset` pages return each matching
+thought once while no thought is written, changed, deleted or expires between calls; a
+thought that expires between two pages shifts the later ones (`include_expired` removes
+that case).
+
+`engrava://recent` and the `summarize_recent_memory` prompt order thoughts by when each was
+last written or changed, most recent first, and by descending `thought_id` among thoughts
+with the same stored time. `update_thought` and `invalidate_thought` bring a thought to
+the front; a `store_thought` that `deduplicate` matches to an existing thought leaves
+its place unchanged, and so do reads, new edges and new action records.
 
 `get_edges` traverses a thought's edges by direction (`IN` / `OUT` / `BOTH`);
 with `limit`, at most that many edges, the highest-weight ones first, and

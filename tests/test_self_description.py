@@ -13,35 +13,32 @@ Four classes of false self-description are covered:
 * ``server.json`` describes only what the MCP surface actually exposes —
   MindQL, search, and the thought graph — not audit verification or Action
   Records, which live in the library and the CLI only.
-* Every description of cycle-ordered output says so honestly: highest
-  cognitive cycle first, never "newest" or "most recently updated" — and,
-  since every MCP-created thought ties at cycle 0 and the underlying query
-  carries no tiebreaker, never a promise about what that tied order *is*
-  either (not "insertion order", not "deterministic", not
-  "stable", not "write order") or about it representing recency (not
-  "latest").
+* ``list_memory`` describes its order honestly: highest cognitive cycle
+  first, then descending ``thought_id``, and since every MCP-created thought
+  ties at cycle 0, that identifier order says nothing about when a thought
+  was written (so no "newest", no "latest", no write-order claim).
+  ``engrava://recent`` and ``summarize_recent_memory`` are different: they
+  list by the stored ``updated_at`` and say so, truthfully, in one shared
+  clause.
 * ``delete_thought`` states its cascade, and ``update_thought`` is not
   annotated idempotent.
 
-**A note on what this sweep cannot do.** ``_FORBIDDEN_RECENCY_PATTERNS`` and
-``_FORBIDDEN_TIE_ORDER_PATTERNS`` are phrase lists, and a phrase list finds
-copies, not paraphrases. The same claim can be worded "newest first",
-"insertion order" or "deterministic": a grep for "insertion order" will
-never catch "deterministic", and no phrase list is sure to catch a further
-rewording of the same claim (no ordering guarantee exists among cycle ties).
-This file does not claim to enumerate every way that claim could
-be phrased. What actually bounds the risk is that the honest wording is
-now centralised in :data:`~engrava_mcp.server._CYCLE_ORDERING_NOTE` and
-consumed by reference almost everywhere (:class:`TestOrderingDescriptionsAgree`
-pins that the wire descriptions still contain it verbatim); the phrase
-lists exist to catch a *drafted-fresh* restatement elsewhere in the source,
-not to certify that no such restatement is possible. Reviewing new
-ordering/recency prose by reading it, not just by running this file, is
-still necessary.
+**A note on what this sweep cannot do.** ``_FORBIDDEN_RECENCY_PATTERNS`` is a
+phrase list, and a phrase list finds copies, not paraphrases. It covers
+``list_memory``'s description and the README, the two surfaces that must not
+claim recency for the cycle order; it does not certify that no rewording of
+that claim is possible. What bounds the risk is that the honest wording is
+centralised in :data:`~engrava_mcp.server._CYCLE_ORDERING_NOTE` (for
+``list_memory``) and :data:`~engrava_mcp.server._RECENT_ORDERING_NOTE` (for the
+resource and the prompt) and consumed by reference
+(:class:`TestOrderingDescriptionsAgree` pins that the wire descriptions still
+contain them verbatim). Reviewing new ordering prose by reading it, not just by
+running this file, is still necessary.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import tomllib
@@ -57,12 +54,14 @@ from tests.inprocess_client import connect_client
 #: Repository root, located from this test file's path (never hardcoded).
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-#: Phrases that claim wall-clock recency ordering the server cannot deliver.
-#: Every MCP-created thought stamps ``created_cycle = updated_cycle = 0``, so
-#: nothing this server writes is ever genuinely "newest" or "most recently
-#: updated" — only "highest cognitive cycle", which the source must say
-#: instead. ``latest`` is listed because "confirm the latest activity" and
-#: "stays focused on the latest activity" make the same claim in words the
+#: Phrases that claim wall-clock recency for ``list_memory``'s order, which the
+#: server cannot deliver: every MCP-created thought stamps ``created_cycle =
+#: updated_cycle = 0``, so ``list_memory`` is ordered by descending
+#: ``thought_id`` and nothing about it is "newest" or "most recently updated".
+#: Applied to ``list_memory``'s description and to the README text, and not to
+#: ``engrava://recent`` and ``summarize_recent_memory``, whose order is the stored
+#: ``updated_at`` and which claim recency truthfully. ``latest`` is listed
+#: because "stays focused on the latest activity" makes the same claim in words the
 #: narrower patterns miss. See the module docstring for why this list can
 #: never be complete.
 _FORBIDDEN_RECENCY_PATTERNS = (
@@ -73,29 +72,16 @@ _FORBIDDEN_RECENCY_PATTERNS = (
     re.compile(r"\blatest\b", re.IGNORECASE),
 )
 
-#: Phrase claiming the MindQL grammar itself lacks ``OFFSET``. It does not —
-#: only the ``query_memory`` tool exposes no separate ``offset`` argument.
+#: Phrase claiming the MindQL grammar itself lacks ``OFFSET``. It does not.
 _FALSE_GRAMMAR_OFFSET_CLAIM = re.compile(r"grammar has no ``?OFFSET``?", re.IGNORECASE)
 
-#: Phrases that promise a specific order *among cycle ties* of thoughts (rows
-#: sharing the same ``updated_cycle``). That underlying query is ``ORDER BY
-#: updated_cycle DESC`` with no tiebreaker, so SQLite guarantees nothing about
-#: the relative order of equal values. (``list_edges`` is different: engrava
-#: breaks its ties by descending ``edge_id``, and its description says so.)
-#: Observing one order in a probe is one execution, not a contract.
-#: ``insertion order`` names such an order outright.
-#: ``deterministic`` states the same guarantee as a property of the browse
-#: itself ("Deterministic, unranked browse...") rather than of a named
-#: order — a paraphrase, not a repeat, which is exactly what a
-#: phrase list cannot be trusted to catch in general (see the module
-#: docstring).
-_FORBIDDEN_TIE_ORDER_PATTERNS = (
-    re.compile(r"insertion order", re.IGNORECASE),
-    re.compile(r"stable order", re.IGNORECASE),
-    re.compile(r"in the order (they|it) (were|was) written", re.IGNORECASE),
-    re.compile(r"write order", re.IGNORECASE),
-    re.compile(r"deterministic", re.IGNORECASE),
-)
+#: The sentence that said ``query_memory`` takes no ``offset`` argument. It does.
+_NO_OFFSET_ARGUMENT_CLAIM = re.compile(r"exposes no separate\s+``?offset``?", re.IGNORECASE)
+
+#: What the resource and the prompt used to be called: the cycle order they no longer
+#: have.  Swept over the two modules that define them (``list_memory`` legitimately
+#: keeps the phrase, so a package-wide sweep would be wrong).
+_STALE_RECENT_ORDER_CLAIM = re.compile(r"cognitive[- ]cycle", re.IGNORECASE)
 
 
 def _server_source() -> str:
@@ -129,22 +115,101 @@ def _readme_text() -> str:
     return (REPO_ROOT / "README.md").read_text(encoding="utf-8")
 
 
+def _list_memory_source_surface(surface: str) -> str:
+    """Return the text of one of ``list_memory``'s source surfaces.
+
+    Args:
+        surface: ``impl-docstring`` (``list_memory_impl``'s docstring),
+            ``module-docstring`` (the ``list_memory`` entry of ``server.py``'s module
+            docstring) or ``note-constant`` (``_CYCLE_ORDERING_NOTE`` with its
+            comment block).
+
+    Returns:
+        The surface's text.
+
+    """
+    if surface == "impl-docstring":
+        from engrava_mcp.tools.thoughts import list_memory_impl
+
+        return inspect.getdoc(list_memory_impl) or pytest.fail("list_memory_impl has no docstring")
+    if surface == "module-docstring":
+        from engrava_mcp import server
+
+        doc = server.__doc__ or ""
+        start = doc.index("``list_memory``")
+        return doc[start : doc.index("``query_memory``", start)]
+    source = (REPO_ROOT / "src" / "engrava_mcp" / "constants.py").read_text(encoding="utf-8")
+    end = source.index("_CYCLE_ORDERING_NOTE = (")
+    start = source.rindex("\n\n\n", 0, end)
+    return source[start : source.index("\n)\n", end)]
+
+
+async def _wire_descriptions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
+    """Return the descriptions the wire carries, keyed by surface name.
+
+    Args:
+        monkeypatch: Used to point the server at a fresh database.
+        tmp_path: Where that database lives.
+
+    Returns:
+        ``list_memory``, ``query_memory``, ``engrava://recent``, ``summarize_recent_memory``
+        and ``instructions`` mapped to their text.
+
+    """
+    monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ordering.db"))
+    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+    monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
+
+    server = build_server()
+    async with connect_client(server) as client:
+        tools = await client.list_tools()
+        resources = await client.list_resources()
+        prompts = await client.list_prompts()
+
+    descriptions = {tool.name: tool.description or "" for tool in tools.tools}
+    descriptions["engrava://recent"] = next(
+        resource.description or ""
+        for resource in resources.resources
+        if str(resource.uri) == "engrava://recent"
+    )
+    descriptions["summarize_recent_memory"] = next(
+        prompt.description or ""
+        for prompt in prompts.prompts
+        if prompt.name == "summarize_recent_memory"
+    )
+    descriptions["instructions"] = server.instructions or ""
+    return descriptions
+
+
 class TestNoRemainingRecencyClaims:
-    """Grep-checked (not eyeballed) sweep for stale recency-ordering claims."""
+    """Grep-checked (not eyeballed) sweep for stale ordering claims."""
 
-    def test_server_source_has_no_forbidden_recency_phrase(self) -> None:
-        source = _server_source()
+    async def test_list_memory_description_has_no_forbidden_recency_phrase(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # Covers list_memory's description only: the recent resource and prompt
+        # claim recency truthfully (their order is the stored updated_at).
+        description = (await _wire_descriptions(monkeypatch, tmp_path))["list_memory"]
         offenders = [
-            pattern.pattern for pattern in _FORBIDDEN_RECENCY_PATTERNS if pattern.search(source)
+            pattern.pattern
+            for pattern in _FORBIDDEN_RECENCY_PATTERNS
+            if pattern.search(description)
         ]
-        assert not offenders, f"stale recency claim(s) still present: {offenders}"
+        assert not offenders, f"stale recency claim(s) in list_memory's description: {offenders}"
 
-    def test_server_source_does_not_claim_grammar_lacks_offset(self) -> None:
-        source = _server_source()
-        assert not _FALSE_GRAMMAR_OFFSET_CLAIM.search(source)
-        # The honest, narrower claim must be present instead.
-        assert "exposes no separate" in source
-        assert "``offset`` argument" in source
+    @pytest.mark.parametrize("surface", ["impl-docstring", "module-docstring", "note-constant"])
+    def test_list_memory_source_surfaces_have_no_forbidden_recency_phrase(
+        self, surface: str
+    ) -> None:
+        # list_memory's other surfaces: its implementation docstring, its entry in
+        # server.py's module docstring, and the ordering-note constant with its
+        # comment block.
+        text = _list_memory_source_surface(surface)
+        assert "list_memory" in text or surface in {"impl-docstring", "note-constant"}
+        offenders = [
+            pattern.pattern for pattern in _FORBIDDEN_RECENCY_PATTERNS if pattern.search(text)
+        ]
+        assert not offenders, f"stale recency claim(s) in {surface}: {offenders}"
 
     def test_readme_has_no_forbidden_recency_phrase(self) -> None:
         text = _readme_text()
@@ -153,50 +218,104 @@ class TestNoRemainingRecencyClaims:
         ]
         assert not offenders, f"stale recency claim(s) still present in README: {offenders}"
 
-    def test_server_source_promises_no_order_among_cycle_ties(self) -> None:
+    def test_server_source_does_not_claim_grammar_lacks_offset(self) -> None:
         source = _server_source()
-        offenders = [
-            pattern.pattern for pattern in _FORBIDDEN_TIE_ORDER_PATTERNS if pattern.search(source)
-        ]
-        assert not offenders, f"unsupported tie-order promise(s) still present: {offenders}"
+        assert not _FALSE_GRAMMAR_OFFSET_CLAIM.search(source)
+        assert not _NO_OFFSET_ARGUMENT_CLAIM.search(source)
+        assert not _NO_OFFSET_ARGUMENT_CLAIM.search(_readme_text())
+
+    @pytest.mark.parametrize("surface", ["source", "readme"])
+    def test_no_unspecified_tie_order_remains(self, surface: str) -> None:
+        text = _server_source() if surface == "source" else _readme_text()
+        assert "unspecified" not in text.lower()
+
+    @pytest.mark.parametrize("module", ["resources.py", "prompts.py"])
+    def test_the_cycle_order_is_no_longer_claimed_for_the_recent_surfaces(
+        self, module: str
+    ) -> None:
+        # The resource and the prompt are ordered by updated_at; neither module
+        # may still describe them by cognitive cycle.
+        source = (REPO_ROOT / "src" / "engrava_mcp" / module).read_text(encoding="utf-8")
+        assert not _STALE_RECENT_ORDER_CLAIM.search(source)
+
+
+class TestListMemoryStatesItsOrder:
+    """``list_memory`` names the tiebreak, what it says about time, and the paging caveat."""
+
+    async def test_the_description_states_the_order_the_caveat_and_no_recency(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        description = (await _wire_descriptions(monkeypatch, tmp_path))["list_memory"]
+        assert "descending thought_id" in description
+        assert "says nothing about when they were written" in description
+        assert "expires between two pages shifts the later ones" in description
+        assert "include_expired=true" in description
+        assert "unspecified" not in description.lower()
+
+    def test_the_readme_states_the_same_facts(self) -> None:
+        readme = " ".join(_readme_text().split())
+        assert "descending `thought_id`" in readme
+        assert "says nothing about when they were written" in readme
+        assert "a thought that expires between two pages shifts the later ones" in readme
 
 
 class TestOrderingDescriptionsAgree:
-    """``list_memory`` and ``engrava://recent`` must describe ordering identically."""
+    """Each pair of surfaces that describe one order carries one constant."""
 
-    async def test_tool_and_resource_share_the_ordering_clause(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
+    async def test_list_memory_carries_the_cycle_note(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         from engrava_mcp.server import _CYCLE_ORDERING_NOTE
 
-        monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ordering.db"))
-        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
-        monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
+        descriptions = await _wire_descriptions(monkeypatch, tmp_path)
+        assert _CYCLE_ORDERING_NOTE in descriptions["list_memory"]
+        # And only list_memory: the recent surfaces are not cycle-ordered.
+        assert _CYCLE_ORDERING_NOTE not in descriptions["engrava://recent"]
+        assert _CYCLE_ORDERING_NOTE not in descriptions["summarize_recent_memory"]
 
-        server = build_server()
-        async with connect_client(server) as client:
-            tools = await client.list_tools()
-            resources = await client.list_resources()
+    async def test_the_resource_the_prompt_and_the_instructions_carry_the_recent_note(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from engrava_mcp.server import _RECENT_ORDERING_NOTE
 
-        list_memory = next(tool for tool in tools.tools if tool.name == "list_memory")
-        recent_resource = next(
-            resource for resource in resources.resources if str(resource.uri) == "engrava://recent"
+        descriptions = await _wire_descriptions(monkeypatch, tmp_path)
+        # The resource and the prompt carry the exact same clause, sourced from the
+        # same constant, so they cannot drift apart.
+        assert _RECENT_ORDERING_NOTE in descriptions["engrava://recent"]
+        assert _RECENT_ORDERING_NOTE in descriptions["summarize_recent_memory"]
+        # The instructions every client receives describe engrava://recent by the
+        # same order, in shorter words, and claim no cycle order for it.
+        instructions = " ".join(descriptions["instructions"].split())
+        assert "the most recently written or changed thoughts (engrava://recent)" in instructions
+        assert "cognitive" not in instructions
+
+    def test_the_readme_states_the_recent_order(self) -> None:
+        readme = " ".join(_readme_text().split())
+        assert (
+            "`engrava://recent` and the `summarize_recent_memory` prompt order thoughts by"
+            in readme
         )
+        assert "when each was last written or changed, most recent first" in readme
 
-        assert list_memory.description is not None
-        assert recent_resource.description is not None
-        # Both descriptions carry the exact same ordering clause, sourced
-        # from the same module-level constant, so they cannot drift apart.
-        assert _CYCLE_ORDERING_NOTE in list_memory.description
-        assert _CYCLE_ORDERING_NOTE in recent_resource.description
 
-        # Neither claims "newest" or "most recently updated" ordering, and
-        # neither promises what the order among cycle ties actually is.
-        for description in (list_memory.description, recent_resource.description):
-            for pattern in _FORBIDDEN_RECENCY_PATTERNS + _FORBIDDEN_TIE_ORDER_PATTERNS:
-                assert not pattern.search(description)
+class TestQueryMemoryDescribesItsOffset:
+    """``query_memory`` names the argument, its precedence, the echo and the paging sentence."""
+
+    async def test_the_description(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        description = (await _wire_descriptions(monkeypatch, tmp_path))["query_memory"]
+        assert "offset argument" in description
+        assert "always replaces any OFFSET already in the query text" in description
+        assert "neither is ever combined" in description
+        assert "limit and offset actually executed" in description
+        assert "Every FIND has a total order" in description
+        assert "fixed valid_at" in description
+
+    def test_the_readme(self) -> None:
+        readme = " ".join(_readme_text().split())
+        assert "An `offset` argument likewise replaces the query's own `OFFSET`" in readme
+        assert "the `limit` and `offset` actually executed" in readme
+        assert "Every `FIND` has a total order" in readme
+        assert "fixed `valid_at '<instant>'`" in readme
 
 
 class TestDeleteThoughtNamesTheCascade:

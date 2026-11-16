@@ -87,6 +87,7 @@ EXPECTED_RULES = frozenset(
 EXPECTED_ARGUMENTS = frozenset(
     {
         ("list_memory", "limit"),
+        ("query_memory", "offset"),
         ("search_memory", "top_k"),
         ("store_thought", "essence"),
         ("store_thought", "confidence"),

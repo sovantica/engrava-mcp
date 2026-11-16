@@ -16,7 +16,7 @@ and extension command maps; ``query_memory`` sends only ``FIND`` in any case.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -83,6 +83,7 @@ class ReadOnlyMcpStore(Protocol):
         min_cycle: int | None = None,
         max_cycle: int | None = None,
         include_expired: bool = False,
+        order_by: Literal["updated_cycle", "updated_at", "created_at"] = "updated_cycle",
         limit: int = 50,
         offset: int = 0,
     ) -> list[ThoughtRecord]:
@@ -95,6 +96,8 @@ class ReadOnlyMcpStore(Protocol):
             min_cycle: Minimum ``updated_cycle`` (inclusive).
             max_cycle: Maximum ``updated_cycle`` (inclusive).
             include_expired: If ``True``, include expired thoughts.
+            order_by: What the listing is ordered by, newest first; ties
+                always break by descending ``thought_id``.
             limit: Maximum number of results to return.
             offset: Number of results to skip.
 

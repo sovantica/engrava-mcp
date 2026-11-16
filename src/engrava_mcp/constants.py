@@ -29,24 +29,36 @@ DEFAULT_TOP_K = 10
 DEFAULT_RECENT_LIMIT = 10
 
 
-#: The ordering clause shared by every description of cycle-ordered output
-#: (the ``list_memory`` tool, the ``engrava://recent`` resource, and the
-#: ``summarize_recent_memory`` prompt).  Cognitive cycles are a signal the
-#: consuming application supplies (see engrava's
-#: :meth:`~engrava.SqliteEngravaCore.list_thoughts`); an MCP client has none,
-#: so every thought this server writes stamps ``created_cycle =
-#: updated_cycle = 0`` and no update advances it.  Ordering by descending
-#: ``updated_cycle`` is real, but the underlying query has no tiebreaker, so
-#: SQLite guarantees nothing at all about how the tied rows come back
-#: relative to each other — a fixed rule is exactly the kind of guarantee
-#: this constant must not assert, no matter how it is phrased.  Say only
-#: what is true: the order among ties is unspecified and carries no
-#: recency meaning.  Stated once so the tool description and the resource
-#: description cannot drift apart.
+#: The ordering clause for ``list_memory``, stated once for the tool description
+#: and the README.  engrava orders thoughts by descending ``updated_cycle`` and
+#: breaks ties by descending ``thought_id``.  Cognitive cycles are a signal the
+#: consuming application supplies; an MCP client has none, so every thought this
+#: server writes carries cycle 0 and no update advances it.  Its own thoughts are
+#: therefore listed by descending ``thought_id``, a random identifier that says
+#: nothing about when a thought was written.  The paging sentence names what the
+#: guarantee needs: the set only changes through a write, a change, a delete or an
+#: expiry, and the expiry filter is evaluated against the clock on every call.
 _CYCLE_ORDERING_NOTE = (
-    "ordered by highest cognitive cycle first; thoughts written through "
-    "this server all carry cycle 0, so their relative order is "
-    "unspecified and does not represent recency"
+    "ordered by highest cognitive cycle first, and thoughts with the same cycle "
+    "by descending thought_id. Thoughts written through this server all carry "
+    "cycle 0, so they come back in descending thought_id order, which says "
+    "nothing about when they were written. Consecutive limit/offset pages "
+    "return each matching thought once while no thought is written, changed, "
+    "deleted or expires between calls; a thought that expires between two pages "
+    "shifts the later ones (include_expired=true removes that case)"
+)
+
+
+#: The ordering clause shared by the ``engrava://recent`` resource and the
+#: ``summarize_recent_memory`` prompt (its description and its text), stated once
+#: so the two cannot drift apart.  Both list thoughts by the stored ``updated_at``.
+#: This server's write tools expose no timestamp, so for writes through this server
+#: that is engrava's stamp of the last write or change (another engrava client may
+#: store any value); a thought stored again with ``deduplicate`` is returned
+#: unchanged and keeps its place.
+_RECENT_ORDERING_NOTE = (
+    "ordered by when each thought was last written or changed, most recent "
+    "first; a thought stored again with deduplicate keeps its place"
 )
 
 

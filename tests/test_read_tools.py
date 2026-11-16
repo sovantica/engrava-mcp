@@ -529,10 +529,10 @@ class TestListMemory:
 
 
 class TestQueryMemoryLimit:
-    """Tests that ``query_memory`` paginates by ``limit``.
+    """Tests that ``query_memory`` caps its rows by ``limit``.
 
-    The MindQL grammar itself has an ``OFFSET`` clause; this tool simply
-    exposes no separate ``offset`` argument for it.
+    Its ``offset`` argument and the paging order are covered in
+    ``tests/test_ordering_and_paging.py``.
     """
 
     async def test_limit_argument_caps_rows(self, store: SqliteEngravaCore) -> None:

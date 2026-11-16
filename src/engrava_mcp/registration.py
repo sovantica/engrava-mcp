@@ -272,13 +272,27 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             f"{MAX_PAGE_LIMIT} rows: a query with no LIMIT clause gets this "
             "cap injected, and a LIMIT above it is refused rather than "
             "truncated. The limit argument, if given, always replaces any "
-            "LIMIT already in the query text — the two are never combined."
+            "LIMIT already in the query text, and the offset argument, if "
+            "given, always replaces any OFFSET already in the query text; "
+            "neither is ever combined with the query's own. The response "
+            "carries the limit and offset actually executed. Every FIND has "
+            "a total order, with or without an ORDER BY, so consecutive pages "
+            "return each matching row once while the matching rows and their "
+            "sort values do not change between calls; valid_now is resolved on "
+            "each call, so page with a fixed valid_at instead when a validity "
+            "window might close between pages."
         ),
         annotations=_READ_ONLY,
     )
-    async def query_memory(query: str, limit: PageLimit | None = None) -> dict[str, Any]:
+    async def query_memory(
+        query: str,
+        limit: PageLimit | None = None,
+        offset: PageOffset | None = None,
+    ) -> dict[str, Any]:
         async with _tool_errors():
-            return await query_memory_impl(provider.require_read(), query, limit=limit)
+            return await query_memory_impl(
+                provider.require_read(), query, limit=limit, offset=offset
+            )
 
     @server.tool(
         name="memory_stats",

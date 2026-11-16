@@ -106,32 +106,34 @@ async def recent_thoughts_impl(
     *,
     limit: int = DEFAULT_RECENT_LIMIT,
 ) -> dict[str, Any]:
-    """Return the thoughts with the highest cognitive cycle.
+    """Return the most recently written or changed thoughts.
 
-    Wraps the public :meth:`~engrava.SqliteEngravaCore.list_thoughts`,
-    which orders by descending ``updated_cycle``.  Cognitive cycles are a
-    signal the consuming application supplies; every thought this server
-    writes stamps ``created_cycle = updated_cycle = 0`` and no update
-    advances it, so for thoughts written through this server the first
-    entry is not "the one touched most recently" — the query carries no
-    tiebreaker, so SQLite guarantees nothing about which tied row comes
-    first, and this call's result order among them is unspecified.
+    Wraps the public :meth:`~engrava.SqliteEngravaCore.list_thoughts` with
+    ``order_by="updated_at"``: by the stored ``updated_at``, most recent
+    first, then by descending ``thought_id``; a row with no ``updated_at``
+    sorts last.  The order follows the stored value.  This server's write tools
+    expose no timestamp, so for writes through this server it is engrava's
+    stamp of the last write or change; another engrava client may store any
+    value.  A thought stored again with ``deduplicate`` is returned unchanged
+    and keeps its place (:data:`_RECENT_ORDERING_NOTE`).  Expired thoughts
+    stay hidden.
 
     Args:
         store: The store to query.
-        limit: Maximum number of thoughts to return, highest cognitive
-            cycle first (:data:`_CYCLE_ORDERING_NOTE`).
+        limit: Maximum number of thoughts to return, most recently written
+            or changed first.
 
     Returns:
         A dict with a ``thoughts`` list of JSON-serialisable thoughts
-        (highest cognitive cycle first) and the ``limit`` that was applied.
+        (most recently written or changed first) and the ``limit`` that was
+        applied.
 
     Raises:
         OutOfRangeBoundError: If ``limit`` is outside its accepted range.
 
     """
     _check_bound("limit", limit, minimum=1, maximum=MAX_PAGE_LIMIT)
-    thoughts = await store.list_thoughts(limit=limit)
+    thoughts = await store.list_thoughts(limit=limit, order_by="updated_at")
     return {
         "thoughts": [thought.model_dump(mode="json") for thought in thoughts],
         "limit": limit,
@@ -154,8 +156,14 @@ async def list_memory_impl(
 
     A direct pass-through to the public
     :meth:`~engrava.SqliteEngravaCore.list_thoughts`, which orders by
-    descending ``updated_cycle`` (highest cognitive cycle first;
-    :data:`_CYCLE_ORDERING_NOTE`) and applies every filter server-side.
+    descending ``updated_cycle`` (highest cognitive cycle first), then by
+    descending ``thought_id``, and applies every filter server-side.  Thoughts
+    written through this server all carry cycle 0, so they come back in
+    descending ``thought_id`` order, which says nothing about when they were
+    written; consecutive pages return each matching thought once while no
+    thought is written, changed, deleted or expires between calls, and a
+    thought that expires between two pages shifts the later ones
+    (:data:`_CYCLE_ORDERING_NOTE`).
     Unlike :func:`search_memory_impl` this is a plain
     browse: there is no relevance ranking and therefore no score.  It is
     the right tool when a caller wants an exhaustive, paginated slice of

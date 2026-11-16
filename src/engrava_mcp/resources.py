@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from engrava_mcp.constants import _CYCLE_ORDERING_NOTE, RESOURCE_MIME_TYPE
+from engrava_mcp.constants import _RECENT_ORDERING_NOTE, RESOURCE_MIME_TYPE
 from engrava_mcp.provider import StoreProvider
 from engrava_mcp.tools.thoughts import get_thought_impl, memory_stats_impl, recent_thoughts_impl
 
@@ -27,8 +27,9 @@ def register_resources(server: MCPServer, provider: StoreProvider) -> None:
         Store-health counts and size.  Shares :func:`memory_stats_impl`
         with the ``memory_stats`` tool, so the two agree by construction.
     ``engrava://recent``
-        The stored thoughts, ordered by highest cognitive cycle first
-        (:data:`_CYCLE_ORDERING_NOTE`), as a JSON document.
+        The stored thoughts, ordered by when each was last written or
+        changed, most recent first (:data:`_RECENT_ORDERING_NOTE`), as a
+        JSON document.
 
     Each handler returns a JSON string with the ``application/json`` MIME
     type, so clients receive a stable, machine-parseable payload.
@@ -72,7 +73,7 @@ def register_resources(server: MCPServer, provider: StoreProvider) -> None:
         title="Recent thoughts",
         description=(
             f"Returns the stored thoughts as a JSON document. The thoughts "
-            f"are {_CYCLE_ORDERING_NOTE}."
+            f"are {_RECENT_ORDERING_NOTE}."
         ),
         mime_type=RESOURCE_MIME_TYPE,
     )

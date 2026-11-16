@@ -81,6 +81,7 @@ EXPECTED_SERVER_ALL = frozenset(
         "_METADATA_SIZE_PATTERN",
         "_PromptBoundError",
         "_READ_ONLY",
+        "_RECENT_ORDERING_NOTE",
         "_ResidualWriteError",
         "_SIGINT_CLOSE_FAILED_WARNING",
         "_SIGINT_EXIT_CODE",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from engrava_mcp.constants import _CYCLE_ORDERING_NOTE, DEFAULT_SUMMARY_LIMIT, MAX_PAGE_LIMIT
+from engrava_mcp.constants import _RECENT_ORDERING_NOTE, DEFAULT_SUMMARY_LIMIT, MAX_PAGE_LIMIT
 from engrava_mcp.errors import _check_prompt_bound, _tool_errors
 from engrava_mcp.provider import StoreProvider
 from engrava_mcp.tools.thoughts import recent_thoughts_impl
@@ -17,36 +17,36 @@ if TYPE_CHECKING:
 def _summarize_recent_prompt(limit: int, recent: dict[str, Any]) -> str:
     """Build the ``summarize_recent_memory`` prompt text.
 
-    The text embeds the highest-cognitive-cycle thoughts already gathered
+    The text embeds the most recently written or changed thoughts already gathered
     from the store so the assistant can summarise them directly, while
     still naming the read tools and resources it can use to widen the
     picture.  Embedding is read-only: ``recent`` is the output of
     :func:`recent_thoughts_impl`.
 
     Args:
-        limit: Number of thoughts the summary should cover, highest
-            cognitive cycle first.
+        limit: Number of thoughts the summary should cover, most recently
+            written or changed first.
         recent: The payload returned by :func:`recent_thoughts_impl`,
             carrying a ``thoughts`` list ordered the same way
-            (:data:`_CYCLE_ORDERING_NOTE`).
+            (:data:`_RECENT_ORDERING_NOTE`).
 
     Returns:
         A ready-to-send instruction asking for a concise summary of the
-        highest-cognitive-cycle stored memory.
+        most recently written or changed stored memory.
 
     """
     thoughts = recent.get("thoughts", [])
     if thoughts:
         snapshot = json.dumps(thoughts, indent=2)
         data_section = (
-            f"Here are the {len(thoughts)} thoughts ({_CYCLE_ORDERING_NOTE}), "
+            f"Here are the {len(thoughts)} thoughts ({_RECENT_ORDERING_NOTE}), "
             f"as JSON:\n\n{snapshot}\n\n"
         )
     else:
         data_section = "The store currently holds no thoughts to summarise.\n\n"
     return (
-        f"Summarise the {limit} highest-cognitive-cycle memories in this "
-        "engrava store.\n\n"
+        f"Summarise the {limit} most recently written or changed memories in "
+        "this engrava store.\n\n"
         f"{data_section}"
         "If you need more detail, "
         "read the `engrava://recent` resource or call the `memory_stats` "
@@ -118,8 +118,8 @@ def register_prompts(server: MCPServer, provider: StoreProvider) -> None:
     advertised in every deployment:
 
     ``summarize_recent_memory``
-        Summarise the highest-cognitive-cycle thoughts
-        (:data:`_CYCLE_ORDERING_NOTE`).  Takes an optional ``limit``; this
+        Summarise the most recently written or changed thoughts
+        (:data:`_RECENT_ORDERING_NOTE`).  Takes an optional ``limit``; this
         is the one prompt that reads the store, embedding those thoughts
         (read-only) so the assistant can summarise them inline.
     ``find_related``
@@ -139,7 +139,7 @@ def register_prompts(server: MCPServer, provider: StoreProvider) -> None:
         name="summarize_recent_memory",
         title="Summarise recent memory",
         description=(
-            f"Summarise the thoughts {_CYCLE_ORDERING_NOTE}. Optionally set how many to consider."
+            f"Summarise the thoughts {_RECENT_ORDERING_NOTE}. Optionally set how many to consider."
         ),
     )
     async def summarize_recent_memory(limit: int = DEFAULT_SUMMARY_LIMIT) -> str:

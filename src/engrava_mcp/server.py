@@ -24,20 +24,29 @@ Nine read-only tools are exposed:
     Unranked browse over stored thoughts with the full
     filter matrix (``thought_type``, ``lifecycle_status``, ``priority``,
     updated-cycle range) and ``limit`` / ``offset`` pagination.  Returns
-    thoughts ordered by highest cognitive cycle first with no score — the
-    clean home for "list memory by structured field", complementing the
-    ranked ``search_memory``.  Thoughts written through this server all
-    carry cycle 0, so their relative order is unspecified
+    thoughts ordered by highest cognitive cycle first, ties by descending
+    ``thought_id``, with no score — the clean home for "list memory by
+    structured field", complementing the ranked ``search_memory``.  Thoughts
+    written through this server all carry cycle 0, so they come back in
+    descending ``thought_id`` order, which says nothing about when they were
+    written.  Consecutive pages return each matching thought once while no
+    thought is written, changed, deleted or expires between calls; one that
+    expires between pages shifts the later ones
     (:data:`_CYCLE_ORDERING_NOTE`).
 ``query_memory``
     Structured ``FIND`` queries in the MindQL query language.  Only the
     ``FIND`` command is accepted; raw-SQL passthrough and every other
-    command are rejected.  The grammar itself has an ``OFFSET`` clause, but
-    this tool exposes no separate ``offset`` argument, so it paginates by
-    ``limit`` only (a caller wanting an offset writes it directly in the
-    query text).  An optional ``limit`` always overrides any ``LIMIT`` the
-    query text carries; a query with no ``LIMIT`` at all is capped rather
-    than run unbounded.
+    command are rejected.  An optional ``limit`` always overrides any
+    ``LIMIT`` the query text carries, and an optional ``offset`` always
+    overrides any ``OFFSET`` it carries (the two are never combined); a query
+    with no ``LIMIT`` at all is capped rather than run unbounded.  The
+    response echoes the ``limit`` and ``offset`` actually executed.  Every
+    ``FIND`` has a total order (the table's id column is appended as a
+    tiebreak unless the query's ``ORDER BY`` already names it), so consecutive
+    pages return each matching row once while the matching rows and their
+    sort values do not change between calls; ``valid_now`` is resolved on each
+    call, so paging with a fixed ``valid_at`` avoids a window closing between
+    pages.
 ``memory_stats``
     Aggregate counts and store-health metrics.
 ``get_edges``
@@ -103,8 +112,8 @@ surface as attachable context:
     Store-health counts and size, identical to the ``memory_stats`` tool
     (both share :func:`memory_stats_impl`).
 ``engrava://recent``
-    The stored thoughts, ordered by highest cognitive cycle first
-    (:data:`_CYCLE_ORDERING_NOTE`), as a JSON document.
+    The stored thoughts, ordered by when each was last written or changed,
+    most recent first (:data:`_RECENT_ORDERING_NOTE`), as a JSON document.
 
 Resources are reads by definition, so — unlike the write tools — they are
 *not* gated by :data:`READ_ONLY_ENV_VAR`; they are advertised in both the
@@ -117,8 +126,8 @@ the read tools and resources above.  They are templates only — they open no
 write path and call no store method:
 
 ``summarize_recent_memory``
-    Summarise the thoughts with the highest cognitive cycle
-    (:data:`_CYCLE_ORDERING_NOTE`).  Takes an optional ``limit`` (how many
+    Summarise the most recently written or changed thoughts
+    (:data:`_RECENT_ORDERING_NOTE`).  Takes an optional ``limit`` (how many
     to consider).
 ``find_related``
     Find and synthesise thoughts related to a required ``topic``.
@@ -166,6 +175,7 @@ from engrava_mcp.config import (
 )
 from engrava_mcp.constants import (
     _CYCLE_ORDERING_NOTE,
+    _RECENT_ORDERING_NOTE,
     DEFAULT_EDGE_LIST_LIMIT,
     DEFAULT_EDGE_WEIGHT,
     DEFAULT_LIST_LIMIT,
@@ -308,6 +318,7 @@ __all__ = [
     "_LINK_THOUGHTS_BUSY_MESSAGE",
     "_METADATA_SIZE_PATTERN",
     "_READ_ONLY",
+    "_RECENT_ORDERING_NOTE",
     "_SIGINT_CLOSE_FAILED_WARNING",
     "_SIGINT_EXIT_CODE",
     "_SQLITE_CONSTRAINT_PRIMARYKEY",
@@ -797,8 +808,8 @@ def build_server(
             "thoughts, link thoughts with typed edges, and delete thoughts or "
             "edges. Read-only resources are also available as attachable "
             "context: a single thought (engrava://thought/{thought_id}), store "
-            "statistics (engrava://stats), and the highest-cognitive-cycle "
-            "thoughts (engrava://recent). Guided prompts scaffold common retrieval "
+            "statistics (engrava://stats), and the most recently written or "
+            "changed thoughts (engrava://recent). Guided prompts scaffold common retrieval "
             "workflows: summarize_recent_memory, find_related, and "
             "reflect_on_topic."
         ),

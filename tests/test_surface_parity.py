@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import importlib.metadata as importlib_metadata
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from engrava import open_store
@@ -26,6 +27,9 @@ from engrava_mcp import build_server
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
 from engrava_mcp.server import READ_ONLY_ENV_VAR, main
 from tests.inprocess_client import connect_client
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
 
 #: Every name ``engrava_mcp.server`` re-exports, now that its implementation is
 #: split across ``constants.py``, ``errors.py``, ``provider.py``, ``tools/``,
@@ -228,6 +232,42 @@ async def test_default_surface_is_nineteen_tools_four_resources_three_prompts() 
     prompt_names = {prompt.name for prompt in prompts.prompts}
     assert prompt_names == EXPECTED_PROMPTS
     assert len(prompt_names) == 3
+
+
+#: The ``name`` a client reads for each resource, keyed by its URI or URI template.
+EXPECTED_RESOURCE_NAMES = {
+    "engrava://thought/{thought_id}": "thought",
+    "engrava://stats": "stats",
+    "engrava://recent": "recent",
+    "engrava://recent/{+scopes}": "recent_in_scopes",
+}
+
+
+async def _advertised_resource_names(server: MCPServer) -> dict[str, str]:
+    """Return ``{uri or uri template: name}`` for every resource a client lists."""
+    async with connect_client(server) as client:
+        resources = await client.list_resources()
+        templates = await client.list_resource_templates()
+    names = {str(resource.uri): resource.name for resource in resources.resources}
+    names.update(
+        {str(template.uri_template): template.name for template in templates.resource_templates}
+    )
+    return names
+
+
+async def test_default_deployment_advertises_each_resource_name() -> None:
+    """A client sees the exact name of each resource in the default deployment."""
+    assert await _advertised_resource_names(build_server()) == EXPECTED_RESOURCE_NAMES
+
+
+async def test_read_only_deployment_advertises_each_resource_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Read-only mode advertises the same four resource names."""
+    async with open_store(tmp_path / "parity.db"):
+        pass
+    monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
+    assert await _advertised_resource_names(build_server()) == EXPECTED_RESOURCE_NAMES
 
 
 async def test_read_only_gating_hides_only_write_tools(

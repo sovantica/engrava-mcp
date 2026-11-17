@@ -11,6 +11,7 @@ from engrava_mcp._compat import (
     ENGRAVA_SUPPORTED_RANGE,
     MCP_SUPPORTED_RANGE,
     EngravaVersionWarning,
+    _parse_major_minor,
     incompatible_engrava_message,
     warn_if_engrava_out_of_range,
 )
@@ -159,3 +160,34 @@ class TestWarnIfEngravaOutOfRange:
 
         with pytest.warns(EngravaVersionWarning):
             warn_if_engrava_out_of_range()
+
+    @pytest.mark.parametrize("version", ["0.8rc1", "0.8a1", "0.8.dev1", "0.8b2.post1"])
+    def test_in_range_pre_release_does_not_warn(
+        self, monkeypatch: pytest.MonkeyPatch, version: str
+    ) -> None:
+        # A pre-release of an in-range minor is what an editable or source install
+        # reports; it must not look like an incompatible engrava.
+        monkeypatch.setattr(importlib.metadata, "version", lambda _name: version)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            warn_if_engrava_out_of_range()
+
+
+class TestParseMajorMinor:
+    """The leading major.minor pair stops at the first non-digit of the minor segment."""
+
+    @pytest.mark.parametrize(
+        ("version", "expected"),
+        [
+            ("0.8rc1", (0, 8)),
+            ("0.8a1", (0, 8)),
+            ("0.8.dev1", (0, 8)),
+            ("0.8.1", (0, 8)),
+            ("0.10rc2", (0, 10)),
+        ],
+    )
+    def test_minor_stops_at_the_first_non_digit(
+        self, version: str, expected: tuple[int, int]
+    ) -> None:
+        assert _parse_major_minor(version) == expected

@@ -11,6 +11,10 @@ nothing else: no value, no library name, no link.
 A metadata key is the caller's data, so a sentence about one says "a key in
 metadata" and never the key itself.  The same text is what the SDK writes to
 its log for a refused call, so the log carries no caller key or value either.
+
+Two refusals of the collapse arguments of ``search_memory`` are built here too,
+because the schema cannot state them: a path that starts with ``scope``, and a
+depth sent without a key.
 """
 
 from __future__ import annotations
@@ -90,6 +94,12 @@ _CLOSED_OBJECTS = {"provenance_filter": ProvenanceFilter}
 #: What this says about an error type it has no sentence for.
 _UNMAPPED = "{argument} does not match this tool's input schema."
 
+#: The list arguments whose items are metadata paths, and what an item must be.
+_PATH_LIST_ARGUMENTS = frozenset({"collapse_key"})
+_PATH_LIST_ITEM = (
+    "a field name or a dotted path of field names, using letters, digits and underscores"
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class _Failure:
@@ -120,6 +130,46 @@ def _failures(error: ValidationError) -> list[_Failure]:
             kind = "empty_provenance_filter"
         failures.append(_Failure(kind, tuple(detail["loc"]), context))
     return failures
+
+
+def collapse_scope_refusal(path: str) -> ToolError:
+    """Build the refusal for a ``collapse_key`` path that starts with ``scope``.
+
+    The schema accepts the path, because it is a field path.  It is refused here
+    for a reason of its own: a thought in the default scope has no ``scope`` key,
+    so every one of them would be a unit of its own while the named scopes
+    collapsed.
+
+    Args:
+        path: The offending path.
+
+    Returns:
+        The curated error naming the argument and the path.
+
+    """
+    return ToolError(
+        f"collapse_key cannot group by scope, at {path!r}: a thought in the default scope "
+        "has no scope key, so each of them would be a unit of its own while the named "
+        "scopes collapsed. Use the scopes argument to choose scopes, or group by another "
+        "metadata path. Nothing was searched."
+    )
+
+
+def collapse_depth_refusal() -> ToolError:
+    """Build the refusal for ``collapse_max_per_unit`` sent without ``collapse_key``.
+
+    The library ignores such a depth, so a caller that sent one would believe it
+    applied.
+
+    Returns:
+        The curated error naming both arguments.
+
+    """
+    return ToolError(
+        "collapse_max_per_unit needs collapse_key: it sets how many rows of a unit are "
+        "kept, and without a key there are no units. Send collapse_key too, or leave "
+        "collapse_max_per_unit out. Nothing was searched."
+    )
 
 
 def _count(count: int, unit: str) -> str:
@@ -168,7 +218,12 @@ def _nested_sentence(failure: _Failure, *, objects_allowed: bool) -> str:
     if kind == "string_pattern_mismatch" and location[-1] == "[key]":
         return _key_sentence(argument, failure.context.get("pattern"))
     if isinstance(location[-1], int) and kind in {"string_pattern_mismatch", "string_type"}:
-        return f"Each item in {argument} must be null or a name of {SCOPE_NAME_RULE}."
+        item = (
+            _PATH_LIST_ITEM
+            if argument in _PATH_LIST_ARGUMENTS
+            else f"null or a name of {SCOPE_NAME_RULE}"
+        )
+        return f"Each item in {argument} must be {item}."
     return _value_sentence(failure, objects_allowed=objects_allowed)
 
 
@@ -205,6 +260,7 @@ def _top_level_sentence(failure: _Failure, *, whole_number: str) -> str:
         "missing_argument": "is required",
         "string_pattern_mismatch": pattern_rule,
         "too_short": f"must list at least {_count(context.get('min_length', 0), 'item')}",
+        "too_long": f"must list at most {_count(context.get('max_length', 0), 'item')}",
         "model_type": "must be an object",
         "empty_provenance_filter": (
             f"must give {_either(list(ProvenanceFilter.model_fields))}, at least one"

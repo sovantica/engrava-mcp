@@ -197,6 +197,23 @@ def _array_rules(
         count = leaf["minItems"]
         unit = "item" if count == 1 else "items"
         out.append(("empty list", [], f"{argument} must list at least {count} {unit}."))
+    if "maxItems" in leaf:
+        count = leaf["maxItems"]
+        unit = "item" if count == 1 else "items"
+        out.append(
+            (
+                "too many items",
+                [_valid(item)] * (count + 1),
+                f"{argument} must list at most {count} {unit}.",
+            )
+        )
+    if item.get("pattern") == _PATH_KEY_PATTERN:
+        sentence = (
+            f"Each item in {argument} must be a field name or a dotted path of field names, "
+            "using letters, digits and underscores."
+        )
+        out.append(("item pattern miss", [f"{SECRET} NOPE"], sentence))
+        out.append(("item wrong type", [5], sentence))
     branches = [_resolve(branch, defs) for branch in item.get("anyOf", [])]
     if any(branch.get("pattern") == SCOPE_GRAMMAR for branch in branches):
         sentence = f"Each item in {argument} must be null or a name of {_SCOPE_RULE}."

@@ -27,6 +27,8 @@ from engrava_mcp.constants import (
     DEFAULT_TOP_K,
     MAX_PAGE_LIMIT,
     ClearableThoughtField,
+    CollapseDepth,
+    CollapseKey,
     Confidence,
     Content,
     CycleFilterBound,
@@ -119,6 +121,22 @@ _METADATA_IN_ARGUMENT = (
 _VISIBILITY_FILTER_ARGUMENT = (
     "Keep only thoughts whose own visibility field has this value. It filters the "
     "thought's visibility field and is not access control."
+)
+
+
+#: What ``collapse_key`` means on ``search_memory``.
+_COLLAPSE_KEY_ARGUMENT = (
+    "Keep only the best-ranked rows of each unit: one to 8 metadata paths, such as "
+    "source.session, that together name a thought's unit. A path names a field or a dotted "
+    "path into nested metadata. The path scope is not accepted: use scopes to choose "
+    "scopes. Omit, or send null, for no collapse."
+)
+
+
+#: What ``collapse_max_per_unit`` means on ``search_memory``.
+_COLLAPSE_DEPTH_ARGUMENT = (
+    "How many rows of each unit to keep, 1 to 1000. Omit, or send null, to keep one. It "
+    "needs collapse_key and is refused without it."
 )
 
 
@@ -217,14 +235,37 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "priority, visibility, scopes, or metadata (metadata_equals and "
             "metadata_in, which map a field path such as source.kind to a value "
             "or a list of values). Every filter is applied before ranking, so "
-            "top_k returns up to that many matching thoughts, and a short list "
-            "means fewer matching thoughts ranked; a filtered response carries a "
+            "top_k returns up to that many matching thoughts, and without "
+            "collapse a short list means fewer matching thoughts ranked; a "
+            "filtered response carries a "
             "filtered block that repeats the filters you sent. One limit: "
             "keyword (BM25) scores are computed over the whole store, so a "
             "thought a filter excludes can still change an included thought's "
             "keyword score, and with it which included thoughts are returned and "
             "in what order; it never appears in the results. "
-            f"{_SCOPE_IS_A_LABEL} Archived thoughts are excluded from ranking by "
+            f"{_SCOPE_IS_A_LABEL} "
+            "Set collapse_key to keep only the best-ranked rows of each unit, a "
+            "unit being the thoughts that hold the same value at every path of "
+            "the key, and collapse_max_per_unit to keep more than one row per "
+            "unit (it needs collapse_key). Collapse runs after every filter, so "
+            "a unit's representative is chosen among matching thoughts only, and "
+            "a response with collapse_key carries a collapse block with the key "
+            "you sent and the depth that ran. A thought missing any path of the "
+            "key is its own unit and is never collapsed with another. Values are "
+            'compared as SQLite reads them: true and 1 are one unit, "1" is '
+            "another, and an object is compared by the compact JSON text SQLite "
+            "returns when it extracts it (insignificant whitespace removed, "
+            "member order kept), so the same keys in another order are two "
+            "units, and an object is one unit with a string equal to that "
+            "compact text but not with a string holding the text with spaces. "
+            "Collapse is not a filter: it never changes which thoughts are "
+            "eligible, but setting it widens the candidate pool, which can "
+            "rescale the keyword scores and change the order among units, so a "
+            "collapsed result is not always a subset of the uncollapsed one in "
+            "the same order. Collapse fills freed slots only from that bounded "
+            "pool, so a collapsed search can return fewer than top_k results "
+            "while more matching thoughts or distinct units exist. Archived "
+            "thoughts are excluded from ranking by "
             "default; set include_archived=true to admit them alongside the "
             "others, or set lifecycle_status=ARCHIVED to search them instead. "
             "For an exhaustive, unranked, paginated listing by "
@@ -254,6 +295,12 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         visibility: Annotated[
             ThoughtVisibility | None, Field(description=_VISIBILITY_FILTER_ARGUMENT)
         ] = None,
+        collapse_key: Annotated[
+            CollapseKey | None, Field(description=_COLLAPSE_KEY_ARGUMENT)
+        ] = None,
+        collapse_max_per_unit: Annotated[
+            CollapseDepth | None, Field(description=_COLLAPSE_DEPTH_ARGUMENT)
+        ] = None,
     ) -> dict[str, Any]:
         async with _tool_errors():
             return await search_memory_impl(
@@ -270,6 +317,8 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
                 metadata_equals=metadata_equals,
                 metadata_in=metadata_in,
                 visibility=visibility,
+                collapse_key=collapse_key,
+                collapse_max_per_unit=collapse_max_per_unit,
             )
 
     @server.tool(

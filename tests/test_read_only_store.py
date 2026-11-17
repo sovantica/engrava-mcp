@@ -220,6 +220,13 @@ class TestTheViewSatisfiesTheReadSurface:
             include_archived=False,
         )
         assert "ro-beta" in {hit[0] for hit in hybrid.results}
+        collapsed = await view.search_hybrid(
+            "tea",
+            top_k=5,
+            collapse_key=["$.unit"],
+            collapse_max_per_unit=2,
+        )
+        assert "ro-beta" in {hit[0] for hit in collapsed.results}
         assert (await view.metrics()).thoughts.total == 2
         edges = await view.get_edges("ro-alpha", direction="OUT", limit=1)
         assert [edge.edge_id for edge in edges] == ["ro-e1"]
@@ -267,6 +274,12 @@ class TestReadsThroughAReadOnlyOpen:
         assert "ro-beta" in {r["thought_id"] for r in result["results"]}
         essences = {r["thought_id"]: r["essence"] for r in result["results"]}
         assert essences["ro-beta"] == "Tea steeping notes"
+
+    async def test_search_memory_with_collapse(self, view: ReadOnlyEngrava) -> None:
+        # Neither thought holds the key, so each is its own unit and none is collapsed.
+        result = await search_memory_impl(view, "notes", collapse_key=["unit"])
+        assert {r["thought_id"] for r in result["results"]} == {"ro-alpha", "ro-beta"}
+        assert result["collapse"] == {"key": ["unit"], "max_per_unit": 1}
 
     async def test_get_edges(self, view: ReadOnlyEngrava) -> None:
         result = await get_edges_impl(view, "ro-alpha", direction="OUT")

@@ -53,6 +53,7 @@ BOOLEAN_VALUES: list[Any] = [True, False, 1, 0, "yes", "true", "null"]
 #: not the inventory: the inventory is what the schemas advertise.
 KNOWN_ARGUMENTS = {
     ("search_memory", "top_k", "integer"),
+    ("search_memory", "collapse_max_per_unit", "integer"),
     ("search_keywords", "top_k", "integer"),
     ("list_memory", "limit", "integer"),
     ("list_memory", "offset", "integer"),

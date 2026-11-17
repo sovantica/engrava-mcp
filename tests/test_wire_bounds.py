@@ -579,6 +579,18 @@ class TestBoundErrorsAreCleanAtTheBoundary:
             ("list_memory", {"offset": -1}),
             ("search_keywords", {"query": "coffee", "top_k": -1}),
             ("search_memory", {"query_text": "coffee", "top_k": -1}),
+            (
+                "search_memory",
+                {"query_text": "coffee", "collapse_key": ["a"], "collapse_max_per_unit": 0},
+            ),
+            (
+                "search_memory",
+                {
+                    "query_text": "coffee",
+                    "collapse_key": ["a"],
+                    "collapse_max_per_unit": MAX_TOP_K + 1,
+                },
+            ),
             ("list_edges", {"limit": -1}),
             ("list_edges", {"offset": -1}),
             ("list_edges", {"offset": SQLITE_MAX_BOUND_INT + 1}),
@@ -715,6 +727,22 @@ class TestBoundsAdvertisedInToolSchema:
         memory_schema = tools["search_memory"].input_schema["properties"]
         assert memory_schema["top_k"]["minimum"] == 1
         assert memory_schema["top_k"]["maximum"] == MAX_TOP_K
+
+        from engrava_mcp.constants import MAX_COLLAPSE_PATHS
+
+        # The collapse depth is bounded by the same window, inside its nullable union.
+        depth_branches = memory_schema["collapse_max_per_unit"]["anyOf"]
+        depth = next(branch for branch in depth_branches if branch.get("type") == "integer")
+        assert depth["minimum"] == 1
+        assert depth["maximum"] == MAX_TOP_K
+        # The collapse key lists one to eight paths.
+        key = next(
+            branch
+            for branch in memory_schema["collapse_key"]["anyOf"]
+            if branch.get("type") == "array"
+        )
+        assert key["minItems"] == 1
+        assert key["maxItems"] == MAX_COLLAPSE_PATHS
 
         # Both ends of the edge-listing page size, not just the ceiling, and its offset.
         edges_schema = tools["list_edges"].input_schema["properties"]

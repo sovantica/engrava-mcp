@@ -149,10 +149,13 @@ class ReadOnlyMcpStore(Protocol):
         priority: str | None = None,
         filters: MetadataFilter | None = None,
         thought_visibility: str | None = None,
+        collapse_key: Sequence[str] | None = None,
+        collapse_max_per_unit: int | None = None,
     ) -> HybridSearchResult:
         """Run a hybrid (lexical + vector + recency) ranked search.
 
-        Every filter is applied inside the search, before ranking.
+        Every filter is applied inside the search, before ranking.  Collapse runs
+        after the filters and the ranking, before the window is cut.
 
         Args:
             query_text: Natural-language query text.
@@ -167,6 +170,10 @@ class ReadOnlyMcpStore(Protocol):
             priority: Rank only thoughts at this priority level.
             filters: Optional typed filter over the thought's metadata.
             thought_visibility: Rank only thoughts with this visibility.
+            collapse_key: Metadata paths in engrava's ``$.a.b`` form that together
+                name a thought's unit; the best-ranked rows of each unit are kept.
+            collapse_max_per_unit: How many rows of one unit are kept; one when
+                ``None``.  Ignored without ``collapse_key``.
 
         Returns:
             The ranked search result.

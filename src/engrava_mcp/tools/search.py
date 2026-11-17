@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from engrava import ConnectionQuarantinedError, LifecycleStatus
 
-from engrava_mcp.constants import DEFAULT_TOP_K, MAX_TOP_K
+from engrava_mcp.constants import DEFAULT_TOP_K, MAX_TOP_K, SCOPE_METADATA_KEY
 from engrava_mcp.errors import _check_bound
+from engrava_mcp.refusals import collapse_depth_refusal, collapse_scope_refusal
 from engrava_mcp.tools.filters import thought_filter
 
 if TYPE_CHECKING:
@@ -145,6 +146,25 @@ def _filter_criteria(
     return criteria
 
 
+def _collapse_paths(collapse_key: Sequence[str]) -> list[str]:
+    """Compile the paths of a ``collapse_key`` into engrava's JSON path form.
+
+    Args:
+        collapse_key: The metadata paths the caller sent, in the order sent.
+
+    Returns:
+        One ``$.a.b`` path per item, in the same order.
+
+    Raises:
+        ToolError: Naming the argument and the path, if one starts with ``scope``.
+
+    """
+    for path in collapse_key:
+        if path.split(".", 1)[0] == SCOPE_METADATA_KEY:
+            raise collapse_scope_refusal(path)
+    return [f"$.{path}" for path in collapse_key]
+
+
 async def search_memory_impl(
     store: ReadOnlyMcpStore,
     query_text: str,
@@ -160,6 +180,8 @@ async def search_memory_impl(
     metadata_equals: Mapping[str, JsonScalar] | None = None,
     metadata_in: Mapping[str, Sequence[JsonScalar]] | None = None,
     visibility: ThoughtVisibility | None = None,
+    collapse_key: Sequence[str] | None = None,
+    collapse_max_per_unit: int | None = None,
 ) -> dict[str, Any]:
     """Run a hybrid ranked search over stored memory.
 
@@ -180,6 +202,21 @@ async def search_memory_impl(
     are admitted into the ranked window when ``include_archived`` is true or
     ``lifecycle_status`` is ``ARCHIVED``, which engrava refuses without
     ``include_archived``.
+
+    With ``collapse_key`` the search keeps only the best-ranked rows of each unit, a
+    unit being the thoughts that hold the same value at every path of the key, and
+    engrava fills the slots that frees with deeper distinct units.  Collapse runs
+    inside engrava after every filter and after ranking, before the window is cut,
+    so a unit's representative is chosen among matching thoughts only; nothing is
+    grouped or trimmed here.  Note that a thought missing or null at any path of the
+    key is its own unit.  Values are compared as SQLite reads them: ``true`` and ``1`` are one
+    unit, ``"1"`` is another, and an object is compared by the compact JSON text
+    SQLite extracts, member order kept, so the same keys in another order are two
+    units, and an object groups with a string holding exactly that compact text, not a
+    spaced one.  Collapse is not a filter, but it widens the candidate pool
+    and can change the order among units, because the keyword scores can rescale; and
+    it fills freed slots only from that bounded pool, so a bounded pool can return
+    fewer than ``top_k`` results while more matching units exist.
 
     Each hit carries its ``essence``, read for the whole window in one batch
     after ranking and without counting as an access.  When the batch
@@ -220,6 +257,11 @@ async def search_memory_impl(
         metadata_equals: Field path to the value the thought's metadata must equal.
         metadata_in: Field path to the values the thought's metadata may equal.
         visibility: When set, rank only thoughts with this visibility.
+        collapse_key: When set, one to eight metadata paths that together name a
+            thought's unit; only the best-ranked rows of each unit are kept.  A
+            path may not start with ``scope``.
+        collapse_max_per_unit: How many rows of one unit are kept; one when
+            ``None``.  Refused without ``collapse_key``.
 
     Returns:
         A dict with a ``results`` list of ``{"thought_id", "score",
@@ -228,19 +270,29 @@ async def search_memory_impl(
         available for the query.  ``essence`` is ``None`` when the
         thought was deleted after ranking or its record could not be read.
         When at least one filter is supplied, a ``filtered`` block carries the
-        active ``criteria``, as the caller sent them.  A short list means fewer
-        matching thoughts ranked.
+        active ``criteria``, as the caller sent them.  Without collapse, a short
+        list means fewer matching thoughts ranked.  When ``collapse_key`` is set, a
+        ``collapse`` block carries the ``key`` as sent and ``max_per_unit``, the
+        depth that ran (1 when none was sent); it is not part of ``filtered``.
 
     Raises:
         OutOfRangeBoundError: If ``top_k`` is outside its accepted range.
         InvalidRecencyArgumentError: If ``recency_now`` is not a valid
             ISO-8601 timestamp.
         ToolError: Naming the argument and the path, if a metadata path or value
-            is refused.
+            is refused, if a ``collapse_key`` path starts with ``scope``, or if
+            ``collapse_max_per_unit`` is sent without ``collapse_key``.
+        OutOfRangeBoundError: If ``collapse_max_per_unit`` is outside 1 to the
+            largest ``top_k``; checked before the missing-key refusal.
         ConnectionQuarantinedError: If the connection is quarantined.
 
     """
     _check_bound("top_k", top_k, minimum=1, maximum=MAX_TOP_K)
+    if collapse_max_per_unit is not None:
+        _check_bound("collapse_max_per_unit", collapse_max_per_unit, minimum=1, maximum=MAX_TOP_K)
+        if collapse_key is None:
+            raise collapse_depth_refusal()
+    collapse_paths = None if collapse_key is None else _collapse_paths(collapse_key)
     result = await store.search_hybrid(
         query_text,
         top_k=top_k,
@@ -252,6 +304,8 @@ async def search_memory_impl(
         priority=priority.value if priority is not None else None,
         filters=thought_filter(scopes, metadata_equals, metadata_in),
         thought_visibility=visibility.value if visibility is not None else None,
+        collapse_key=collapse_paths,
+        collapse_max_per_unit=collapse_max_per_unit,
     )
     essences = await _essences_tolerating_failures(
         store, [thought_id for thought_id, _score in result.results]
@@ -274,6 +328,11 @@ async def search_memory_impl(
     )
     if criteria:
         response["filtered"] = {"criteria": criteria}
+    if collapse_key is not None:
+        response["collapse"] = {
+            "key": list(collapse_key),
+            "max_per_unit": 1 if collapse_max_per_unit is None else collapse_max_per_unit,
+        }
     return response
 
 

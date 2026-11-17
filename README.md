@@ -343,7 +343,8 @@ item, where `null` names the default scope; leave it out to read every scope),
 `metadata_equals` and `metadata_in` (a field path such as `source.kind`, mapped to a value
 or to a list of values) and `visibility`. `list_memory` also accepts `provenance_filter`
 (`session_id`, `actor_id` or both). Every filter is applied before ranking, so `top_k`
-returns up to that many matching thoughts, and a `search_memory` response with filters
+returns up to that many matching thoughts, and without collapse a short list means
+fewer matching thoughts ranked; a `search_memory` response with filters
 carries a `filtered` block that repeats the filters you sent. One limit: keyword (BM25)
 scores are computed over the whole store, so a thought a filter excludes can still change
 an included thought's keyword score, and with it which included thoughts are returned and
@@ -352,6 +353,26 @@ the limit and the offset, so pages stay full and partition the matching thoughts
 Provenance is an unverified hint recorded by whoever wrote the thought, not an identity
 this server checks, and no tool of this server writes it, so on a store written only
 through this server provenance_filter matches nothing.
+
+`search_memory` also accepts `collapse_key`, one to 8 metadata paths such as
+`source.session`, and `collapse_max_per_unit`, a whole number from 1 to 1000. Set
+`collapse_key` to keep only the best-ranked rows of each unit, a unit being the thoughts
+that hold the same value at every path of the key, and `collapse_max_per_unit` to keep more
+than one row per unit (it needs `collapse_key`). A depth sent without a key is refused. A
+path may not start with `scope`; use `scopes` to choose scopes. Collapse runs after every filter, so a
+unit's representative is chosen among matching thoughts only, and a response with
+`collapse_key` carries a `collapse` block with the key you sent and the depth that ran. A
+thought missing any path of the key is its own unit and is never collapsed with another.
+Values are compared as SQLite reads them: true and 1 are one unit, "1" is another, and an
+object is compared by the compact JSON text SQLite returns when it extracts it
+(insignificant whitespace removed, member order kept), so the same keys in another order
+are two units, and an object is one unit with a string equal to that compact text but not
+with a string holding the text with spaces. Collapse is not a filter: it never changes
+which thoughts are eligible, but setting it widens the candidate pool, which can rescale
+the keyword scores and change the order among units, so a collapsed result is not always a
+subset of the uncollapsed one in the same order. Collapse fills freed slots only from that
+bounded pool, so a collapsed search can return fewer than `top_k` results while more
+matching thoughts or distinct units exist.
 
 `list_edges` also accepts `scopes`, which keeps only edges whose two endpoints both exist
 and are in one of the listed scopes, and `offset`; the response carries the `limit` and

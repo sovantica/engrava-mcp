@@ -53,6 +53,60 @@ FACTS = [
         ),
     ),
     (
+        "search_memory",
+        "and without collapse a short list means fewer matching thoughts ranked",
+    ),
+    (
+        "search_memory",
+        (
+            "Set collapse_key to keep only the best-ranked rows of each unit, a unit being the "
+            "thoughts that hold the same value at every path of the key, and "
+            "collapse_max_per_unit to keep more than one row per unit (it needs collapse_key)."
+        ),
+    ),
+    (
+        "search_memory",
+        (
+            "Collapse runs after every filter, so a unit's representative is chosen among "
+            "matching thoughts only, and a response with collapse_key carries a collapse block "
+            "with the key you sent and the depth that ran."
+        ),
+    ),
+    (
+        "search_memory",
+        (
+            "A thought missing any path of the key is its own unit and is never collapsed with "
+            "another."
+        ),
+    ),
+    (
+        "search_memory",
+        (
+            'Values are compared as SQLite reads them: true and 1 are one unit, "1" is another, '
+            "and an object is compared by the compact JSON text SQLite returns when it extracts "
+            "it (insignificant whitespace removed, member order kept), so the same keys in "
+            "another order are two units, and an object is one unit with a string equal to that "
+            "compact text but not with a string holding the text with spaces."
+        ),
+    ),
+    (
+        "search_memory",
+        (
+            "Collapse is not a filter: it never changes which thoughts are eligible, but setting "
+            "it widens the candidate pool, which can rescale the keyword scores and change the "
+            "order among units, so a collapsed result is not always a subset of the uncollapsed "
+            "one in the same order."
+        ),
+    ),
+    (
+        "search_memory",
+        (
+            "Collapse fills freed slots only from that bounded pool, so a collapsed search can "
+            "return fewer than top_k results while more matching thoughts or distinct units "
+            "exist."
+        ),
+    ),
+    (
         "list_memory",
         (
             "Every filter is applied before the order, the limit and the offset, so pages stay "
@@ -116,6 +170,19 @@ class TestEachFactIsStatedOnTheWireAndInTheReadme:
         assert _plain(sentence) in _plain(readme)
 
 
+class TestTheShortListSentenceIsQualified:
+    """The sentence that a short list means fewer matching thoughts holds without collapse only."""
+
+    UNQUALIFIED = "and a short list means fewer matching thoughts ranked"
+
+    async def test_the_description_no_longer_says_it_without_the_qualification(self) -> None:
+        assert _plain(self.UNQUALIFIED) not in _plain((await _descriptions())["search_memory"])
+
+    def test_the_readme_no_longer_says_it_without_the_qualification(self) -> None:
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        assert _plain(self.UNQUALIFIED) not in _plain(readme)
+
+
 class TestTheReadmeSurfaceTable:
     """The README lists the new resource template and the arguments by name."""
 
@@ -126,7 +193,16 @@ class TestTheReadmeSurfaceTable:
 
     @pytest.mark.parametrize(
         "argument",
-        ["scopes", "metadata_equals", "metadata_in", "visibility", "provenance_filter", "offset"],
+        [
+            "scopes",
+            "metadata_equals",
+            "metadata_in",
+            "visibility",
+            "provenance_filter",
+            "offset",
+            "collapse_key",
+            "collapse_max_per_unit",
+        ],
     )
     def test_each_new_argument_is_named(self, argument: str) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

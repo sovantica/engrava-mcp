@@ -229,6 +229,27 @@ METADATA_FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 METADATA_PATH_PATTERN = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$")
 
 
+#: A field path in a thought's metadata, as an argument that names one takes it.
+MetadataPath = Annotated[str, Field(pattern=METADATA_PATH_PATTERN.pattern)]
+
+
+#: Most paths a ``collapse_key`` may list.  engrava reads one JSON path per
+#: component for every candidate of a collapsed search, so the cap bounds that
+#: work.  It is this server's own bound, with no counterpart in the library.
+MAX_COLLAPSE_PATHS = 8
+
+
+#: The unit key of a collapsed search: one to :data:`MAX_COLLAPSE_PATHS` metadata
+#: paths, which together name the unit a thought belongs to.  Used as
+#: ``CollapseKey | None``.
+CollapseKey = Annotated[list[MetadataPath], Field(min_length=1, max_length=MAX_COLLAPSE_PATHS)]
+
+
+#: How many rows of one unit a collapsed search keeps: at least one, never more
+#: than a ranked window holds.
+CollapseDepth = Annotated[int, Field(ge=1, le=MAX_TOP_K), _WIRE_INT]
+
+
 #: Longest ``essence`` engrava stores, in characters.
 MAX_ESSENCE_LENGTH = 200
 

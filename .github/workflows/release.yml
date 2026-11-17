@@ -11,6 +11,11 @@
 # registry entry must not be published until the PyPI package is live and
 # visible. Running the two publishes off the same tag in parallel would race.
 #
+# The GitHub Release is published by github-release.yml, called once `verify` has
+# passed, so a Release never announces a version that is not installable. It runs next to
+# the registry publish, not before it. `contents` stays `read` here; only the release
+# app token used in that workflow can write.
+#
 # This file MUST stay named `release.yml`: the PyPI Trusted Publisher is bound
 # to this workflow filename plus the `pypi` environment.
 name: Release
@@ -246,3 +251,16 @@ jobs:
           MCP_DNS_PRIVATE_KEY: ${{ secrets.MCP_DNS_PRIVATE_KEY }}
       - name: Publish server to MCP Registry
         run: ./mcp-publisher publish
+
+  # ---------------------------------------------------------------------------
+  # 6. Publish the GitHub Release. Needs only `verify`: the version is on PyPI.
+  # ---------------------------------------------------------------------------
+  github-release:
+    name: Publish the GitHub Release
+    needs: [verify]
+    uses: ./.github/workflows/github-release.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      ENGRAVA_RELEASE_APP_ID: ${{ secrets.ENGRAVA_RELEASE_APP_ID }}
+      ENGRAVA_RELEASE_APP_PRIVATE_KEY: ${{ secrets.ENGRAVA_RELEASE_APP_PRIVATE_KEY }}

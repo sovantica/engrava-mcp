@@ -1,0 +1,81 @@
+# Publish the GitHub Release of a version, written by the release app.
+#
+# Two triggers: release.yml calls this workflow once the version is confirmed on PyPI (it
+# needs only the `verify` job, so a Release never announces a version that cannot be
+# installed), and a maintainer can run it by hand with a tag to repeat a run.
+#
+# The job is a thin wrapper: scripts/release_notes.py does every check and builds the body
+# (see its docstring). It refuses a tag that does not exist, is not reachable from `main`,
+# or whose version PyPI does not serve; it never publishes a version up to 0.7.0 (their
+# Releases were written by hand); it leaves an existing Release alone; and it fails, naming
+# the tag, when the CHANGELOG section of the tagged tree is missing or does not list the
+# same entries as the notes regenerated from the commits.
+#
+# Only the release app token can write. The workflow itself holds `contents: read`.
+name: GitHub Release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag to publish the Release of, for example v0.8.0"
+        required: true
+        type: string
+    secrets:
+      ENGRAVA_RELEASE_APP_ID:
+        required: true
+      ENGRAVA_RELEASE_APP_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish the Release of, for example v0.8.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish the GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # The same generator and majors as the engrava library's release notes
+      # (semantic-release 24 ships release-notes-generator 14). Exact versions, so a
+      # CHANGELOG section generated at release prep and the notes regenerated here agree.
+      # scripts/release_notes.py (NODE_PINS) carries the same pair; a test keeps them equal.
+      - name: Install the notes generator
+        run: |
+          npm install --no-save --no-package-lock \
+            @semantic-release/release-notes-generator@14.1.1 \
+            conventional-changelog-conventionalcommits@8.0.0
+      - name: Generate release app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.ENGRAVA_RELEASE_APP_ID }}
+          private-key: ${{ secrets.ENGRAVA_RELEASE_APP_PRIVATE_KEY }}
+      - name: Create the Release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: python scripts/release_notes.py --tag "$TAG"

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows a one-way version mirror of [Engrava](https://github.com/sovantica/engrava)
 (`engrava-mcp X.Y.z` targets `engrava X.Y`).
 
+Sections from 0.8.0 on are generated from the commit messages by `scripts/release_notes.py`
+at release prep; earlier sections were written by hand.
+
 ## [0.7.0]
 
 ### Added

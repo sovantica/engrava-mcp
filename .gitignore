@@ -11,6 +11,7 @@ dist/
 venv/
 
 # Tooling caches
+node_modules/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/

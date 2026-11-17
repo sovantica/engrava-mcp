@@ -10,7 +10,7 @@ License: MIT. Primary language: python 3.11+.
 - Use **Conventional Commits 1.0.0**: `<type>(<scope>): <description>`. See `CLAUDE.md` for the type table.
 - Use only durable public identifiers: this repo's release tags (`vX.Y.Z`), this repo's GitHub issue/PR numbers (`#N`), and locally-documented ADRs (`docs/adr/ADR-NNN-*.md` after the file exists here).
 - Generic feature descriptions are welcome; concise imperative subject lines preferred (max 72 chars).
-- Default PR target: the active `release/vX.Y.Z` branch. This repo has no `dev` branch; the version is set by hand in `pyproject.toml` and `server.json`, `CHANGELOG.md` is hand-maintained, and a release is a manual `vX.Y.Z` tag on `main`.
+- Default PR target: the active `release/vX.Y.Z` branch. This repo has no `dev` branch; the version is set by hand in `pyproject.toml` and `server.json`, each new `CHANGELOG.md` section is generated at release prep by the notes script (`scripts/release_notes.py`) and an entry is corrected in its commit message, and a release is a manual `vX.Y.Z` tag on `main`.
 
 ## Branch names
 

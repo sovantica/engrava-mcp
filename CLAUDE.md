@@ -105,14 +105,14 @@ A commit-message hook (installed locally) provides a quick feedback loop for thi
 
 ## CHANGELOG — no filler
 
-A changelog entry is a one-line note to a user about what changed for them. It is not a development diary.
+A changelog entry is a one-line note to a user about what changed for them. It is not a development diary. In a generated CHANGELOG the entry is the subject of a `feat`, `fix` or `perf` commit, or a `BREAKING CHANGE` footer, so every rule below applies to those subjects and footers.
 
 - **One line per entry.** Imperative mood, the user-facing effect, no trailing prose. `Load sqlite-vec on the connection's worker thread so configuration no longer crashes.` — not a paragraph explaining the threading model.
-- **The CHANGELOG is hand-maintained** (Keep a Changelog format). Each release gets its own section, written by hand as part of preparing that release. Add entries under the appropriate group as you land user-facing changes, and keep each one to a single line — no explanatory paragraphs under an entry.
+- **The CHANGELOG is generated.** Each new section is generated at release prep by the notes script (`python scripts/release_notes.py --changelog X.Y.Z --date YYYY-MM-DD`) from the Conventional Commit headers and `BREAKING CHANGE` footers, and the GitHub Release body is that section. Do not hand-write or hand-edit a section, and do not add explanatory paragraphs under an entry. If an entry reads poorly, it is corrected in its commit message on the release branch before it reaches `main`, and the section is generated again. Earlier sections, written by hand, stay as published.
 - **Write for the reader, not the author.** State what changed and why it matters to someone using the project — omit the investigation story, the internal reasoning, and any build/CI/benchmark mechanics that are not user-visible.
 - **No internal metrics or thresholds.** Never quote internal gate floors, coverage numbers, benchmark scores, or private tooling names in a public CHANGELOG. Generic "added a pre-release quality gate" is enough.
-- **`Keep a Changelog` grouping is fine** (Added / Fixed / Changed / Deprecated / Removed / Security), but each bullet stays to a single line.
-- **Group fixes; don't enumerate them.** A release that fixed several small bugs gets one line — `Bug fixes and stability improvements.` — not a bullet per bug. List a fix individually only when a user specifically needs to know it changed (e.g. a behaviour they relied on). Routine internal fixes roll up.
+- **The group comes from the commit type.** `feat` lists under Added, `fix` under Fixed and `perf` under Changed, and a breaking change under BREAKING CHANGES. `docs`, `refactor`, `test`, `build`, `ci` and `chore` commits are hidden, so they never need a line.
+- **Fold small fixes into one commit.** Each `feat`, `fix` and `perf` commit is one entry, so when several small fixes belong together, fold them into one commit before it reaches the release branch; each commit subject reads as one entry.
 
 If you find yourself writing a second sentence to justify the first, the detail belongs in the PR description or the linked issue — not the CHANGELOG.
 

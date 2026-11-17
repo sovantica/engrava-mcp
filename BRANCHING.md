@@ -4,7 +4,7 @@
 This repository uses a three-tier `<type>/<kebab-description> → release/vX.Y.Z → main`
 flow with a **manual, tag-triggered release**. There is **no `dev` branch and no
 semantic-release**: the version is set by hand in `pyproject.toml` and `server.json`,
-`CHANGELOG.md` is hand-maintained, and a maintainer-created `vX.Y.Z` tag **on `main`**
+each new `CHANGELOG.md` section is generated at release prep by the notes script (`scripts/release_notes.py`) and an entry is corrected in its commit message, and a maintainer-created `vX.Y.Z` tag **on `main`**
 is what triggers the publish workflow.
 
 ## Branches
@@ -66,6 +66,6 @@ is what triggers the publish workflow.
 
 Releasing is manual — there is no semantic-release:
 
-1. Set the version by hand in `pyproject.toml` and `server.json` and add the release's hand-written `CHANGELOG.md` section (Keep a Changelog format).
-2. Forward-merge the active `release/vX.Y.Z` branch into `main`.
+1. Set the version by hand in `pyproject.toml` and `server.json`, then generate the release's `CHANGELOG.md` section in the release-prep commit with the notes script: `python scripts/release_notes.py --changelog X.Y.Z --date YYYY-MM-DD`. Commit the result as `chore(release): X.Y.Z`, a type the notes hide, so the prep commit is not an entry of its own section. The section is generated at release prep by the notes script from the commit messages and is not edited by hand; to change an entry, correct its commit message on the release branch, drop the generated section and generate it again.
+2. Forward-merge the active `release/vX.Y.Z` branch into `main` as a merge commit with a `chore(release)` subject, never a squash: a squash would leave one commit in the range, and the check of the GitHub Release against the CHANGELOG section would fail.
 3. Create the matching `vX.Y.Z` tag **on `main`**. Pushing that tag runs the publish workflow (build → PyPI → MCP Registry).

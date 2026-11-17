@@ -10,16 +10,19 @@ permissions:
   contents: read
 
 # ---------------------------------------------------------------------------
-# engrava dependency resolution
+# dependency resolution
 # ---------------------------------------------------------------------------
-# engrava-mcp depends on `engrava>=0.7,<0.8` (and the `engrava[vec]` extra).
-# Every job resolves engrava (and engrava[vec]) as a dependency rather than from
-# a local checkout, so CI installs it the way an installing user's resolver
-# would rather than from a path only this workspace has.
+# engrava-mcp depends on `engrava>=0.8,<0.9` (and the `engrava[vec]` extra),
+# alongside mcp, anyio, aiosqlite, pydantic and httpx, each with a declared
+# floor. Every job resolves them as dependencies rather than from a local
+# checkout, so CI installs them the way an installing user's resolver would
+# rather than from a path only this workspace has.
 #
-# HARDENING (follow-up — not implemented yet): add a job that resolves the
-# LATEST in-range engrava from PyPI side by side with the pinned resolution, so a
-# stability-guarantee violation in an engrava 0.7.x patch is caught early.
+# The lint, typecheck, dependency-audit and test jobs resolve every runtime
+# dependency to the newest version in its declared range; the dev tools follow
+# their own declarations. The test-floor job installs every direct runtime
+# dependency at its declared floor on the lowest supported Python, so a change
+# that relies on something newer than a declared floor fails there.
 # ---------------------------------------------------------------------------
 
 jobs:
@@ -182,5 +185,105 @@ jobs:
           cache: "pip"
       - name: Install dependencies
         run: pip install -e ".[dev]"
+      - name: Run tests
+        run: pytest --cov --cov-fail-under=90 -q
+
+  test-floor:
+    name: Test at the declared dependency floors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      # The floors are read from pyproject.toml at job time, so moving a floor
+      # there moves this job with it. tomllib is in the standard library: nothing
+      # is installed yet, so no third-party import is possible here. A
+      # requirement the reader does not fully understand fails the step instead
+      # of being skipped, because a skipped one would be tested at its newest.
+      - name: Write the floor constraints
+        run: |
+          python -I - "${RUNNER_TEMP}/floor-constraints.txt" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          def fail(message):
+              print("::error::" + message)
+              sys.exit(1)
+
+          requirements = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"].get("dependencies", [])
+          if not requirements:
+              fail("pyproject.toml declares no runtime dependencies, so there are no floors to test")
+          floors = {}
+          for requirement in requirements:
+              if ";" in requirement or "@" in requirement:
+                  fail("unsupported marker or URL form in requirement '" + requirement + "'")
+              match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)", requirement.strip())
+              if match is None:
+                  fail("cannot read requirement '" + requirement + "'")
+              name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+              lowers = []
+              for spec in (part.strip() for part in match.group(2).split(",") if part.strip()):
+                  if spec.startswith(">="):
+                      lowers.append(spec[2:].strip())
+                  elif not spec.startswith("<") or spec.startswith("<="):
+                      fail("unsupported specifier '" + spec + "' in requirement '" + requirement + "'")
+              if len(lowers) != 1:
+                  fail("requirement '" + requirement + "' needs exactly one >= floor, found " + str(len(lowers)))
+              if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", lowers[0]) is None:
+                  fail("floor '" + lowers[0] + "' in requirement '" + requirement + "' is not a plain release version")
+              parts = [int(part) for part in lowers[0].split(".")]
+              key = list(parts)
+              while key and key[-1] == 0:
+                  key.pop()
+              floor = ".".join(str(part) for part in parts + [0] * (3 - len(parts)))
+              if name in floors and floors[name][0] != key:
+                  fail("requirements '" + floors[name][2] + "' and '" + requirement + "' declare different floors for " + name)
+              floors.setdefault(name, (key, floor, requirement))
+          lines = [name + "==" + floor for name, (_, floor, _) in floors.items()]
+          pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
+          PY
+          cat "${RUNNER_TEMP}/floor-constraints.txt"
+      # Only the runtime dependencies are constrained. The dev tools resolve
+      # under their own declarations, as in the other jobs, because they are not
+      # what an installing user resolves.
+      - name: Install dependencies at their floors
+        run: pip install -c "${RUNNER_TEMP}/floor-constraints.txt" -e ".[dev]"
+      # What makes this job mean what it says: an installer that ignored a
+      # constraint, or a name that did not match, fails here rather than
+      # quietly testing the newest. An empty file fails too, since it would
+      # constrain nothing and pass.
+      - name: Check the floors arrived
+        run: |
+          python -I - "${RUNNER_TEMP}/floor-constraints.txt" <<'PY'
+          import importlib.metadata
+          import pathlib
+          import re
+          import sys
+
+          from packaging.version import Version
+
+          lines = [line.strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+          if not lines:
+              print("::error::the floor constraints file is empty, so nothing would be tested at a floor")
+              sys.exit(1)
+          failed = False
+          for line in lines:
+              name, _, floor = line.partition("==")
+              canonical = re.sub(r"[-_.]+", "-", name).lower()
+              try:
+                  installed = importlib.metadata.version(canonical)
+              except importlib.metadata.PackageNotFoundError:
+                  print("::error::" + name + " has floor " + floor + " but is not installed")
+                  failed = True
+                  continue
+              if Version(installed) != Version(floor):
+                  print("::error::" + name + " has floor " + floor + " but " + installed + " is installed")
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
       - name: Run tests
         run: pytest --cov --cov-fail-under=90 -q

@@ -164,24 +164,24 @@ _WRITE_IDEMPOTENT = ToolAnnotations(
 
 
 #: Annotation for a destructive but idempotent write (deleting a thought or
-#: edge).  It is marked idempotent because deleting an already-absent
-#: identifier is a no-op that returns ``deleted=False`` and leaves the same
-#: end state — the record is gone either way — so a client may safely retry a
-#: delete that appeared to fail.
+#: edge, ``invalidate_edge``).  It is marked idempotent because deleting an
+#: already-absent identifier is a no-op that returns ``deleted=False`` and
+#: leaves the same end state (the record is gone either way), and because
+#: invalidating an edge again with the same instant changes no column, bumps no
+#: revision and appends no journal entry.  A client may safely retry either.
 _WRITE_DESTRUCTIVE = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True
 )
 
 
-#: Annotation for a destructive write that is not idempotent: closing a validity
-#: window (``invalidate_thought``, ``invalidate_edge``).  It is destructive because
-#: it overwrites a bound this server cannot restore: an earlier ``valid_until`` can
+#: Annotation for a destructive write that is not idempotent: closing a thought's
+#: validity window (``invalidate_thought``).  It is destructive because it
+#: overwrites a bound this server cannot restore: an earlier ``valid_until`` can
 #: be set back by calling again with it, but a window that was open (no
 #: ``valid_until``) cannot be reopened through this server.  It is not idempotent
-#: because a repeat of ``invalidate_thought`` is observable even though the stored
-#: bound converges: it refreshes the thought's ``updated_at`` and revision. A repeat of
-#: ``invalidate_edge`` changes no column and only appends a journal entry when
-#: journaling is on. A client should not retry either one blindly.
+#: because a repeat is observable even though the stored bound converges: it
+#: refreshes the thought's ``updated_at`` and revision on every call.  A client
+#: should not retry it blindly.
 _WRITE_DESTRUCTIVE_REPEATED = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=False
 )
@@ -271,7 +271,12 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "For an exhaustive, unranked, paginated listing by "
             "those same fields, use list_memory instead. Recency takes part in "
             "the ranking only when you pass recency_now: an ISO-8601 timestamp "
-            "giving the moment to measure age against (transaction time)."
+            "giving the moment to measure age against (transaction time). "
+            "With recency_now, search also judges expiry at that instant: a "
+            "thought whose expiry falls after it is not excluded by expiry "
+            "(the other filters, such as archived exclusion and the window, "
+            "still apply), and one whose expiry falls before it is hidden. "
+            "Without recency_now, expiry is judged on the server's clock."
         ),
         annotations=_READ_ONLY,
     )
@@ -590,8 +595,10 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "and visibility are returned as they are, and the metadata and "
             "visibility you send are ignored too. The same content in two "
             "scopes is two thoughts. An expired "
-            "thought is hidden from search_memory and, by default, from "
-            "list_memory (include_expired). It is still returned by "
+            "thought is hidden from search_memory, which judges expiry at "
+            "its recency_now when one is given and otherwise on the server's "
+            "clock, and, by default, from list_memory, which judges it on the "
+            "server's clock (include_expired shows it). It is still returned by "
             "get_thought and by query_memory FIND. It stays stored until "
             "delete_thought removes it, or until the cleanup pass of the "
             "memory engine acts on it. That pass runs when the host that "
@@ -862,7 +869,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "that was open (no valid_until) cannot be reopened through this "
             "server. Returns the edge's identifier, valid_from and valid_until."
         ),
-        annotations=_WRITE_DESTRUCTIVE_REPEATED,
+        annotations=_WRITE_DESTRUCTIVE,
     )
     async def invalidate_edge(edge_id: str, valid_until: str) -> dict[str, Any]:
         async with _tool_errors(entity="edge"):

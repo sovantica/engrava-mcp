@@ -148,10 +148,11 @@ class TestServerEndToEnd:
         assert idempotent_by_name["delete_thought"] is True
         assert idempotent_by_name["delete_edge"] is True
         #   - invalidate_thought converges on the same bound, but a repeat refreshes
-        #     updated_at and the revision -> NOT idempotent; invalidate_edge changes
-        #     no column on a repeat and only journals it, but carries the same hint
+        #     updated_at and the revision -> NOT idempotent; an identical
+        #     invalidate_edge changes nothing and appends no journal entry
+        #     -> idempotent
         assert idempotent_by_name["invalidate_thought"] is False
-        assert idempotent_by_name["invalidate_edge"] is False
+        assert idempotent_by_name["invalidate_edge"] is True
         #   - store_action creates a fresh record each call, or is refused for a taken
         #     action_id -> NOT idempotent; an identical repeat of update_action is
         #     answered by engrava before it writes anything -> idempotent

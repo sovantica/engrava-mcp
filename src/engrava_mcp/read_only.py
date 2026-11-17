@@ -163,7 +163,7 @@ class ReadOnlyMcpStore(Protocol):
             include_reflections: Whether consolidated reflection thoughts may
                 appear in the results.
             recency_now: Optional ISO-8601 instant driving transaction-time
-                recency.
+                recency; it also sets the instant at which expiry is judged.
             include_archived: When ``True``, re-admit archived thoughts.
             thought_type: Rank only thoughts of this type.
             lifecycle_status: Rank only thoughts in this state.

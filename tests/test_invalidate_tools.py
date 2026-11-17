@@ -3,7 +3,8 @@
 What these tests pin, over the wire unless a test says otherwise:
 
 * ``query_memory`` runs ``FIND`` with the temporal predicates, and says so;
-* both tools carry the destructive, not-idempotent annotation, require ``valid_until``,
+* both tools carry the destructive annotation (``invalidate_edge`` idempotent,
+  ``invalidate_thought`` not), require ``valid_until``,
   and exist only in read-write mode;
 * the timestamp check accepts and refuses exactly what engrava's own records do, on
   both sides of the range limits, before any store call, and engrava receives the
@@ -54,7 +55,11 @@ from engrava_mcp import build_server
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
 from engrava_mcp.errors import EntityKind, _holds, _stale_data_message, _tool_errors
 from engrava_mcp.provider import StoreProvider
-from engrava_mcp.registration import _WRITE_DESTRUCTIVE_REPEATED, register_tools
+from engrava_mcp.registration import (
+    _WRITE_DESTRUCTIVE,
+    _WRITE_DESTRUCTIVE_REPEATED,
+    register_tools,
+)
 from engrava_mcp.server import READ_ONLY_ENV_VAR, SERVER_NAME
 from engrava_mcp.tools.timestamps import (
     MALFORMED_VALID_UNTIL_MESSAGE,
@@ -308,18 +313,25 @@ class TestTheTools:
         async with connect_client(build_server()) as client:
             return {tool.name: tool for tool in (await client.list_tools()).tools}
 
-    @pytest.mark.parametrize("name", ["invalidate_thought", "invalidate_edge"])
-    async def test_the_annotation_is_destructive_and_not_idempotent(self, name: str) -> None:
+    @pytest.mark.parametrize(
+        ("name", "idempotent"), [("invalidate_thought", False), ("invalidate_edge", True)]
+    )
+    async def test_the_annotation_is_destructive_and_idempotent_only_for_the_edge(
+        self, name: str, idempotent: bool
+    ) -> None:
         tool = (await self._tools())[name]
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is False
         assert tool.annotations.destructive_hint is True
-        assert tool.annotations.idempotent_hint is False
+        assert tool.annotations.idempotent_hint is idempotent
 
-    def test_the_annotation_constant_is_that_one(self) -> None:
+    def test_the_annotation_constants_are_those(self) -> None:
         assert _WRITE_DESTRUCTIVE_REPEATED.read_only_hint is False
         assert _WRITE_DESTRUCTIVE_REPEATED.destructive_hint is True
         assert _WRITE_DESTRUCTIVE_REPEATED.idempotent_hint is False
+        assert _WRITE_DESTRUCTIVE.read_only_hint is False
+        assert _WRITE_DESTRUCTIVE.destructive_hint is True
+        assert _WRITE_DESTRUCTIVE.idempotent_hint is True
 
     @pytest.mark.parametrize(
         ("name", "identifier"),
@@ -1190,46 +1202,87 @@ class TestAnEdgeRepeatOnAJournalDisabledStore:
 
 
 class TestARepeatOnAJournalEnabledStore:
-    """A repeat of either tool appends a journal entry, which is why neither is idempotent."""
+    """A repeated ``invalidate_thought`` appends an entry; a same-value ``invalidate_edge`` not."""
 
-    async def test_both_tools_append_an_entry_each_time(
+    async def _linked(self, client: Client, tmp_path: Path) -> tuple[Path, str, str]:
+        made = await client.call_tool("store_thought", {"essence": "a", "content": "a"})
+        other = await client.call_tool("store_thought", {"essence": "b", "content": "b"})
+        assert made.structured_content is not None
+        assert other.structured_content is not None
+        thought_id = made.structured_content["thought"]["thought_id"]
+        linked = await client.call_tool(
+            "link_thoughts",
+            {
+                "from_thought_id": thought_id,
+                "to_thought_id": other.structured_content["thought"]["thought_id"],
+                "edge_type": "ASSOCIATED",
+            },
+        )
+        assert linked.structured_content is not None
+        return tmp_path / "journal.db", thought_id, linked.structured_content["edge"]["edge_id"]
+
+    @staticmethod
+    def _entries(database: Path) -> int:
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            row = connection.execute("SELECT COUNT(*) FROM journal_entry").fetchone()
+        return int(row[0])
+
+    @staticmethod
+    def _edge_row(database: Path, edge_id: str) -> tuple[Any, ...]:
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            row = connection.execute("SELECT * FROM edge WHERE edge_id = ?", (edge_id,)).fetchone()
+        assert row is not None
+        return tuple(row)
+
+    async def test_a_repeated_thought_invalidation_appends_an_entry_each_time(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        database = tmp_path / "journal.db"
-        _use_file_database(monkeypatch, database, journal=True)
+        _use_file_database(monkeypatch, tmp_path / "journal.db", journal=True)
         async with connect_client(build_server()) as client:
-            made = await client.call_tool("store_thought", {"essence": "a", "content": "a"})
-            other = await client.call_tool("store_thought", {"essence": "b", "content": "b"})
-            assert made.structured_content is not None
-            assert other.structured_content is not None
-            thought_id = made.structured_content["thought"]["thought_id"]
-            linked = await client.call_tool(
-                "link_thoughts",
-                {
-                    "from_thought_id": thought_id,
-                    "to_thought_id": other.structured_content["thought"]["thought_id"],
-                    "edge_type": "ASSOCIATED",
-                },
-            )
-            assert linked.structured_content is not None
-            edge_id = linked.structured_content["edge"]["edge_id"]
-
-            def _entries() -> int:
-                with contextlib.closing(sqlite3.connect(database)) as connection:
-                    row = connection.execute("SELECT COUNT(*) FROM journal_entry").fetchone()
-                return int(row[0])
-
-            counts = [_entries()]
-            for call in (
-                ("invalidate_thought", {"thought_id": thought_id}),
-                ("invalidate_thought", {"thought_id": thought_id}),
-                ("invalidate_edge", {"edge_id": edge_id}),
-                ("invalidate_edge", {"edge_id": edge_id}),
-            ):
-                result = await client.call_tool(call[0], {**call[1], "valid_until": "2026-06-01"})
+            database, thought_id, _ = await self._linked(client, tmp_path)
+            counts = [self._entries(database)]
+            for _ in range(2):
+                result = await client.call_tool(
+                    "invalidate_thought", {"thought_id": thought_id, "valid_until": "2026-06-01"}
+                )
                 assert not result.is_error, _text(result)
-                counts.append(_entries())
-        assert counts == [counts[0] + step for step in range(5)]
+                counts.append(self._entries(database))
+        assert counts == [counts[0] + step for step in range(3)]
+
+    async def test_a_repeated_edge_invalidation_with_the_same_value_changes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _use_file_database(monkeypatch, tmp_path / "journal.db", journal=True)
+        async with connect_client(build_server()) as client:
+            database, _, edge_id = await self._linked(client, tmp_path)
+            before = self._entries(database)
+            args = {"edge_id": edge_id, "valid_until": "2026-06-01"}
+            first = await client.call_tool("invalidate_edge", args)
+            assert not first.is_error, _text(first)
+            after_first = self._entries(database)
+            row = self._edge_row(database, edge_id)
+            second = await client.call_tool("invalidate_edge", args)
+            assert not second.is_error, _text(second)
+            after_second = self._entries(database)
+            assert self._edge_row(database, edge_id) == row
+        assert after_first == before + 1
+        assert after_second == after_first
+
+    async def test_a_repeated_edge_invalidation_with_another_value_appends_an_entry(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _use_file_database(monkeypatch, tmp_path / "journal.db", journal=True)
+        async with connect_client(build_server()) as client:
+            database, _, edge_id = await self._linked(client, tmp_path)
+            await client.call_tool(
+                "invalidate_edge", {"edge_id": edge_id, "valid_until": "2026-06-01"}
+            )
+            after_first = self._entries(database)
+            changed = await client.call_tool(
+                "invalidate_edge", {"edge_id": edge_id, "valid_until": "2026-07-01"}
+            )
+            assert not changed.is_error, _text(changed)
+        assert self._entries(database) == after_first + 1
 
 
 class TestStaleDataNamesTheRecord:

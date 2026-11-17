@@ -401,8 +401,10 @@ sending `null`, gives the store's configured default expiry, or no expiry when t
 store has none. With `deduplicate`, an existing thought with
 the same content may be returned unchanged, its expiry included: the new
 `expires_after_seconds` is then ignored, and `expires_at` shows the expiry the
-thought has. An expired thought is hidden from `search_memory` and, by default,
-from `list_memory` (`include_expired` shows it). It is still returned by
+thought has. An expired thought is hidden from `search_memory`, which judges expiry at
+its `recency_now` when one is given and otherwise on the server's clock, and, by
+default, from `list_memory`, which judges it on the server's clock
+(`include_expired` shows it). It is still returned by
 `get_thought` and by `query_memory` `FIND`. It stays stored until `delete_thought`
 removes it, or until Engrava's cleanup pass acts on it. That pass runs when the
 host that operates the server calls it, or automatically on writes when the store's
@@ -451,9 +453,9 @@ their edges. An earlier `valid_until` is overwritten, and calling again with the
 earlier value sets it back, but a window that was open (no `valid_until`) cannot be
 reopened through this server. Calling `invalidate_thought` again with the same value is not a no-op: the
 thought's `updated_at` and revision change, and a journal-enabled store appends an
-entry. Calling `invalidate_edge` again with the same value changes no stored field;
-a journal-enabled store appends an entry. The tools carry the destructive hint and
-not the idempotent one. The response carries the record's identifier, `valid_from` and
+entry. Calling `invalidate_edge` again with the same value changes nothing and appends no
+journal entry, so it carries the destructive and idempotent hints;
+`invalidate_thought` carries the destructive hint and not the idempotent one. The response carries the record's identifier, `valid_from` and
 `valid_until`, in UTC. A `valid_until` earlier than the record's `valid_from` is
 refused. Neither tool is offered in read-only mode.
 
@@ -486,7 +488,10 @@ report embedding coverage: how many thoughts that should have an embedding have
 one, how many have none, and the recorded model and dimension. `search_memory`
 accepts an optional `recency_now` (ISO-8601 timestamp) giving the moment to
 measure age against (transaction time); recency takes part in the ranking only
-when you pass it.
+when you pass it. With `recency_now`, search also judges expiry at that instant: a
+thought whose expiry falls after it is not excluded by expiry (the other filters,
+such as archived exclusion and the window, still apply), and one whose expiry falls
+before it is hidden. Without `recency_now`, expiry is judged on the server's clock.
 
 ## Development
 

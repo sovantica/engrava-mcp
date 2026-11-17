@@ -535,7 +535,7 @@ async def test_the_sqlite_vec_fallback_line_names_no_path_unless_debug_is_on(
     assert answered, "the search must still answer, from NumPy"
 
 
-async def test_with_debug_on_the_fallback_line_shows_the_path(
+async def test_with_debug_on_the_fallback_line_is_logged_and_still_names_no_path(
     monkeypatch: pytest.MonkeyPatch, database_directory: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv(DEBUG_ENV_VAR, "1")
@@ -543,9 +543,10 @@ async def test_with_debug_on_the_fallback_line_shows_the_path(
         monkeypatch, database_directory, caplog
     )
 
+    everything = written + "\n".join(messages)
     assert FALLBACK_LINE in written
-    assert str(database_directory / "memory.db") in written
-    assert any(str(database_directory / "memory.db") in message for message in messages)
+    assert FALLBACK_LINE in "\n".join(messages)
+    assert str(database_directory) not in everything, "engrava no longer writes the path"
     assert answered
 
 

@@ -1,9 +1,8 @@
 """Keeps the database and configuration paths out of this process's log output.
 
 The startup summary withholds both paths unless the debug switch is set (see
-:mod:`engrava_mcp.config`), because a path can carry a secret.  engrava itself
-logs the database path in some records (for instance, the line it writes when a
-read-only open falls back from a sqlite-vec index to NumPy), and this server
+:mod:`engrava_mcp.config`), because a path can carry a secret.  engrava or the
+libraries under it may log the database path in some records, and this server
 runs at ``INFO``, so :class:`PathRedactor` closes that gap: it replaces each path
 it was told with a fixed placeholder.
 

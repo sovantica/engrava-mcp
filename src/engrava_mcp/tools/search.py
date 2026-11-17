@@ -248,7 +248,11 @@ async def search_memory_impl(
             recency signal takes no part in ranking and ``recency`` does
             not appear in ``backends_used``.  Supplying it is necessary
             rather than sufficient — a store whose configuration gives
-            the recency signal no weight still ranks without it.
+            the recency signal no weight still ranks without it.  It also
+            sets the instant at which search judges expiry: a thought
+            expiring after it is not excluded by expiry, one expiring
+            before it is hidden.  Without it, expiry is judged on the
+            host clock.
         include_archived: When true, archived thoughts are admitted into the
             ranked window alongside the others.  Not a filter: it never
             appears in the ``filtered`` block.

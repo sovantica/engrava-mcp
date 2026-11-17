@@ -25,6 +25,7 @@ from engrava import (
     Priority,
     SqliteEngravaCore,
     ThoughtType,
+    open_store,
 )
 from mcp.server.mcpserver import MCPServer
 from mcp.types import TextContent
@@ -43,6 +44,15 @@ if TYPE_CHECKING:
 
 #: The longest expiry the schema accepts: 100 years of 365.25 days.
 LONGEST = 3_155_760_000
+
+#: The sentence the ``search_memory`` description and the README share about the instant
+#: at which search judges expiry.
+_SEARCH_SENTENCE = (
+    "With `recency_now`, search also judges expiry at that instant: a thought whose expiry "
+    "falls after it is not excluded by expiry (the other filters, such as archived exclusion "
+    "and the window, still apply), and one whose expiry falls before it is hidden. Without "
+    "`recency_now`, expiry is judged on the server's clock."
+)
 
 #: Words the surface may not use about an expiry.
 RESERVED_WORD = "retention"
@@ -248,8 +258,12 @@ class TestTheDescription:
 
     async def test_the_four_facts(self, serving: Path) -> None:
         description, _ = await self._description(serving)
-        assert "hidden from search_memory and, by default, from list_memory" in description
-        assert "include_expired" in description
+        assert (
+            "hidden from search_memory, which judges expiry at its recency_now when one is "
+            "given and otherwise on the server's clock, and, by default, from list_memory, "
+            "which judges it on the server's clock (include_expired shows it)"
+        ) in description
+        assert "hidden from search_memory and, by default, from list_memory" not in description
         assert "still returned by get_thought and by query_memory FIND" in description
         assert "delete_thought removes it" in description
         assert "cleanup pass of the memory engine" in description
@@ -424,7 +438,12 @@ class TestTheReadme:
             "`expires_after_seconds`, a whole number from 1\nto 3155760000",
             "`expires_at`, the stored expiry",
             "its expiry included",
-            "hidden from `search_memory` and, by default,\nfrom `list_memory`",
+            (
+                "hidden from `search_memory`, which judges expiry at\nits `recency_now` when one "
+                "is given and otherwise on the server's clock, and, by\ndefault, from "
+                "`list_memory`, which judges it on the server's clock\n(`include_expired` "
+                "shows it)"
+            ),
             "still returned by\n`get_thought` and by `query_memory` `FIND`",
             "`ttl.check_every_n_operations`",
             "`archive`, the default, keeps it with\n`lifecycle_status` `ARCHIVED`",
@@ -433,6 +452,108 @@ class TestTheReadme:
         ):
             assert fact in readme, fact
         assert RESERVED_WORD not in readme.lower()
+        assert "hidden from `search_memory` and, by default," not in readme
+
+    def test_the_search_memory_paragraph_names_the_expiry_instant(self) -> None:
+        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+        assert " ".join(readme.split()).count(_SEARCH_SENTENCE) == 1
+
+
+class TestTheSearchDescription:
+    """``search_memory`` says at which instant it judges expiry."""
+
+    @pytest.mark.parametrize("read_only", [False, True])
+    async def test_the_sentence_is_listed_in_both_modes(
+        self, serving: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+    ) -> None:
+        if read_only:
+            await _seed(serving, _NEVER)
+            monkeypatch.setenv(READ_ONLY_ENV_VAR, "true")
+        async with connect_client(build_server()) as client:
+            tool = next(t for t in (await client.list_tools()).tools if t.name == "search_memory")
+        description = tool.description or ""
+        assert _SEARCH_SENTENCE.replace("`", "") in description
+        assert "Recency takes part in the ranking only when you pass recency_now" in description
+
+
+#: Text every seeded thought shares, so one query matches them all.
+_SHARED_WORD = "zebra"
+
+#: Identifier, expiry and lifecycle state of the seeded thoughts, in seeding order.
+_PAST = ("past", "2020-06-01T00:00:00+00:00", LifecycleStatus.ACTIVE)
+_FUTURE = ("future", "2099-01-01T00:00:00+00:00", LifecycleStatus.ACTIVE)
+_NEVER = ("never", None, LifecycleStatus.ACTIVE)
+_ARCHIVED = ("archived", "2099-01-01T00:00:00+00:00", LifecycleStatus.ARCHIVED)
+
+#: A "now" before the past thought expires, and one after the future thought does.
+_BEFORE_PAST = "2020-01-01T00:00:00+00:00"
+_AFTER_FUTURE = "2100-01-01T00:00:00+00:00"
+
+
+async def _seed(database: Path, *rows: tuple[str, str | None, LifecycleStatus]) -> None:
+    """Add thoughts that differ only in id, expiry and lifecycle state, through engrava."""
+    async with open_store(database) as store:
+        for thought_id, expires_at, status in rows:
+            record = _core_thought(thought_id, expires_at=expires_at).model_copy(
+                update={"lifecycle_status": status, "content": f"{_SHARED_WORD} {thought_id}"}
+            )
+            await store.create_thought(record)
+
+
+async def _search_ids(client: Client, **arguments: Any) -> set[str]:  # noqa: ANN401 -- JSON arguments
+    result = await client.call_tool("search_memory", {"query_text": _SHARED_WORD, **arguments})
+    assert not result.is_error, _text(result)
+    assert result.structured_content is not None
+    return {hit["thought_id"] for hit in result.structured_content["results"]}
+
+
+async def _listed_ids(client: Client) -> set[str]:
+    result = await client.call_tool("list_memory", {})
+    assert not result.is_error, _text(result)
+    assert result.structured_content is not None
+    return {thought["thought_id"] for thought in result.structured_content["thoughts"]}
+
+
+class TestSearchJudgesExpiryAtRecencyNow:
+    """With ``recency_now`` search judges expiry at that instant; list_memory never does.
+
+    This is the pairing with engrava 0.8's search: it holds against that engrava and
+    not against the engrava the pairing replaced, which judged expiry on the host clock.
+    """
+
+    @pytest.fixture(params=["read-write", "read-only"])
+    def mode(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+        if request.param == "read-only":
+            monkeypatch.setenv(READ_ONLY_ENV_VAR, "true")
+        return str(request.param)
+
+    async def test_the_instant_decides_what_expiry_hides(self, serving: Path, mode: str) -> None:
+        await _seed(serving, _PAST, _FUTURE, _NEVER)
+        async with connect_client(build_server()) as client:
+            assert await _search_ids(client) == {"future", "never"}
+            assert await _search_ids(client, recency_now=_BEFORE_PAST) == {
+                "past",
+                "future",
+                "never",
+            }
+            assert await _search_ids(client, recency_now=_AFTER_FUTURE) == {"never"}
+            assert await _listed_ids(client) == {"future", "never"}
+
+        await _seed(serving, _ARCHIVED)
+        async with connect_client(build_server()) as client:
+            for arguments in (
+                {},
+                {"recency_now": _BEFORE_PAST},
+                {"recency_now": _AFTER_FUTURE},
+            ):
+                assert "archived" not in await _search_ids(client, **arguments)
+            assert "archived" in await _search_ids(
+                client, include_archived=True, recency_now=_BEFORE_PAST
+            )
+            assert "archived" not in await _search_ids(
+                client, include_archived=True, recency_now=_AFTER_FUTURE
+            )
+            assert await _listed_ids(client) == {"future", "never", "archived"}
 
 
 class TestAStoreWithADefaultExpiry:

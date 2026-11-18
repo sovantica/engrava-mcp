@@ -17,14 +17,18 @@ API. It is the one way to run Engrava as a memory server; the `engrava` library
 itself ships no MCP code.
 
 ```bash
-uv tool install engrava-mcp   # recommended for daily use: a persistent install
-engrava-mcp                   # spawned by your MCP client over stdio
+uv tool install --compile-bytecode engrava-mcp   # recommended for daily use: a persistent install
+engrava-mcp                                      # spawned by your MCP client over stdio
 ```
 
 `uvx engrava-mcp` runs it without an install step, and `pip install engrava-mcp`
 works too. `uvx` keeps its environment in a cache. When that cache is cold, the
 first start waits for the download; see [Optional providers](#optional-providers)
 for the `[local]` extra, where the download is largest.
+
+For the recommended install, `--compile-bytecode` compiles the Python files at
+install time: the install takes a little longer and the first start has less to
+compile.
 
 Installing `engrava-mcp` pulls in `engrava` transitively, so you also get the
 `import engrava` library in the same environment.
@@ -71,7 +75,7 @@ what is otherwise unsatisfied, and the already-installed `engrava` still satisfi
 `--upgrade-strategy eager` takes the newest `engrava` inside the range instead, and also
 refreshes `engrava-mcp` itself and its other dependencies within their own ranges.
 
-After `uv tool install engrava-mcp`, a bare `uvx engrava-mcp` — refreshed or not — keeps running
+After the recommended install above, a bare `uvx engrava-mcp` — refreshed or not — keeps running
 that tool install's own environment rather than resolving again; `uv tool upgrade engrava-mcp`
 is the command for that route. For plain `uvx` with no prior `uv tool install`, `uvx --refresh
 engrava-mcp` is only needed once, while its cached environment is stale; a later plain run
@@ -215,7 +219,7 @@ A `${VAR}` value in the `engrava.yaml`, such as `${OPENAI_API_KEY}`, is read fro
 server's own environment, so add that variable to the same `env` block, unless the
 client is known to pass its own environment through.
 
-This assumes `uv tool install engrava-mcp`. If your client cannot find the
+This assumes the recommended install above. If your client cannot find the
 command, give its absolute path; `uv tool dir --bin` prints the directory.
 Without an install, use `"command": "uvx", "args": ["engrava-mcp"]`.
 

@@ -80,10 +80,26 @@ _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _HEADING_DATE_RE = re.compile(r"^(## \[.*\]\(.*\)) \((\d{4}-\d{2}-\d{2})\)", re.MULTILINE)
 _SECTION_START_RE = re.compile(r"^## \[", re.MULTILINE)
 
-_NODE_PROGRAM = """
-import { readFileSync } from "node:fs";
-import { generateNotes } from "@semantic-release/release-notes-generator";
-const input = JSON.parse(readFileSync(0, "utf8"));
+#: The Node function that reads the program's input: all of stdin, up to its end. It waits for
+#: a writer that has not finished. A synchronous read of file descriptor 0 does not: it fails
+#: with EAGAIN when the pipe is non-blocking and momentarily empty, which a long input makes
+#: likely. Chunks are joined as bytes and decoded once, so a character that is split between
+#: two chunks stays whole. It is a constant of its own so that a test can run it alone.
+NODE_READ_STDIN = """
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+"""
+
+_NODE_PROGRAM = (
+    'import { generateNotes } from "@semantic-release/release-notes-generator";\n'
+    + NODE_READ_STDIN
+    + """
+const input = JSON.parse(await readStdin());
 const logger = { log() {}, error: console.error, warn: console.error };
 const notes = await generateNotes(
   { preset: "conventionalcommits", presetConfig: { types: input.types } },
@@ -101,6 +117,7 @@ const notes = await generateNotes(
 );
 process.stdout.write(notes);
 """
+)
 
 
 _NO_ENTRY = "no entry: no feat, fix or perf commit and no breaking change"

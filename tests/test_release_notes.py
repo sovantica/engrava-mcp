@@ -15,7 +15,9 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
@@ -57,6 +59,13 @@ NODE_DIR = _find_node_dir()
 needs_node = pytest.mark.skipif(
     NODE_DIR is None or shutil.which("node") is None,
     reason="the pinned notes generator is not installed (see ENGRAVA_MCP_NOTES_NODE_DIR)",
+)
+needs_node_binary = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+# Python added os.set_blocking for pipes on Windows in 3.12; the reader test needs it to make
+# the pipe non-blocking, so on Windows with 3.11 it is skipped rather than failing in its setup.
+needs_pipe_blocking_mode = pytest.mark.skipif(
+    not hasattr(os, "set_blocking"),
+    reason="os.set_blocking is not available here (pipes on Windows need Python 3.12)",
 )
 real_generator = pytest.mark.integration
 
@@ -979,6 +988,88 @@ def _real_args(repo: Path, *extra: str) -> list[str]:
     ]  # fmt: skip
 
 
+#: Run after the stdin reader, in the same program. ``setImmediate`` runs once the event loop
+#: has made its first pass over pending I/O, so by then the reader has asked for its input and
+#: is waiting for more; the line is the program saying so. A reader that fails, or that returns
+#: before the end of its input, does not produce this line first.
+WAITING = b"waiting\n"
+READER_HARNESS = """
+const pending = readStdin();
+setImmediate(() => process.stdout.write("waiting\\n"));
+process.stdout.write(await pending);
+"""
+#: Seconds a Node run of these tests may take. A run that is still going is killed and reaped.
+NODE_DEADLINE = 30.0
+
+
+@dataclass(frozen=True)
+class ReaderRun:
+    """What a Node process running the stdin reader did while its input arrived in two parts."""
+
+    signal: bytes
+    output: bytes
+    errors: bytes
+    returncode: int
+
+
+def feed_reader_in_two_parts(reader: str, data: bytes, cut: int) -> ReaderRun:
+    """Run ``reader`` in Node on a non-blocking pipe that carries ``data`` in two parts.
+
+    The first ``cut`` bytes are in the pipe before the process starts. The pipe stays open
+    until the process has said it is waiting; only then is the remainder written and the pipe
+    closed. The process is killed after NODE_DEADLINE seconds, so a reader that never
+    returns fails the test instead of hanging it.
+    """
+    read_end, write_end = os.pipe()
+    os.set_blocking(read_end, False)
+    with os.fdopen(write_end, "wb") as writer:
+        writer.write(data[:cut])
+        writer.flush()
+        process = subprocess.Popen(  # noqa: S603
+            ["node", "--input-type=module", "-e", reader + READER_HARNESS],  # noqa: S607
+            stdin=read_end,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        os.close(read_end)
+        assert process.stdout is not None
+        assert process.stderr is not None
+        watchdog = threading.Timer(NODE_DEADLINE, process.kill)
+        watchdog.start()
+        try:
+            signal = process.stdout.readline()
+            if signal == WAITING:
+                writer.write(data[cut:])
+            writer.close()
+            output = process.stdout.read()
+            errors = process.stderr.read()
+            returncode = process.wait()
+        finally:
+            watchdog.cancel()
+            process.kill()
+            process.wait()
+            process.stdout.close()
+            process.stderr.close()
+    return ReaderRun(signal=signal, output=output, errors=errors, returncode=returncode)
+
+
+@real_generator
+@needs_node_binary
+@needs_pipe_blocking_mode
+def test_the_stdin_reader_waits_for_a_writer_that_has_not_finished() -> None:
+    # 128,000 bytes of strictly increasing numbers, so a lost, repeated or reordered piece shows
+    # in the comparison; each number is followed by a three-byte character
+    text = "".join(f"{number:05d}\u20ac" for number in range(16_000))
+    data = text.encode("utf-8")
+    # the first part is 806 bytes: it stops one byte into the 101st three-byte character
+    cut = 8 * 100 + 6
+    assert data[cut - 1 : cut] == "\u20ac".encode()[:1]
+    run = feed_reader_in_two_parts(rn.NODE_READ_STDIN, data, cut)
+    assert run.signal == WAITING, run.errors.decode()
+    assert (run.errors, run.returncode) == (b"", 0)
+    assert run.output == data
+
+
 COMMITS = [
     ("feat(tools): add the thing", "feat"),
     ("fix(server): stop the crash", "fix"),
@@ -1052,6 +1143,94 @@ def test_a_breaking_change_shows_under_breaking_changes_whatever_its_type(tmp_pa
     groups = {group for group, _ in rn.entries(notes)}
     assert "### \u26a0 BREAKING CHANGES" in groups
     assert "* the old argument is gone." in notes
+
+
+def watch_node_stdin(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the size of the input of every Node run the script makes, and bound the run.
+
+    Returns the list the sizes are appended to, one entry per run, each the UTF-8 byte length of
+    the text handed to the process on stdin. The run itself is real and gives back the same
+    ``CompletedProcess`` as ``subprocess.run`` does, but a timer kills the process once
+    NODE_DEADLINE seconds have passed, however far the transfer has got, and the call then raises
+    ``TimeoutExpired``. ``subprocess.run``'s own timeout cannot do that on Windows, where the
+    input is written in full before the timeout is looked at.
+    """
+    real_run = subprocess.run
+    sizes: list[int] = []
+
+    # Other commands go to subprocess.run as they are. A Node run is carried out here instead,
+    # on the contract below: the wrapper feeds the input itself, pipes the output of the process
+    # and hands back its exit code without raising, and so stands in for subprocess.run only for
+    # a call that asks for exactly that.
+    def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
+        if args[0] != "node":
+            return real_run(args, **kwargs)
+        asked_for = {k: v for k, v in kwargs.items() if k not in {"cwd", "input"}}
+        assert asked_for == {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "check": False,
+        }
+        sizes.append(len(kwargs["input"].encode("utf-8")))
+        options = {k: v for k, v in kwargs.items() if k not in {"input", "capture_output", "check"}}
+        expired = threading.Event()
+        with subprocess.Popen(  # noqa: S603
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options
+        ) as process:
+
+            def give_up() -> None:
+                expired.set()
+                process.kill()
+
+            watchdog = threading.Timer(NODE_DEADLINE, give_up)
+            watchdog.start()
+            try:
+                output, errors = process.communicate(kwargs["input"])
+            except BaseException:
+                # an interrupt must not leave the process behind: Popen's own exit waits for it
+                # only briefly and then lets go
+                process.kill()
+                process.wait()
+                raise
+            finally:
+                watchdog.cancel()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(args, NODE_DEADLINE)
+        return subprocess.CompletedProcess(args, process.returncode, output, errors)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return sizes
+
+
+@real_generator
+@needs_node
+def test_every_commit_of_a_list_far_larger_than_a_pipe_buffer_reaches_the_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = new_repo(tmp_path)
+    commit(repo, "chore: start", {"CHANGELOG.md": CHANGELOG_HEAD + CHANGELOG_LEGACY})
+    git(repo, "tag", "v0.7.0")
+    # The padding is in the bodies, which the notes never show, so every commit keeps a visible
+    # type and a subject of its own: a commit lost anywhere in the list changes the entries.
+    padding = "\n".join(f"line {n:03d} of the body: " + "filler " * 8 for n in range(100))
+    expected = []
+    for number in range(40):
+        kind, group = ("feat", "### Added") if number % 2 == 0 else ("fix", "### Fixed")
+        subject = f"{kind}(tools): change number {number:03d}"
+        sha = commit(repo, f"{subject}\n\n{padding}")
+        link = f"([{sha[:7]}]({FIXTURE_URL}/commit/{sha}))"
+        expected.append((group, f"* **tools:** change number {number:03d} {link}"))
+    request = rn.NotesRequest(
+        repo_dir=repo, node_dir=_node_dir(), repository_url=FIXTURE_URL,
+        previous_tag="v0.7.0", tag="v0.8.0", version="0.8.0", rev="HEAD",
+    )  # fmt: skip
+    sizes = watch_node_stdin(monkeypatch)
+    notes = rn.generate_with_node(request)
+    # what Node was given, not what git holds: the one run read well above 64 KiB of input
+    assert len(sizes) == 1
+    assert sizes[0] > 4 * 64 * 1024, sizes
+    assert rn.entries(notes) == sorted(expected)
 
 
 def _require_history_tags() -> None:

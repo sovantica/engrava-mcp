@@ -222,7 +222,7 @@ jobs:
           ENGRAVA_MCP_NOTES_NODE_DIR: ${{ runner.temp }}/notes-node
         run: |
           pytest tests/test_release_notes.py -m integration -q --junitxml="${RUNNER_TEMP}/notes.xml"
-          python scripts/check_no_skips.py "${RUNNER_TEMP}/notes.xml" 6
+          python scripts/check_no_skips.py "${RUNNER_TEMP}/notes.xml" 8
 
   test-floor:
     name: Test at the declared dependency floors

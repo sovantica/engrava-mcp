@@ -150,14 +150,14 @@ import sys
 import anyio
 import engrava_mcp.server as server_module
 from engrava_mcp.config import ResolvedStore
-from engrava_mcp.config import resolve_store as _real_resolve_store
+from engrava_mcp.config import _resolve_route as _real_resolve_route
 
 def _record(text):
     with open(os.environ["WS_EVIDENCE"], "a") as handle:
         handle.write(text + "\\n")
 
 async def _resolve_store_with_recorded_close(**kwargs):
-    real = await _real_resolve_store(**kwargs)
+    real = await _real_resolve_route(**kwargs)
 
     async def _closer():
         mode = os.environ["WS_CLOSE_MODE"]
@@ -235,7 +235,7 @@ if os.environ.get("WS_ACK_SIGINT"):
 
 server_module.logger.setLevel(logging.INFO)
 server_module.logger.addHandler(_ReadOnlyRecordWatcher())
-server_module.resolve_store = _resolve_store_with_recorded_close
+server_module._resolve_route = _resolve_store_with_recorded_close
 os._exit = _recording_exit
 server_module.main()
 """
@@ -657,7 +657,7 @@ class TestLifespanRecordsTheStore:
         async def _resolve(**_kwargs: object) -> ResolvedStore:
             return ResolvedStore(store=real.store, _closer=_closer)
 
-        monkeypatch.setattr(server_module, "resolve_store", _resolve)
+        monkeypatch.setattr(server_module, "_resolve_route", _resolve)
         server = server_module.build_server(handle_sigint=True)
         lifespan = server.settings.lifespan
         assert lifespan is not None, "the built server must carry a lifespan"
@@ -689,7 +689,7 @@ class TestLifespanRecordsTheStore:
             # Stands in for the wait that the SIGINT close ends by exiting.
             waits.append("waiting")
 
-        monkeypatch.setattr(server_module, "resolve_store", _resolve)
+        monkeypatch.setattr(server_module, "_resolve_route", _resolve)
         monkeypatch.setattr(anyio, "sleep_forever", _recorded_sleep_forever)
         server = server_module.build_server(handle_sigint=True)
         lifespan = server.settings.lifespan

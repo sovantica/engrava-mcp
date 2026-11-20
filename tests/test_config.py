@@ -454,6 +454,8 @@ def _marked(
     route: _ActiveRoute | None,
     cause: BaseException,
     database_path: str | None = None,
+    *,
+    read_only: bool = False,
 ) -> _StartupResolutionError:
     """Build a ``_StartupResolutionError`` chained from ``cause``, as ``lifespan`` raises it.
 
@@ -461,12 +463,13 @@ def _marked(
         route: What ``_active_route()`` reported when ``resolve_store`` failed.
         cause: The underlying failure ``resolve_store`` actually raised.
         database_path: What ``_known_database_path(cause)`` would have reported.
+        read_only: Whether the server was read-only.
 
     Returns:
         The marker exception, with ``__cause__`` set to ``cause``.
 
     """
-    marker = _StartupResolutionError(route, database_path)
+    marker = _StartupResolutionError(route, database_path, read_only=read_only)
     marker.__cause__ = cause
     return marker
 
@@ -842,15 +845,19 @@ class TestAnyFailureIsSummarised:
         route = _ActiveRoute(CONFIG_ENV_VAR, secret_path)
         marker = _marked(route, cause, _known_database_path(cause))
 
+        # A class this module has no label for is never named by default, whatever it is
+        # called: the summary says only that its type is not recognised.
         default_summary = _describe_resolution_failure(marker)
         assert default_summary is not None
-        assert "_UnexpectedError" in default_summary
+        assert "_UnexpectedError" not in default_summary
+        assert "(error of an unrecognised type)" in default_summary
         assert "something went wrong" not in default_summary
         assert _SECRET_MARKER not in default_summary
 
         monkeypatch.setenv(DEBUG_ENV_VAR, "1")
         debug_summary = _describe_resolution_failure(marker)
         assert debug_summary is not None
+        assert "_UnexpectedError" in debug_summary
         assert "something went wrong" in debug_summary
         assert _SECRET_MARKER in debug_summary
 
@@ -927,6 +934,7 @@ class TestWriteContentionAtOpen:
         "sqlite-vec index rebuild",
     )
 
+    @pytest.mark.integration
     @pytest.mark.parametrize("step", _STEPS)
     async def test_config_route_names_the_step(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step: str
@@ -958,7 +966,10 @@ class TestWriteContentionAtOpen:
         # A reader's shared lock can block a migration's commit too, so the
         # summary must not say the other process is writing.
         assert "write lock" not in default_summary
-        assert "Nothing was lost" in default_summary
+        # Code the configuration names can raise this type too, so the remedy is
+        # conditional on the wait being on the selected database.
+        assert f"If it is the database selected by {CONFIG_ENV_VAR}" in default_summary
+        assert "nothing was lost" in default_summary
         assert "WriteContentionError" not in default_summary
         assert _SECRET_MARKER not in default_summary
 

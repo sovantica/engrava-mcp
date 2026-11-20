@@ -177,9 +177,10 @@ from engrava_mcp.config import (
     _active_route,
     _describe_resolution_failure,
     _known_database_path,
+    _resolve_route,
+    _startup_failure_marker,
     _StartupResolutionError,
     _warn_softly,
-    resolve_store,
 )
 from engrava_mcp.constants import (
     _CYCLE_ORDERING_NOTE,
@@ -715,13 +716,21 @@ def build_server(
     async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
         resolved: ResolvedStore | None = None
+        # Read here, once, and never again: this value selects the store that is opened and
+        # it is the route a failure is marked with, so the two cannot differ.  The code a
+        # configuration names runs inside the resolution and can change the environment,
+        # and the startup summary must describe the route that selected the store, not
+        # whatever the variables hold after the failure.
+        route = _active_route()
         # Command-line launch only (redact_log_paths): a log record factory installed
         # before the store is resolved, so a record engrava logs while opening (it
         # can name the database path) is redacted, whichever handler writes it.
         with redacting_log_records(redactor) if install_factory else contextlib.nullcontext():
             try:
                 try:
-                    resolved = await resolve_store(read_only=read_only, redactor=redactor)
+                    resolved = await _resolve_route(
+                        route=route, read_only=read_only, redactor=redactor
+                    )
                 except Exception as exc:
                     # Marked here, at the point of failure, by provenance rather
                     # than by exception class. main()'s own summary
@@ -734,7 +743,7 @@ def build_server(
                     # KeyboardInterrupt pass through unmarked. See
                     # _StartupResolutionError's own docstring.
                     raise _StartupResolutionError(
-                        _active_route(), _known_database_path(exc)
+                        route, _known_database_path(exc), read_only=read_only
                     ) from exc
                 if handle_sigint:
                     # The record the SIGINT handler reads.  A SIGINT that lands
@@ -854,19 +863,21 @@ def main() -> None:
 
     A misconfigured deployment -- neither configuration variable set, an
     invalid ``engrava.yaml``, a database file that cannot be opened, or any
-    other failure ``resolve_store`` raises -- fails inside ``lifespan``'s own
-    call to ``resolve_store``, which marks that failure (whatever its type)
+    other failure the store resolution raises -- fails inside ``lifespan``'s own
+    call to it, which marks that failure (whatever its type)
     as :class:`~engrava_mcp.config._StartupResolutionError` (see that
     class's docstring for why by provenance, not type), and reaches here
     wrapped in a ``BaseExceptionGroup``.
     :func:`~engrava_mcp.config._describe_resolution_failure` recognises
     exactly that marker and this function prints its one-line summary to
     stderr instead of the raw nested traceback, then exits with status 1.
+    A SIGINT is ignored from the moment the failure is recognised until that summary has
+    been written (see :func:`_run_server`), so an interrupt cannot cut it short.
     Only what is known to be safe is printed by default -- never a path, and
     never a value a traceback could carry; see that function's own docstring
     for what each recognised cause contributes. Set :data:`DEBUG_ENV_VAR` to
     also print the full reason, the path(s), and the traceback. An unmarked
-    failure (``resolve_store``'s own type raised anywhere other than that one
+    failure (the resolution's own type raised anywhere other than that one
     call), a bug elsewhere, or more than one concurrent failure, is re-raised
     unchanged, so an unanticipated failure still shows its full detail
     rather than being silently flattened into a misleading one-liner.
@@ -890,6 +901,10 @@ def main() -> None:
 def _run_server(redactor: PathRedactor) -> None:
     """Run the server for :func:`main`, printing a recognised startup failure as one line.
 
+    A SIGINT is ignored from the moment a startup failure is recognised until its summary
+    has been written, and the disposition it had is put back afterwards.  Any other failure
+    is re-raised at once, with the disposition untouched.
+
     Args:
         redactor: The redactor whose factory :func:`main` installed.
 
@@ -898,16 +913,28 @@ def _run_server(redactor: PathRedactor) -> None:
     try:
         build_server(handle_sigint=True, log_redactor=redactor).run()
     except BaseException as exc:
-        summary = _describe_resolution_failure(exc)
-        if summary is None:
+        if _startup_failure_marker(exc) is None:
             raise
-        # A logger's reach depends on the embedding application's own logging
-        # configuration (see resolve_store's own INFO records); a fatal
-        # startup diagnostic the user must see cannot depend on that, so it
-        # is printed directly rather than logged.
-        print(summary, file=sys.stderr)  # noqa: T201 -- see comment above
-        if _debug_enabled():
-            traceback.print_exception(exc, file=sys.stderr)
+        # From here until the summary is written, a SIGINT is ignored.  The process is
+        # already ending, and an interrupt in the middle of building the summary would cut
+        # it short: the handler main() installs ends the process at once with no summary,
+        # and Python's own default raises KeyboardInterrupt, whose traceback carries the
+        # text of the failure that the summary leaves out by default.  What the disposition
+        # was is put back whatever happens below, and main() then puts back what it found.
+        previous_disposition = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            summary = _describe_resolution_failure(exc)
+            if summary is None:
+                raise
+            # A logger's reach depends on the embedding application's own logging
+            # configuration (see resolve_store's own INFO records); a fatal
+            # startup diagnostic the user must see cannot depend on that, so it
+            # is printed directly rather than logged.
+            print(summary, file=sys.stderr)  # noqa: T201 -- see comment above
+            if _debug_enabled():
+                traceback.print_exception(exc, file=sys.stderr)
+        finally:
+            signal.signal(signal.SIGINT, previous_disposition)
         raise SystemExit(1) from exc
 
 

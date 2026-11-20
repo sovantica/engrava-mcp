@@ -30,11 +30,12 @@ import anyio
 import pytest
 
 import engrava_mcp.server as server_module
-from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR, ResolvedStore, resolve_store
+from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR, ResolvedStore, _resolve_route
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from engrava_mcp.config import _ActiveRoute
     from engrava_mcp.redaction import PathRedactor
 
 
@@ -99,11 +100,11 @@ async def _run_lifespan_cancelled_during_teardown(
     probe = TeardownProbe()
 
     async def _resolve_with_probe(
-        *, read_only: bool | None = None, redactor: PathRedactor | None = None
+        *, route: _ActiveRoute | None, read_only: bool, redactor: PathRedactor | None = None
     ) -> ResolvedStore:
-        return probe.wrap(await resolve_store(read_only=read_only, redactor=redactor))
+        return probe.wrap(await _resolve_route(route=route, read_only=read_only, redactor=redactor))
 
-    monkeypatch.setattr(server_module, "resolve_store", _resolve_with_probe)
+    monkeypatch.setattr(server_module, "_resolve_route", _resolve_with_probe)
 
     server = server_module.build_server()
     lifespan = server.settings.lifespan
@@ -141,11 +142,13 @@ class TestShieldedTeardown:
         probe = TeardownProbe()
 
         async def _resolve_with_probe(
-            *, read_only: bool | None = None, redactor: PathRedactor | None = None
+            *, route: _ActiveRoute | None, read_only: bool, redactor: PathRedactor | None = None
         ) -> ResolvedStore:
-            return probe.wrap(await resolve_store(read_only=read_only, redactor=redactor))
+            return probe.wrap(
+                await _resolve_route(route=route, read_only=read_only, redactor=redactor)
+            )
 
-        monkeypatch.setattr(server_module, "resolve_store", _resolve_with_probe)
+        monkeypatch.setattr(server_module, "_resolve_route", _resolve_with_probe)
         server = server_module.build_server()
         lifespan = server.settings.lifespan
         assert lifespan is not None

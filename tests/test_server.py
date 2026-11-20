@@ -764,7 +764,7 @@ class TestLifespanMarksResolutionFailure:
         async def _failing_resolve_store(**_kwargs: object) -> ResolvedStore:
             raise cause
 
-        monkeypatch.setattr(server_module, "resolve_store", _failing_resolve_store)
+        monkeypatch.setattr(server_module, "_resolve_route", _failing_resolve_store)
 
         built = build_server()
         lifespan = built.settings.lifespan
@@ -800,7 +800,7 @@ class TestLifespanMarksResolutionFailure:
         async def _fake_resolve_store(**_kwargs: object) -> ResolvedStore:
             return late_failure
 
-        monkeypatch.setattr(server_module, "resolve_store", _fake_resolve_store)
+        monkeypatch.setattr(server_module, "_resolve_route", _fake_resolve_store)
 
         built = build_server()
         lifespan = built.settings.lifespan
@@ -886,7 +886,7 @@ class TestLifespanMarksResolutionFailure:
         async def _failing_resolve_store(**_kwargs: object) -> ResolvedStore:
             raise cause
 
-        monkeypatch.setattr(server_module, "resolve_store", _failing_resolve_store)
+        monkeypatch.setattr(server_module, "_resolve_route", _failing_resolve_store)
 
         built = build_server()
         lifespan = built.settings.lifespan

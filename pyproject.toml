@@ -91,6 +91,9 @@ dev = [
     # Used directly by the published-constraints tests, to check the input schemas a client
     # reads with a JSON Schema validator; declare instead of relying on the SDK transitively.
     "jsonschema>=4.0",
+    # Used directly by the documentation tests (tests/docs), which read README.md, CONTRIBUTING.md
+    # and BRANCHING.md with a CommonMark parser (with tables) to find every example in them.
+    "markdown-it-py>=3.0.0",
     # Exact pin, not a floor: `[tool.ruff.lint] select = ["ALL"]` opts into
     # every rule a new ruff release adds, so a range lets CI and a developer
     # lint identical source with different rule sets and disagree. Moved
@@ -173,10 +176,10 @@ testpaths = ["tests"]
 # suite are pytest's own `parametrize`), which is the point: the three names are registered
 # so the first test that needs one does not invent a fourth, and strict checking turns a
 # typo into an error instead of a silently unselected test.
-addopts = "--strict-markers -m 'not external'"
-# `-m 'not external'` is what makes "never runs in the default selection" true rather than
-# aspirational: registering a marker does not deselect it. A CLI `-m` overrides this one, so
-# `pytest -m external` still runs them on purpose.
+addopts = "--strict-markers -m 'not external and not docs_release'"
+# `-m 'not external and not docs_release'` is what makes "never runs in the default selection"
+# true rather than aspirational: registering a marker does not deselect it. A CLI `-m` overrides
+# this one, so `pytest -m external` still runs them on purpose.
 # Set alongside the addopts flag, not instead of it. Measured 2026-09-01 in isolated venvs
 # on one unregistered marker: pytest 8.4.2 honours the flag and ignores this key, 9.0.3
 # does the reverse, 9.1.1 honours both. This project's floor is pytest>=8.0.0, so neither
@@ -186,4 +189,5 @@ markers = [
     "integration: touches real local resources (an on-disk database, a subprocess of this project's own CLI)",
     "external: touches the network, a third-party API or a package index; never in the default selection",
     "slow: over 5 seconds of wall clock; orthogonal to level",
+    "docs_release: needs the release tags and Node; runs in the release-notes job",
 ]

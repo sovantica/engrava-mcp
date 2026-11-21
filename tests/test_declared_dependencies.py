@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 #: (no ``importlib.metadata``, no ``packages_distributions``): the guard must
 #: keep working against a ``pyproject.toml`` change nothing has installed yet.
 MODULE_TO_DISTRIBUTION = {
+    "markdown_it": "markdown-it-py",
     "yaml": "PyYAML",
 }
 

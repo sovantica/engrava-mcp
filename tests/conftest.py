@@ -19,6 +19,8 @@ from engrava import (
     ThoughtType,
 )
 
+from tests.docs.recording import pytest_runtest_teardown  # noqa: F401 - the report hook
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 

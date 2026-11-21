@@ -87,7 +87,7 @@ pytest --cov --cov-fail-under=90
    pytest --cov --cov-fail-under=90
    ```
 3. **Write clear commit messages** — Conventional Commits 1.0.0, imperative mood
-   ("Add read-only gating", not "Added read-only gating").
+   (`Add read-only gating`, not `Added read-only gating`).
 4. **Update documentation** if your change affects the tool surface, configuration,
    or client setup.
 5. **Add docstrings** — Google-style docstrings on all public symbols.

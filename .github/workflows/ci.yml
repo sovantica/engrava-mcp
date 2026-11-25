@@ -278,6 +278,38 @@ jobs:
       - name: Check the install cases
         run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-install.xml" external
 
+  # What the README says the installers do: how uv and pip take a newer dependency on upgrade, what
+  # pip does with an unknown extra, and the PyTorch routes. Every documented command runs for real
+  # against a local index whose pages change between steps; the PyTorch routes download from the
+  # PyTorch and PyPI hosts.
+  # engrava 0.8.0 is read from PyPI, as every job of this workflow resolves it.
+  docs-installer:
+    name: Documentation installer behaviour
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Provision the pinned uv versions
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/uv-floor"
+          "${RUNNER_TEMP}/uv-floor/bin/python" -m pip install uv==0.9.19
+          python -m venv "${RUNNER_TEMP}/uv-newest"
+          "${RUNNER_TEMP}/uv-newest/bin/python" -m pip install uv==0.13.9
+      - name: Run the installer cases
+        env:
+          ENGRAVA_DOCS_UV_FLOOR: ${{ runner.temp }}/uv-floor/bin/uv
+          ENGRAVA_DOCS_UV_NEWEST: ${{ runner.temp }}/uv-newest/bin/uv
+          ENGRAVA_DOCS_ENGRAVA_SOURCE: engrava==0.8.0
+        run: pytest tests/docs/test_docs_installer.py -m installer --junitxml="${RUNNER_TEMP}/docs-installer.xml"
+      - name: Check the installer cases
+        run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-installer.xml" installer
+
   # The PowerShell activation line of the contributor setup, which only Windows can run.
   docs-windows:
     name: Documentation Windows activation

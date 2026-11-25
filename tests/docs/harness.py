@@ -95,9 +95,10 @@ def remove_tree(root: Path) -> None:
         shutil.rmtree(root)
 
 
-#: Names of the trees that are heavy enough to need a case-owned directory, not ``tmp_path``.
+#: Names of the trees that are heavy enough to need a case-owned directory, not ``tmp_path``: the
+#: installed or cached ones, and a ``.git`` directory (a repository that pytest would keep).
 HEAVY_TREE_NAMES = frozenset(
-    {"node_modules", "npm-cache", ".venv", "venv", "site-packages", "uv-cache", "pythons"}
+    {"node_modules", "npm-cache", ".venv", "venv", "site-packages", "uv-cache", "pythons", ".git"}
 )
 
 

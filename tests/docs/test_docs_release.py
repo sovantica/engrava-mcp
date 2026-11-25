@@ -35,6 +35,14 @@ from tests.docs.harness import (
     with_test_python,
 )
 from tests.docs.registry import REPO_ROOT, example, repo_registry
+from tests.docs.release_tags import (
+    GIT_TIMEOUT_SECONDS,
+    RELEASE_TAG,
+    list_tags,
+    release_tags,
+    release_tags_of_minor,
+    tags_without_row,
+)
 from tests.docs.support import compatibility_rows
 
 if TYPE_CHECKING:
@@ -42,8 +50,13 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.docs_release
 
-#: The tag that first carried each historical row's minor.
-FIRST_TAG = {"I0.r1": "v0.5.0", "I0.r2": "v0.6.0", "I0.r3": "v0.7.0"}
+#: The release tags published at this head. The clone must carry every one of them, so a partial
+#: fetch cannot leave a historical row without the tag that proves it.
+PUBLISHED_TAGS = ("v0.5.0", "v0.5.1", "v0.6.0", "v0.7.0")
+
+#: The row of the compatibility table that targets the checkout's own minor; every row above it is
+#: historical and needs at least one release tag of its minor.
+LAST_ROW = "I0.r4"
 
 #: Names of the variables that point at the Node packages the job installed.
 COMMITLINT_DIR_VARIABLE = "ENGRAVA_DOCS_COMMITLINT_DIR"
@@ -55,15 +68,13 @@ HEADER = re.compile(r"^[a-z]+(\([^)]+\))?!?: \S.*$")
 #: The date the release-command case substitutes for the documented placeholder.
 RELEASE_DATE = "2030-01-02"
 
-_RELEASE_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
-
 
 def newest_release_tag(tags: Sequence[str]) -> str:
     """Return the greatest release tag (``vX.Y.Z``) by version, ignoring any other tag."""
     releases = [
         (tuple(int(part) for part in found.groups()), tag)
         for tag in tags
-        if (found := _RELEASE_TAG.fullmatch(tag))
+        if (found := RELEASE_TAG.fullmatch(tag))
     ]
     assert releases, f"no release tag among {list(tags)}"
     return max(releases)[1]
@@ -94,6 +105,7 @@ def _git(*args: str, cwd: Path, env: Mapping[str, str]) -> subprocess.CompletedP
         capture_output=True,
         text=True,
         check=False,
+        timeout=GIT_TIMEOUT_SECONDS,
     )
 
 
@@ -132,11 +144,51 @@ def test_every_row_of_the_compatibility_table_has_its_case() -> None:
     assert [(v.entry.ref, r.entry.ref) for v, r in compatibility_rows()] == list(ROW_CELLS.values())
 
 
+@pytest.fixture(scope="session")
+def checkout_tags(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, ...]:
+    """Every tag of the checkout, listed once by a checked and bounded command.
+
+    The four published tags must all be present, so a partial fetch fails every case that reads
+    the tags, with the instruction to fetch them.
+    """
+    work = tmp_path_factory.mktemp("tags")
+    tags = list_tags(REPO_ROOT, hermetic_env(work / "home"), work)
+    absent = [tag for tag in PUBLISHED_TAGS if tag not in tags]
+    assert not absent, f"the tags {absent} are missing (fetch the tags)"
+    return tuple(tags)
+
+
+def test_every_release_tag_has_a_row_of_its_minor(checkout_tags: tuple[str, ...]) -> None:
+    """A release tag of a minor the compatibility table has no row for is not silently skipped."""
+    minors = set()
+    for version, _range in compatibility_rows():
+        cell = re.fullmatch(r"0\.(\d+)\.x", version.text)
+        assert cell is not None, f"{version.text!r} is not 0.N.x"
+        minors.add(int(cell[1]))
+    missing = tags_without_row(checkout_tags, minors)
+    assert not missing, f"release tags without a row in the table: {missing}"
+
+
+def _declared_at_tag(
+    tag: str, repository: Path, work: Path, env: Mapping[str, str]
+) -> tuple[str, SpecifierSet]:
+    """Read the version and the ``engrava`` requirement ``pyproject.toml`` declared at a tag."""
+    shown = _git("-C", str(repository), "show", f"{tag}:pyproject.toml", cwd=work, env=env)
+    assert shown.returncode == 0, f"the tag {tag} cannot be read (fetch the tags): {shown.stderr}"
+    return tomllib.loads(shown.stdout)["project"]["version"], _engrava_requirement(shown.stdout)
+
+
 @pytest.mark.parametrize("row", list(ROW_CELLS))
 def test_each_compatibility_row_matches_the_requirement_of_its_first_tag(
-    row: str, tmp_path: Path
+    row: str, tmp_path: Path, checkout_tags: tuple[str, ...]
 ) -> None:
-    """Both cells of a row are the minor and range ``pyproject.toml`` declared at its first tag."""
+    """Both cells of a row are the minor and range ``pyproject.toml`` declared at its release tags.
+
+    The case id keeps its first-tag name; the case reads every release tag of the row's minor.
+    A historical row needs at least one release tag of its minor, and every tag it has is read.
+    The last row also keeps its comparison with the checkout, and checks the release tags it has,
+    possibly none before the minor's first release. A pre-release tag is neither counted nor read.
+    """
     headers = [example("I0.h1"), example("I0.h2")]
     assert [found.text for found in headers] == ["engrava-mcp", "Works with engrava"]
     assert [found.entry.approved for found in headers] == [found.text for found in headers]
@@ -153,24 +205,26 @@ def test_each_compatibility_row_matches_the_requirement_of_its_first_tag(
     )
 
     env = hermetic_env(tmp_path / "home")
-    if row in FIRST_TAG:
-        tag = FIRST_TAG[row]
-        shown = _git("-C", str(REPO_ROOT), "show", f"{tag}:pyproject.toml", cwd=tmp_path, env=env)
-        assert shown.returncode == 0, f"the tag {tag} is missing (fetch the tags): {shown.stderr}"
-        tag_version = tomllib.loads(shown.stdout)["project"]["version"]
+    tags = release_tags_of_minor(release_tags(checkout_tags), minor)
+    if row != LAST_ROW:
+        assert tags, f"{row}: no release tag of 0.{minor}.x (fetch the tags)"
+    for tag in tags:
+        tag_version, declared = _declared_at_tag(tag, REPO_ROOT, tmp_path, env)
         assert tag_version.startswith(f"0.{minor}."), (
             f"{tag} carries {tag_version}, not 0.{minor}.x"
         )
-        declared = _engrava_requirement(shown.stdout)
-    else:
+        assert SpecifierSet(range_cell.text) == declared, (
+            f"{row}: the table says {range_cell.text!r} but {declared} was declared at {tag}"
+        )
+    if row == LAST_ROW:
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         declared = _engrava_requirement(pyproject)
         assert _minor_of_floor(declared) == minor, (
             f"the checkout declares {declared}, not 0.{minor}"
         )
-    assert SpecifierSet(range_cell.text) == declared, (
-        f"{row}: the table says {range_cell.text!r} but {declared} was declared"
-    )
+        assert SpecifierSet(range_cell.text) == declared, (
+            f"{row}: the table says {range_cell.text!r} but {declared} was declared"
+        )
 
 
 def _commitlint_directory() -> Path:
@@ -389,7 +443,7 @@ def test_the_fixture_version_is_newer_than_every_release_tag(
     assert all(
         Version(successor) > Version(tag.removeprefix("v"))
         for tag in tags
-        if _RELEASE_TAG.fullmatch(tag)
+        if RELEASE_TAG.fullmatch(tag)
     )
 
 

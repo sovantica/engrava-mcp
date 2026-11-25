@@ -23,25 +23,51 @@ if TYPE_CHECKING:
 #: Test modules that are collected only on Windows.
 WINDOWS_MODULES = ("test_docs_windows.py",)
 
-#: The marker expression that collects each selection (the default selection uses the repository's).
-SELECTION_MARKERS = {"default": None, "external": "external", "docs_release": "docs_release"}
+#: Test modules that are collected only on Linux: they read ``/proc`` to find which process runs.
+LINUX_MODULES = (
+    "test_docs_installer.py",
+    "test_docs_installer_collection.py",
+    "test_docs_installer_harness.py",
+)
 
-#: What each job names on its command line, relative to the repository: the install job names only
-#: its own module, the release job the directory, the default job the directory and the README
-#: claims (and the rest of the suite). A case that no job names is run by none.
+
+def collected_on(name: str, platform: str) -> bool:
+    """Whether a documentation test module is collected on a platform.
+
+    The Windows module is collected on Windows only and the Linux modules on Linux only. Nothing is
+    skipped: on any other platform the module is left out of collection altogether.
+    """
+    if name in WINDOWS_MODULES:
+        return platform.startswith("win")
+    if name in LINUX_MODULES:
+        return platform.startswith("linux")
+    return True
+
+
+#: The marker expression that collects each selection (the default selection uses the repository's).
+SELECTION_MARKERS = {
+    "default": None,
+    "external": "external",
+    "docs_release": "docs_release",
+    "installer": "installer",
+}
+
+#: What each job names on its command line, relative to the repository: the install and installer
+#: jobs name only their own module, the release job the directory, the default job the directory
+#: and the README claims (and the rest of the suite). A case that no job names is run by none.
 JOB_PATHS = {
     "default": ("tests/docs", "tests/test_readme_claims.py"),
     "external": ("tests/docs/test_docs_install.py",),
     "docs_release": ("tests/docs",),
+    "installer": ("tests/docs/test_docs_installer.py",),
 }
 
 
-def _collect(
-    paths: Sequence[str], marker: str | None, *, everything: bool = False
-) -> frozenset[str]:
-    """Collect cases in a child pytest started in a directory of its own."""
+def child_argv(paths: Sequence[str], marker: str | None, *, everything: bool) -> list[str]:
+    """The command of the child pytest that collects cases, started without bytecode (``-B``)."""
     argv = [
         sys.executable,
+        "-B",
         "-m",
         "pytest",
         "--collect-only",
@@ -55,11 +81,23 @@ def _collect(
         argv += ["-o", "addopts=--strict-markers"]
     elif marker is not None:
         argv += ["-m", marker]
+    return argv
+
+
+def child_env(home: Path) -> dict[str, str]:
+    """The environment of that child: hermetic, and it writes no bytecode outside its directory."""
+    return hermetic_env(home, {"PYTHONDONTWRITEBYTECODE": "1"})
+
+
+def _collect(
+    paths: Sequence[str], marker: str | None, *, everything: bool = False
+) -> frozenset[str]:
+    """Collect cases in a child pytest started in a directory of its own."""
     with tempfile.TemporaryDirectory(prefix="docs-census-") as home:
         result = subprocess.run(  # noqa: S603
-            argv,
+            child_argv(paths, marker, everything=everything),
             cwd=home,
-            env=hermetic_env(Path(home)),
+            env=child_env(Path(home)),
             capture_output=True,
             text=True,
             check=False,

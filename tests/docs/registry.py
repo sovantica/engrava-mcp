@@ -57,7 +57,6 @@ EXEMPT_REASONS = (
     "diagram",
     "placeholder-grammar",
     "style-example",
-    "installer-behaviour",
 )
 
 #: Dispositions each kind of item may carry.
@@ -83,7 +82,6 @@ class Entry:
         digest: The SHA-256 of the item's text when its entry was approved.
         disposition: One of :data:`DISPOSITIONS`.
         reason: The ``EXEMPT`` reason, or the one-line reason of a ``LABEL``.
-        note: For ``installer-behaviour``, the behaviour the item states.
         ref: A short name a test uses to find the entry.
         tests: The test case ids that exercise the item (``TESTED``).
         argv: The approved argument vector of a command (inline or fenced).
@@ -96,7 +94,6 @@ class Entry:
     digest: str
     disposition: str
     reason: str = ""
-    note: str = ""
     ref: str = ""
     tests: tuple[str, ...] = ()
     argv: tuple[str, ...] | None = None
@@ -110,8 +107,6 @@ class Entry:
         data["disposition"] = self.disposition
         if self.reason:
             data["reason"] = self.reason
-        if self.note:
-            data["note"] = self.note
         if self.ref:
             data["ref"] = self.ref
         if self.tests:
@@ -135,7 +130,6 @@ class Entry:
             digest=data["digest"],
             disposition=data["disposition"],
             reason=data.get("reason", ""),
-            note=data.get("note", ""),
             ref=data.get("ref", ""),
             tests=tuple(data.get("tests", ())),
             argv=None if argv is None else tuple(argv),
@@ -150,7 +144,8 @@ class Registry:
     """The entries, the table that assigns test modules to selections and the guard tests.
 
     A module that ``module_selection`` does not list runs in the ``default`` selection; the other
-    selections are ``external`` (the install layer), ``docs_release`` and ``windows``.
+    selections are ``external`` (the install layer), ``installer`` (the installer layer),
+    ``docs_release`` and ``windows``.
 
     Attributes:
         entries: One approved entry per item.
@@ -355,8 +350,6 @@ def _disposition_problems(entry: Entry, item: Item) -> list[str]:
         problems.append("a LABEL needs its one-line reason")
     if disposition == "EXEMPT" and entry.reason not in EXEMPT_REASONS:
         problems.append(f"unknown EXEMPT reason {entry.reason!r}")
-    if entry.reason == "installer-behaviour" and not entry.note.strip():
-        problems.append("installer-behaviour needs its note")
     if disposition == "PROSE" and not entry.confirmed:
         problems.append("a PROSE entry must be marked confirmed")
     if disposition == "TESTED" and not entry.tests:

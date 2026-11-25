@@ -21,7 +21,7 @@ from tests.docs.support import bash_words, load_checker, workflow
 TRIGGER_BRANCHES = ["main", "dev", "release/**"]
 
 #: The jobs that run documentation cases.
-GATE_JOBS = ("docs-install", "docs-windows", "test", "release-notes")
+GATE_JOBS = ("docs-install", "docs-installer", "docs-windows", "test", "release-notes")
 
 #: Per job, the pytest step and the checker step the documentation adds: the step names and the
 #: exact text of each ``run`` (compared as written, so a report path that bash would expand cannot
@@ -58,6 +58,19 @@ STEPS: dict[str, dict[str, Any]] = {
             'python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-install.xml" external',
         ),
     },
+    "docs-installer": {
+        "pytest": (
+            "Run the installer cases",
+            (
+                "pytest tests/docs/test_docs_installer.py -m installer "
+                '--junitxml="${RUNNER_TEMP}/docs-installer.xml"'
+            ),
+        ),
+        "checker": (
+            "Check the installer cases",
+            'python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-installer.xml" installer',
+        ),
+    },
     "docs-windows": {
         "pytest": (
             "Run the Windows case",
@@ -73,6 +86,7 @@ STEPS: dict[str, dict[str, Any]] = {
 #: The multi-line steps the documentation adds to a bash job.
 MULTILINE_STEPS = {
     "docs-install": ["Provision the pinned uv versions"],
+    "docs-installer": ["Provision the pinned uv versions"],
     "release-notes": ["Install commitlint as the commitlint workflow does"],
 }
 
@@ -200,7 +214,9 @@ def test_the_windows_job_names_the_module_that_other_platforms_deselect() -> Non
     assert "tests/docs/test_docs_windows.py" in run
 
 
-@pytest.mark.parametrize("selection", ["default", "external", "docs_release", "windows"])
+@pytest.mark.parametrize(
+    "selection", ["default", "external", "docs_release", "installer", "windows"]
+)
 def test_the_checker_expects_the_cases_the_registry_names(selection: str) -> None:
     """The ids the checker requires for a selection are the registry's, and none is missing."""
     registry = repo_registry()
@@ -222,6 +238,48 @@ def test_the_windows_job_names_the_powershell_its_case_runs() -> None:
     source = (REPO_ROOT / "tests" / "docs" / "test_docs_windows.py").read_text(encoding="utf-8")
     assert 'POWERSHELL_VARIABLE = "ENGRAVA_DOCS_POWERSHELL"' in source
     assert "shutil.which" not in source
+
+
+def _report_path(run: str) -> str:
+    """The report path a pytest step writes, read from its ``--junitxml=`` word."""
+    found = [
+        word.removeprefix("--junitxml=")
+        for word, _expands in bash_words(run)
+        if word.startswith("--junitxml=")
+    ]
+    assert len(found) == 1, f"{run!r} names {len(found)} reports"
+    return found[0]
+
+
+def test_the_installer_job_mirrors_the_install_job_step_for_step() -> None:
+    """Checkout, Python 3.12, the dev install, the uv versions, the cases, then the checker.
+
+    The steps are read from the parsed workflow, not matched as text: the order of the steps, the
+    actions the first two use, the interpreter, the provisioning script and the environment of the
+    pytest step are the install job's, and the checker reads the report the pytest step writes.
+    """
+    data = workflow("ci.yml")
+    steps = data["jobs"]["docs-installer"]["steps"]
+    assert [step.get("name") for step in steps[2:]] == [
+        "Install dependencies",
+        "Provision the pinned uv versions",
+        "Run the installer cases",
+        "Check the installer cases",
+    ]
+    assert str(steps[0]["uses"]).startswith("actions/checkout@")
+    assert str(steps[1]["uses"]).startswith("actions/setup-python@")
+    assert str(steps[1]["with"]["python-version"]) == "3.12"
+    assert steps[1]["with"] == data["jobs"]["docs-install"]["steps"][1]["with"]
+    for name in ("Install dependencies", "Provision the pinned uv versions"):
+        installer = _step_of(data, "docs-installer", name)
+        assert installer["run"] == _step_of(data, "docs-install", name)["run"], name
+    installer_cases = _step_of(data, "docs-installer", "Run the installer cases")
+    install_cases = _step_of(data, "docs-install", "Run the install cases")
+    assert installer_cases["env"] == install_cases["env"]
+    checker = _step_of(data, "docs-installer", "Check the installer cases")
+    words = [word for word, _expands in bash_words(checker["run"])]
+    assert words[2] == _report_path(installer_cases["run"]), "the checker reads another report"
+    assert words[3:] == ["installer"]
 
 
 def test_the_release_job_names_the_directory_of_its_node_before_the_cases_run() -> None:

@@ -22,13 +22,10 @@ engrava-mcp                                      # spawned by your MCP client ov
 ```
 
 `uvx engrava-mcp` runs it without an install step, and `pip install engrava-mcp`
-works too. `uvx` keeps its environment in a cache. When that cache is cold, the
-first start waits for the download; see [Optional providers](#optional-providers)
-for the `[local]` extra, where the download is largest.
+works too.
 
 For the recommended install, `--compile-bytecode` compiles the Python files at
-install time: the install takes a little longer and the first start has less to
-compile.
+install time.
 
 Installing `engrava-mcp` pulls in `engrava` transitively, so you also get the
 `import engrava` library in the same environment.
@@ -37,7 +34,7 @@ Full documentation: [docs.engrava.ai/guides/mcp](https://docs.engrava.ai/guides/
 
 ## Compatibility
 
-`engrava-mcp` follows Engrava's version: **`engrava-mcp X.Y.z` targets `engrava X.Y`**
+`engrava-mcp` follows Engrava's version: **each `engrava-mcp X.Y.z` release targets `engrava X.Y`**
 and requires `engrava >=X.Y,<X.(Y+1)`. This is a one-way version mirror for legibility —
 **not** a lockstep: Engrava releases on its own cadence, and `engrava-mcp` patch releases
 are independent.
@@ -57,9 +54,8 @@ matching `engrava-mcp` ships.
 
 ## Taking a new engrava release
 
-`engrava-mcp` pins a *range* on `engrava` (the table above), not an exact version, so a new
-`engrava` patch release inside that range does not reach an existing install by itself. Each
-install route needs its own command:
+`engrava-mcp` requires a range of `engrava` versions, not an exact one. Use the upgrade
+command for your install route:
 
 | Install route | Command |
 |---|---|
@@ -67,22 +63,11 @@ install route needs its own command:
 | `uv tool install` | `uv tool upgrade engrava-mcp` |
 | `uvx` | `uvx --refresh engrava-mcp` |
 
-**Not `pip install -U engrava`:** pip does not weigh the requirements of packages already
-installed, so that command can take an `engrava` *outside* the range `engrava-mcp` declares,
-and `pip check` then reports the conflict. Plain `pip install -U engrava-mcp`, without
-`--upgrade-strategy eager`, keeps the old `engrava` too — pip's default strategy upgrades only
-what is otherwise unsatisfied, and the already-installed `engrava` still satisfies the range.
-`--upgrade-strategy eager` takes the newest `engrava` inside the range instead, and also
-refreshes `engrava-mcp` itself and its other dependencies within their own ranges.
-
-After the recommended install above, a bare `uvx engrava-mcp` — refreshed or not — keeps running
-that tool install's own environment rather than resolving again; `uv tool upgrade engrava-mcp`
-is the command for that route. For plain `uvx` with no prior `uv tool install`, `uvx --refresh
-engrava-mcp` is only needed once, while its cached environment is stale; a later plain run
-reuses what the refresh resolved. Run with no store configured (neither `ENGRAVA_DB_PATH` nor
-`ENGRAVA_MCP_CONFIG` set), a bare `uvx --refresh engrava-mcp` exits 1 with a store-resolution
-error — the refresh itself has already happened by then, so that exit code is not a sign the
-upgrade failed.
+**Not `pip install -U engrava`:** it can install an `engrava` *outside* the range
+`engrava-mcp` declares, and `pip check` then reports the conflict. Plain
+`pip install -U engrava-mcp`, without `--upgrade-strategy eager`, can keep the old `engrava`
+while it still satisfies the range. With `--upgrade-strategy eager`, pip can also upgrade
+`engrava` and `engrava-mcp`'s other dependencies within their ranges.
 
 ## Which package do I want?
 
@@ -105,8 +90,8 @@ in-`engrava` `engrava-mcp` command. As of Engrava 0.5.0 it lives here instead.
 | client `mcp.json`: `"command": "engrava-mcp"` | client `mcp.json`: `"command": "uvx", "args": ["engrava-mcp"]` |
 
 - **Watch out:** `pip install "engrava[mcp]"` against Engrava 0.5 **does not
-  fail** — pip ignores the now-unknown extra and quietly installs bare
-  `engrava`, so it can look like the server installed when it did not. Install
+  fail**: pip only warns that the extra is unknown and installs bare `engrava`,
+  so it can look like the server installed when it did not. Install
   `engrava-mcp` instead.
 - Update any pinned requirement strings (`engrava[mcp]>=...`) to depend on
   `engrava-mcp`, not just reinstall.
@@ -253,19 +238,13 @@ uvx --from "engrava-mcp[openai]" engrava-mcp   # OpenAI-compatible embeddings de
 uvx --from "engrava-mcp[ollama]" engrava-mcp   # Ollama embeddings deps
 ```
 
-`[local]` runs the model inside the server process and installs PyTorch, which
-can add several gigabytes. A first start on a cold `uvx` cache waits for that
-download; later starts reuse the cache. `uv tool install "engrava-mcp[local]"`
-pays the download once, at install time. A model that is not already in the
-local model cache is downloaded when it is first loaded.
+`[local]` installs PyTorch; the complete `[local]` download can exceed 2 GB.
+`uv tool install "engrava-mcp[local]"` puts it in the tool environment at install
+time.
 
 ### CPU-only `[local]` install
 
-Without an NVIDIA GPU, most of that download is wasted: the default PyPI `torch` build on Linux
-brings in the NVIDIA CUDA libraries behind it. See
-[engrava's configuration guide](https://docs.engrava.ai/guides/configuration/#no-nvidia-gpu-install-the-cpu-only-build)
-for the measured sizes. Each route above has its own command for the CPU-only build instead, run
-in a fresh environment before `torch` is pulled in any other way:
+For a CPU-only build, use the command for your route in a fresh environment:
 
 ```bash
 # pip, in a fresh virtual environment
@@ -279,11 +258,7 @@ uv tool install "engrava-mcp[local]" --torch-backend cpu
 uvx --torch-backend cpu --from "engrava-mcp[local]" engrava-mcp
 ```
 
-uv marks `--torch-backend` as experimental and may change it without warning, so if that
-happens the pip route above still works on any uv version.
-
-With an NVIDIA GPU, skip this and use the plain commands above, or pick the index matching your
-GPU and driver from [pytorch.org's install selector](https://pytorch.org/get-started/locally/).
+uv marks `--torch-backend` as a preview option that may change in any future release.
 
 ## The surface
 

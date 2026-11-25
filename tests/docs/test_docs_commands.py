@@ -265,10 +265,6 @@ def test_the_migration_commands_repeat_the_install_commands() -> None:
 
 def test_the_upgrade_spans_repeat_the_commands_of_the_route_table() -> None:
     """Each command named in the prose is the one the route table gives, token for token."""
-    assert example("I7.uvx").argv == example("I1").argv
-    assert example("I7.tool").argv == example("I5.tool").argv
-    assert example("I7.refresh1").argv == example("I5.uvx").argv
-    assert example("I7.refresh2").argv == example("I5.uvx").argv
     assert example("I6.upg").argv == ["pip", "install", "-U", "engrava-mcp"]
     assert example("I6.check").argv == ["pip", "check"]
     assert example("I6.counter").text == "pip install -U engrava"

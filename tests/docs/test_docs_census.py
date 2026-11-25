@@ -10,14 +10,17 @@ one approved entry for each. A document that gains an example in a form the cens
 from __future__ import annotations
 
 import re
+import sys
+from dataclasses import replace
 from pathlib import PurePosixPath, PureWindowsPath
 
 import pytest
 
+from tests.docs import collection
 from tests.docs.collection import (
-    WINDOWS_MODULES,
     collected,
     collected_everything,
+    collected_on,
     collected_where_they_run,
     functions_defined_in,
     orphan_cases,
@@ -25,7 +28,9 @@ from tests.docs.collection import (
 )
 from tests.docs.registry import (
     DOCUMENTS,
+    EXEMPT_REASONS,
     REPO_ROOT,
+    Entry,
     Failure,
     check_census,
     current_texts,
@@ -34,6 +39,15 @@ from tests.docs.registry import (
     repo_registry,
 )
 from tests.docs.support import use_documents
+
+#: The selections whose cases the census compares with the registry on this platform: the installer
+#: layer reads ``/proc``, so its module is collected (and compared) on Linux only.
+SELECTIONS = (
+    "default",
+    "external",
+    "docs_release",
+    *(("installer",) if sys.platform.startswith("linux") else ()),
+)
 
 #: How many fenced blocks each document holds.
 FENCE_COUNTS = {"README.md": 9, "CONTRIBUTING.md": 5, "BRANCHING.md": 1}
@@ -137,23 +151,63 @@ def _case_ids() -> set[str]:
     return ids
 
 
-def _expected(selection: str) -> set[str]:
-    return {case for case in _case_ids() if repo_registry().selection_of(case) == selection}
+def _expected(selection: str, platform: str | None = None) -> set[str]:
+    """The case ids the registry names for a selection, less those of modules a platform leaves out.
+
+    A case of a Linux-only module is neither collected on Windows nor required there, so the
+    comparison with what is collected only expects the modules the platform collects.
+    """
+    where = sys.platform if platform is None else platform
+    return {
+        case
+        for case in _case_ids()
+        if repo_registry().selection_of(case) == selection
+        and collected_on(PurePosixPath(case.split("::", 1)[0]).name, where)
+    }
 
 
-def test_every_test_module_of_the_documentation_directory_is_collected() -> None:
-    """A module of ``tests/docs`` under any name pytest collects is part of the comparison."""
-    found = set().union(
-        *(collected(selection) for selection in ("default", "external", "docs_release"))
-    )
-    modules = {case.split("::", 1)[0] for case in found}
-    on_disk = {
+def _modules_to_collect(platform: str) -> set[str]:
+    """The test modules of ``tests/docs`` that a platform collects, as ids."""
+    return {
         posix_id(path, REPO_ROOT)
         for pattern in ("test_*.py", "*_test.py")
         for path in (REPO_ROOT / "tests" / "docs").glob(pattern)
-        if path.name not in WINDOWS_MODULES
+        if collected_on(path.name, platform)
     }
-    assert on_disk <= modules, f"not collected: {sorted(on_disk - modules)}"
+
+
+def _modules_found(selections: tuple[str, ...]) -> set[str]:
+    """The modules the selections collect, and those of the Windows job's cases."""
+    found = set().union(*(collected(selection) for selection in selections)) | windows_cases()
+    return {case.split("::", 1)[0] for case in found}
+
+
+def test_every_test_module_of_the_documentation_directory_is_collected() -> None:
+    """A module of ``tests/docs`` under any name pytest collects is part of the comparison.
+
+    The Windows module is collected by the Windows job only, so on Windows its cases (found in the
+    module's source) are part of the inventory too.
+    """
+    missing = _modules_to_collect(sys.platform) - _modules_found(SELECTIONS)
+    assert not missing, f"not collected: {sorted(missing)}"
+
+
+def test_the_inventory_follows_the_platform_for_both_directions() -> None:
+    """Windows expects its own module and none of the Linux ones; Linux the reverse."""
+    windows, linux = _modules_to_collect("win32"), _modules_to_collect("linux")
+    assert "tests/docs/test_docs_windows.py" in windows
+    assert "tests/docs/test_docs_windows.py" not in linux
+    assert "tests/docs/test_docs_installer.py" in linux
+    assert "tests/docs/test_docs_installer.py" not in windows
+    assert "tests/docs/test_docs_installer_harness.py" not in windows
+    assert windows <= _modules_found(("default", "external", "docs_release")), "the Windows set"
+    leftover = {
+        case
+        for case in _expected("default", "win32")
+        if case.split("::", 1)[0].rsplit("/", 1)[1] in collection.LINUX_MODULES
+    }
+    assert not leftover, f"Linux-only cases expected on Windows: {sorted(leftover)}"
+    assert _expected("default", "linux") > _expected("default", "win32")
 
 
 @pytest.mark.integration
@@ -161,14 +215,14 @@ def test_every_test_module_of_the_documentation_directory_is_collected() -> None
 def test_every_tested_entry_names_cases_that_exist_and_are_collected_where_they_run() -> None:
     """Each named case is collected where it runs; the Windows cases are found statically."""
     registry = repo_registry()
-    for selection in ("default", "external", "docs_release"):
+    for selection in SELECTIONS:
         missing = sorted(
             _expected(selection) - collected_where_they_run(repo_registry(), selection)
         )
         assert not missing, (
             f"named cases that the {selection} selection does not collect: {missing}"
         )
-    for case in sorted(_expected("windows")):
+    for case in sorted(_expected("windows", "win32")):
         module, _, function = case.partition("::")
         assert function.split("[")[0] in functions_defined_in(module), f"{case} is not defined"
     for entry in registry.entries:
@@ -185,14 +239,14 @@ def test_the_checker_expects_every_collected_documentation_case() -> None:
     module and not to the registry (and so could skip without the report checker noticing) fails
     here, as does a registered case that no selection collects.
     """
-    for selection in ("default", "external", "docs_release"):
+    for selection in SELECTIONS:
         found = collected_where_they_run(repo_registry(), selection)
         expected = _expected(selection)
         assert found == expected, (
             f"{selection}: collected but not registered: {sorted(found - expected)}; "
             f"registered but not collected: {sorted(expected - found)}"
         )
-    assert windows_cases() == _expected("windows")
+    assert windows_cases() == _expected("windows", "win32")
 
 
 #: The cases that only take an inventory of a block's commands; they are not what tests a block.
@@ -217,7 +271,7 @@ def test_every_tested_fence_is_credited_to_a_case_that_launches_or_parses_its_co
 
 def test_every_documentation_case_that_exists_is_run_by_a_job() -> None:
     """A case that exists but that no job runs, whatever its marker, is a check that never runs."""
-    jobs = [collected(selection) for selection in ("default", "external", "docs_release")]
+    jobs = [collected(selection) for selection in SELECTIONS]
     orphans = orphan_cases(collected_everything(), [*jobs, windows_cases()])
     assert not orphans, f"cases that no job runs: {orphans}"
 
@@ -225,9 +279,9 @@ def test_every_documentation_case_that_exists_is_run_by_a_job() -> None:
 def test_an_external_case_in_a_module_the_install_job_does_not_name_is_an_orphan() -> None:
     """A case another module marks ``external`` runs in neither the default nor the install job."""
     stray = "tests/docs/test_docs_commands.py::test_marked_external_in_another_module"
-    jobs = [collected(selection) for selection in ("default", "external", "docs_release")]
+    jobs = [collected(selection) for selection in SELECTIONS]
     assert orphan_cases({*collected_everything(), stray}, [*jobs, windows_cases()]) == [stray]
-    for selection in ("default", "external", "docs_release"):
+    for selection in SELECTIONS:
         assert stray not in collected_where_they_run(repo_registry(), selection)
     raw_external = {*collected("external"), stray}
     expected_external = _expected("external")
@@ -245,12 +299,37 @@ def test_no_documentation_test_can_skip() -> None:
     assert not offenders, f"skipping constructs in: {offenders}"
 
 
-def test_the_installer_behaviour_entries_state_the_behaviour() -> None:
-    """Every ``installer-behaviour`` entry carries a note that says what the item states."""
-    entries = [entry for entry in repo_registry().entries if entry.reason == "installer-behaviour"]
-    assert entries
-    for entry in entries:
-        assert len(entry.note.split()) >= 4, f"{entry.key}: the note does not state the behaviour"
+def test_an_entry_that_carries_the_removed_installer_reason_is_refused_at_its_key() -> None:
+    """A former ``installer-behaviour`` entry, with its note and digest, fails on its reason.
+
+    The entry is otherwise valid: with an allowed reason in its place the census finds nothing, so
+    the one failure of the unchanged entry is the diagnostic for an unknown ``EXEMPT`` reason, at
+    the entry's own key.
+    """
+    key = "prose|README.md|1.2|body/b3"
+    item = repo_discoveries()["README.md"].by_key()[key]
+    former = Entry.from_json(
+        {
+            "key": key,
+            "digest": item.digest,
+            "disposition": "EXEMPT",
+            "reason": "installer-behaviour",
+            "note": "pip install -U engrava can leave the declared range and pip check reports it",
+        }
+    )
+    registry = repo_registry()
+    assert key in {entry.key for entry in registry.entries}
+
+    def census_with(entry: Entry) -> list[Failure]:
+        entries = [entry if found.key == key else found for found in registry.entries]
+        return check_census(repo_discoveries(), replace(registry, entries=entries))
+
+    assert census_with(replace(former, reason="counter-example")) == []
+    assert [(f.code, f.key, f.detail) for f in census_with(former)] == [
+        ("disposition", key, "unknown EXEMPT reason 'installer-behaviour'")
+    ]
+    assert "installer-behaviour" not in EXEMPT_REASONS
+    assert not [entry for entry in registry.entries if entry.reason == "installer-behaviour"]
 
 
 @pytest.mark.parametrize("name", DOCUMENTS)

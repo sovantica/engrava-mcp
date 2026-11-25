@@ -262,6 +262,7 @@ def _collect(tmp_path: Path, *arguments: str) -> subprocess.CompletedProcess[str
     return subprocess.run(  # noqa: S603
         [
             sys.executable,
+            "-B",
             "-m",
             "pytest",
             "--collect-only",
@@ -272,7 +273,7 @@ def _collect(tmp_path: Path, *arguments: str) -> subprocess.CompletedProcess[str
             *arguments,
         ],
         cwd=tmp_path,
-        env=hermetic_env(tmp_path / "home"),
+        env=hermetic_env(tmp_path / "home", {"PYTHONDONTWRITEBYTECODE": "1"}),
         capture_output=True,
         text=True,
         check=False,
@@ -338,6 +339,39 @@ def test_the_windows_filter_follows_the_platform_it_is_given(
         else ["test_docs_install.py"]
     )
     assert len(hook.deselected) == (0 if windows_case_stays else 1)
+
+
+@pytest.mark.parametrize(
+    ("platform", "linux_modules_stay"),
+    [("linux", True), ("darwin", False), ("win32", False), ("cygwin", False)],
+)
+def test_the_linux_filter_follows_the_platform_it_is_given(
+    platform: str,
+    linux_modules_stay: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Both hooks drop the modules that read /proc on every platform but Linux, and only then."""
+    names = ["test_docs_installer.py", "test_docs_installer_harness.py"]
+    paths = [tmp_path / name for name in names]
+    other = tmp_path / "test_docs_install.py"
+    for path in paths:
+        assert conftest.linux_only_off_linux(path, platform) is not linux_modules_stay
+        assert collection.collected_on(path.name, platform) is linux_modules_stay
+    assert conftest.linux_only_off_linux(other, platform) is False
+    assert collection.collected_on(other.name, platform) is True
+    monkeypatch.setattr(sys, "platform", platform)
+    for path in paths:
+        assert conftest.pytest_ignore_collect(path, None) is (None if linux_modules_stay else True)
+    assert conftest.pytest_ignore_collect(other, None) is None
+    hook = _Hook()
+    config = types.SimpleNamespace(hook=hook)
+    items = [*(_Item(path) for path in paths), _Item(other)]
+    conftest.pytest_collection_modifyitems(config, items)
+    assert [item.path.name for item in items] == (
+        [*names, "test_docs_install.py"] if linux_modules_stay else ["test_docs_install.py"]
+    )
+    assert len(hook.deselected) == (0 if linux_modules_stay else len(names))
 
 
 def _offline_false_calls(path: Path) -> list[tuple[str, list[str]]]:
@@ -510,16 +544,20 @@ def test_a_probe_is_accepted_only_for_the_environment_the_case_built(tmp_path: P
 def test_a_heavy_tree_left_under_case_tree_is_found_and_a_symlink_to_one_is_not(
     case_tree: Path,
 ) -> None:
-    """``node_modules``, a venv or a cache is listed; a symlink to such a tree is not a tree."""
+    """``node_modules``, a venv, a cache or a repository is listed; a symlink to one is not."""
     (case_tree / "work" / "node_modules" / "pkg").mkdir(parents=True)
     (case_tree / "work" / "venv").mkdir()
     (case_tree / "work" / "home" / "npm-cache").mkdir(parents=True)
+    (case_tree / "work" / "repository" / ".git").mkdir(parents=True)
+    (case_tree / "work" / "linked").mkdir()
+    (case_tree / "work" / "linked" / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
     (case_tree / "lint").mkdir()
     (case_tree / "lint" / "node_modules").symlink_to(case_tree / "work" / "node_modules")
     (case_tree / "plain").mkdir()
     assert leftover_trees(case_tree) == [
         "work/home/npm-cache",
         "work/node_modules",
+        "work/repository/.git",
         "work/venv",
     ]
 
@@ -529,8 +567,13 @@ def test_leaves_its_modules(tmp_path):
     (tmp_path / "clone" / "node_modules").mkdir(parents=True)
 
 
+def test_leaves_a_repository(tmp_path):
+    (tmp_path / "repository" / ".git").mkdir(parents=True)
+
+
 def test_builds_in_its_own_tree(case_tree):
     (case_tree / "clone" / "node_modules").mkdir(parents=True)
+    (case_tree / "repository" / ".git").mkdir(parents=True)
 """
 
 
@@ -566,7 +609,8 @@ def test_a_case_that_leaves_a_heavy_tree_under_tmp_path_errors_and_one_in_case_t
         timeout=300,
     )
     assert "the case left ['clone/node_modules'] under its tmp_path" in ran.stdout
-    assert "2 passed, 1 error" in ran.stdout
+    assert "the case left ['repository/.git'] under its tmp_path" in ran.stdout
+    assert "3 passed, 2 errors" in ran.stdout
     assert [path.name for path in base.glob("test_leaves_its_modules*")], "the child's tree is here"
 
 

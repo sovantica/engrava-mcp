@@ -176,8 +176,8 @@ testpaths = ["tests"]
 # suite are pytest's own `parametrize`), which is the point: the three names are registered
 # so the first test that needs one does not invent a fourth, and strict checking turns a
 # typo into an error instead of a silently unselected test.
-addopts = "--strict-markers -m 'not external and not docs_release'"
-# `-m 'not external and not docs_release'` is what makes "never runs in the default selection"
+addopts = "--strict-markers -m 'not external and not docs_release and not installer'"
+# `-m 'not external and not docs_release and not installer'` is what makes "never runs in the default selection"
 # true rather than aspirational: registering a marker does not deselect it. A CLI `-m` overrides
 # this one, so `pytest -m external` still runs them on purpose.
 # Set alongside the addopts flag, not instead of it. Measured 2026-09-01 in isolated venvs
@@ -190,4 +190,5 @@ markers = [
     "external: touches the network, a third-party API or a package index; never in the default selection",
     "slow: over 5 seconds of wall clock; orthogonal to level",
     "docs_release: needs the release tags and Node; runs in the release-notes job",
+    "installer: runs installers against a local index and the PyTorch and PyPI hosts",
 ]

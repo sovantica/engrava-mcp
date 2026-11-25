@@ -4,13 +4,14 @@
 Usage: python scripts/check_docs_cases.py REPORT.xml SELECTION
 
 REPORT.xml is the JUnit report of one pytest run, and SELECTION is the selection that run was:
-``default``, ``external`` (the install layer), ``docs_release`` or ``windows``. The registry
-(``tests/docs/registry.json``) names, for each selection, every test case that a documented
-example is tested by and every census and guard test. Each of them must be present in the report
-and passed (not skipped, failed or errored); an id the report does not hold is a failure. For the
-install, release-docs and Windows selections the report must hold exactly those cases, so a case
-that is added to the module but not to the registry fails too. The default selection is checked
-for the registered ids only, so unrelated skips in the suite do not affect it.
+``default``, ``external`` (the install layer), ``docs_release``, ``installer`` (the installer
+layer) or ``windows``. The registry (``tests/docs/registry.json``) names, for each selection,
+every test case that a documented example is tested by and every census and guard test. Each of
+them must be present in the report and passed (not skipped, failed or errored); an id the report
+does not hold is a failure. For the install, installer, release-docs and Windows selections the
+report must hold exactly those cases, so a case that is added to the module but not to the
+registry fails too. The default selection is checked for the registered ids only, so unrelated
+skips in the suite do not affect it.
 
 The report also says which registry entries each case read and consumed: the ``docs_refs``
 property that ``tests/docs/recording.py`` writes into the ``testcase`` element, a list of
@@ -37,7 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = REPO_ROOT / "tests" / "docs" / "registry.json"
 
 #: Selections whose report must hold exactly the registered cases.
-EXACT_SELECTIONS = frozenset({"external", "docs_release", "windows"})
+EXACT_SELECTIONS = frozenset({"external", "docs_release", "installer", "windows"})
 
 #: The report property that carries the references a case read, space separated.
 REFS_PROPERTY = "docs_refs"

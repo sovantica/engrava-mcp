@@ -34,6 +34,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from tests.docs.harness import SYSTEM_DIRS, hermetic_env
+from tests.docs.installer_run import run_command
 from tests.docs.registry import example
 from tests.docs.support import require_library_import
 
@@ -59,6 +60,9 @@ MIRROR_REQUIREMENT = "engrava-mcp[dev,hf,openai,ollama]"
 INSTALLER_FILES = frozenset({"RECORD", "INSTALLER", "REQUESTED", "direct_url.json"})
 
 COMMAND_TIMEOUT_SECONDS = 600
+
+#: How long the ``uv --version`` probe of a provisioned binary may take.
+UV_PROBE_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -113,11 +117,24 @@ def _run(
     return result
 
 
-def provisioned_uv(label: str) -> Path:
+def provisioned_uv(
+    label: str, *, work: Path | None = None, env: Mapping[str, str] | None = None
+) -> Path:
     """Return the provisioned ``uv`` binary of a case label and check its version.
 
+    The version probe is a bounded command in a session of its own (see
+    :func:`tests.docs.installer_run.run_command`): a stalled executable fails the call at its
+    deadline and its process group is killed.
+
+    Args:
+        label: The case label (``uv-floor`` or ``uv-newest``).
+        work: The directory the probe runs in; a run that owns a root gives one inside it, and
+            a temporary directory is used (and removed) when none is given.
+        env: The environment of the probe; a run gives its builder environment.
+
     Raises:
-        AssertionError: When the variable is unset or the binary is not the pinned version.
+        AssertionError: When the variable is unset, the binary is missing, does not answer in
+            time, or is not the pinned version.
 
     """
     variable = UV_VARIABLES[label]
@@ -125,14 +142,12 @@ def provisioned_uv(label: str) -> Path:
     assert value, f"{variable} is unset: provision uv {UV_VERSIONS[label]} and name its binary"
     binary = Path(value)
     assert binary.is_file(), f"{variable}={value} is not a file"
-    with tempfile.TemporaryDirectory(prefix="docs-uv-version-") as work:
-        reported = subprocess.run(  # noqa: S603
-            [str(binary), "--version"],
-            capture_output=True,
-            text=True,
-            check=True,
-            env={"PATH": "/usr/bin:/bin"},
-            cwd=work,
+    with tempfile.TemporaryDirectory(prefix="docs-uv-version-") as scratch:
+        reported = run_command(
+            [binary, "--version"],
+            env if env is not None else {"PATH": "/usr/bin:/bin"},
+            work if work is not None else Path(scratch),
+            timeout=UV_PROBE_TIMEOUT_SECONDS,
         ).stdout.split()[1]
     assert reported == UV_VERSIONS[label], (
         f"{variable} is uv {reported}, the case needs {UV_VERSIONS[label]}"
@@ -140,7 +155,7 @@ def provisioned_uv(label: str) -> Path:
     return binary
 
 
-def _copy_tree(source: Path, target: Path, names: Sequence[str]) -> None:
+def copy_tree(source: Path, target: Path, names: Sequence[str]) -> None:
     """Copy the named files and directories of a source tree into a build directory."""
     target.mkdir(parents=True)
     for name in names:
@@ -174,13 +189,13 @@ def build_index(root: Path, uv: Path) -> Index:
         root / "home",
         {"UV_NO_CONFIG": "1", "UV_CACHE_DIR": str(root / "uv-cache"), "PATH": _path(uv.parent)},
     )
-    _copy_tree(REPO_ROOT, root / "build-mcp", ["src", "pyproject.toml", "README.md", "LICENSE"])
+    copy_tree(REPO_ROOT, root / "build-mcp", ["src", "pyproject.toml", "README.md", "LICENSE"])
     _run([uv, "build", "--wheel", "--out-dir", wheelhouse, root / "build-mcp"], env, root)
     mcp_wheel = next(wheelhouse.glob("engrava_mcp-*.whl"))
 
     paired = Path(source)
     if paired.is_dir():
-        _copy_tree(
+        copy_tree(
             paired,
             root / "build-engrava",
             ["src", "pyproject.toml", "README.md", "LICENSE", "MANIFEST.in"],
@@ -520,7 +535,7 @@ def import_probe(python: Path, statement: str, env: Mapping[str, str], root: Pat
     assert located.is_relative_to(prefix), f"{location} lies outside {prefix}"
 
 
-def _wheel_members(wheel: Path) -> tuple[str, dict[str, bytes], list[list[str]], bytes]:
+def wheel_members(wheel: Path) -> tuple[str, dict[str, bytes], list[list[str]], bytes]:
     """Read a wheel: its dist-info name, every file, its RECORD rows and its METADATA."""
     with zipfile.ZipFile(wheel) as archive:
         files = {name: archive.read(name) for name in archive.namelist()}
@@ -530,7 +545,7 @@ def _wheel_members(wheel: Path) -> tuple[str, dict[str, bytes], list[list[str]],
     return dist_info, files, rows, files[f"{dist_info}/METADATA"]
 
 
-def _hash(content: bytes) -> str:
+def record_hash(content: bytes) -> str:
     """The RECORD form of a file's SHA-256."""
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(
         b"="
@@ -543,6 +558,7 @@ def check_provenance(
     scripts: Path,
     *,
     installer_files: Sequence[str] = (),
+    installer_scripts: Sequence[str] = (),
     editable: bool = False,
 ) -> None:
     """Check that the installed distribution is the staged wheel, in both directions.
@@ -558,10 +574,12 @@ def check_provenance(
         site: The environment's ``site-packages`` directory.
         scripts: The environment's scripts directory.
         installer_files: The uv-written ``.dist-info`` file names observed for the uv version.
+        installer_scripts: Names of scripts the installer writes beyond the wheel's entry points
+            (pip writes ``pip3.12`` beside ``pip``).
         editable: Whether the distribution is an editable install (its record, not its files).
 
     """
-    dist_info, files, rows, metadata = _wheel_members(wheel)
+    dist_info, files, rows, metadata = wheel_members(wheel)
     installed_info = site / dist_info
     assert installed_info.is_dir(), f"{installed_info} is not installed"
     assert (installed_info / "METADATA").read_bytes() == metadata, (
@@ -575,13 +593,15 @@ def check_provenance(
     for name, expected in staged.items():
         installed = site / name
         assert installed.is_file(), f"{name} of the staged wheel is not installed"
-        assert _hash(installed.read_bytes()) == expected, f"{name} differs from the staged wheel"
+        assert record_hash(installed.read_bytes()) == expected, (
+            f"{name} differs from the staged wheel"
+        )
     installed_rows = list(
         csv.reader((installed_info / "RECORD").read_text(encoding="utf-8").splitlines())
     )
     scripts_listed = _console_scripts(
         files.get(f"{dist_info}/entry_points.txt", b"").decode("utf-8"), scripts
-    )
+    ) | {scripts / name for name in installer_scripts}
     allowed_info = INSTALLER_FILES | set(installer_files)
     extra = []
     for row in installed_rows:
@@ -661,7 +681,7 @@ def extra_distributions(engrava_wheel: Path, extra: str) -> list[str]:
         The distribution names the extra requires.
 
     """
-    _info, _files, _rows, metadata = _wheel_members(engrava_wheel)
+    _info, _files, _rows, metadata = wheel_members(engrava_wheel)
     names = []
     for line in metadata.decode("utf-8").splitlines():
         if not line.startswith("Requires-Dist:"):

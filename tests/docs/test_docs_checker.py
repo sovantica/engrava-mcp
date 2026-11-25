@@ -100,11 +100,14 @@ def test_a_case_that_did_not_pass_is_a_problem(tmp_path: Path, outcome: str) -> 
     assert problems == [f"did not pass: {first}"]
 
 
-def test_an_unregistered_case_is_a_problem_in_an_exact_selection_only(tmp_path: Path) -> None:
-    """The install selection must hold exactly the registered cases; default may hold more."""
+@pytest.mark.parametrize("selection", ["external", "installer", "docs_release", "windows"])
+def test_an_unregistered_case_is_a_problem_in_an_exact_selection_only(
+    tmp_path: Path, selection: str
+) -> None:
+    """The install, installer, release and Windows selections hold exactly the registered cases."""
     extra = "tests/docs/test_docs_install.py::test_b"
     cases = [(case, "pass") for case in sorted(CASES)] + [(extra, "pass")]
-    assert _problems(tmp_path, cases) == [f"not in the registry: {extra}"]
+    assert _problems(tmp_path, cases, selection) == [f"not in the registry: {extra}"]
     assert _problems(tmp_path, cases, "default") == []
 
 

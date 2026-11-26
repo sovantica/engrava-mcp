@@ -25,8 +25,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from engrava import Priority, ThoughtRecord
+from engrava.domain.scope import first_pair_wins
 from mcp.server.mcpserver.exceptions import ToolError
 
+from engrava_mcp import errors
 from engrava_mcp.errors import _clear_and_value_message, _damaged_record_message
 from engrava_mcp.tools.thoughts import list_memory_impl, store_thought_impl
 from tests.scope_support import (
@@ -43,6 +45,8 @@ from tests.scope_support import (
 )
 
 if TYPE_CHECKING:
+    from types import ModuleType
+
     from engrava import SqliteEngravaCore
 
 #: What a refusal of a scope name says, after the tool prefix.
@@ -863,23 +867,96 @@ class TestARepeatedKeyIsReadAsEngravaReadsIt:
         assert "does not show the requested values" in error_text(result)
 
 
-DEEP = '{"x":' * 10000 + "0" + "}" * 10000
+#: The stored ``metadata_json`` the cases below plant, and the one text the injected decoder
+#: failure is raised for.  It is a JSON object with one key of its own and an integer value,
+#: so engrava reads the row as healthy.
+DECODER_PROBE = '{"decoder_probe":1}'
+
+
+class _DecoderProbe:
+    """Stands in for the JSON module bound in ``engrava_mcp.errors``.
+
+    ``loads`` injects a ``RecursionError`` for :data:`DECODER_PROBE` only.  Every other
+    ``loads`` call, and every ``dumps`` call, goes to the real module that was bound before the
+    replacement.  Each ``loads`` call is recorded.
+
+    Args:
+        real: The JSON module the replaced binding held.
+
+    """
+
+    def __init__(self, real: ModuleType) -> None:
+        self.real = real
+        self.real_loads = real.loads
+        self.calls: list[tuple[object, object]] = []
+
+    def loads(self, s: object, **options: Any) -> Any:  # noqa: ANN401 -- decoded JSON
+        """Record the call, inject the failure for the marked text, and decode any other text."""
+        self.calls.append((s, options.get("object_pairs_hook")))
+        if s == DECODER_PROBE:
+            msg = "maximum recursion depth exceeded while decoding a JSON object"
+            raise RecursionError(msg)
+        return self.real.loads(s, **options)
+
+    def dumps(self, obj: object, **options: Any) -> str:  # noqa: ANN401 -- dumps' own options
+        """Encode with the real module."""
+        return self.real.dumps(obj, **options)
+
+
+def _inject_decoder_failure(monkeypatch: pytest.MonkeyPatch) -> _DecoderProbe:
+    """Make the metadata decoder of ``engrava_mcp.errors`` fail on :data:`DECODER_PROBE`.
+
+    Only the module's own ``json`` binding is replaced, and only until the test ends.  The
+    shared ``json`` module is not touched.
+
+    Returns:
+        The replacement, with the record of its ``loads`` calls.
+
+    """
+    probe = _DecoderProbe(errors.json)
+    monkeypatch.setattr(errors, "json", probe)
+    return probe
+
+
+def _assert_the_injection_was_reached(probe: _DecoderProbe) -> None:
+    """Assert that the replacement was in place and met the marked text with the real hook.
+
+    The decoder passes ``first_pair_wins`` as ``object_pairs_hook``, so an equal callable that
+    is not that function is not accepted.
+    """
+    assert errors.json is probe
+    assert json.loads is probe.real_loads, "the shared json module was patched"
+    hooks = [hook for text, hook in probe.calls if text == DECODER_PROBE]
+    assert hooks, f"loads was never called with the marked text; its calls were {probe.calls!r}"
+    assert all(hook is first_pair_wins for hook in hooks), (
+        f"loads was called with the marked text and the hook {hooks!r}, not first_pair_wins"
+    )
 
 
 class TestAMetadataNestedTooDeeplyToDecode:
-    """A stored metadata_json that overflows the decoder is damaged, not a crash."""
+    """A stored metadata_json the decoder fails on is damaged, not a crash.
+
+    The failure is injected, not provoked.  Whether a nested value overflows the decoder
+    depends on the interpreter build and on the stack of the thread that decodes, so no fixed
+    depth overflows it on every Python.  Each case plants :data:`DECODER_PROBE` and replaces
+    the JSON module bound in ``engrava_mcp.errors`` with one whose ``loads`` injects a
+    ``RecursionError`` for that text.  The store, the hook argument and the tools' own error
+    handling are the real ones.
+    """
 
     async def test_the_read_back_after_a_commit_says_the_confirming_read_failed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        probe = _inject_decoder_failure(monkeypatch)
         async with open_store() as store:
             await _seed_pair(store)
 
-            async def _deepen() -> None:
-                await set_metadata_json(store, TARGET, DEEP)
+            async def _plant_the_marked_text() -> None:
+                await set_metadata_json(store, TARGET, DECODER_PROBE)
 
-            fail_after_commit(store, monkeypatch, before=_deepen)
+            fail_after_commit(store, monkeypatch, before=_plant_the_marked_text)
             result = await _update(store, metadata={"y": 2})
+        _assert_the_injection_was_reached(probe)
         assert result.is_error is True
         assert error_text(result) == (
             "Error executing tool update_thought: Whether the change to 'target' is in place "
@@ -890,21 +967,23 @@ class TestAMetadataNestedTooDeeplyToDecode:
     async def test_the_scope_carry_read_gives_the_damaged_record_message_and_writes_nothing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        probe = _inject_decoder_failure(monkeypatch)
         async with open_store() as store:
             await _seed_pair(store)
             real = store.get_thought_versioned
 
-            async def _deepen_after_the_token(thought_id: str) -> Any:  # noqa: ANN401 -- engrava's
+            async def _plant_after_the_token(thought_id: str) -> Any:  # noqa: ANN401 -- engrava's
                 versioned = await real(thought_id)
-                await set_metadata_json(store, thought_id, DEEP)
+                await set_metadata_json(store, thought_id, DECODER_PROBE)
                 return versioned
 
-            monkeypatch.setattr(store, "get_thought_versioned", _deepen_after_the_token)
+            monkeypatch.setattr(store, "get_thought_versioned", _plant_after_the_token)
             result = await _update(store, metadata={"y": 2})
             row = await store._db.execute_fetchall(
                 "SELECT metadata_json FROM thought WHERE thought_id = ?", (TARGET,)
             )
+        _assert_the_injection_was_reached(probe)
         assert error_text(result) == (
             f"Error executing tool update_thought: {_damaged_record_message('thought')}"
         )
-        assert row[0][0] == DEEP
+        assert row[0][0] == DECODER_PROBE

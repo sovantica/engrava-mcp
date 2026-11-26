@@ -4147,8 +4147,7 @@ def _assert_damaged_record_message(text: str, *, subject: str) -> None:
 class TestCorruptRecord:
     """A stored record engrava cannot decode reaches the client as a curated message.
 
-    The damage never comes from engrava: it is a hand-edited or damaged database
-    file. The message depends on the kind of record alone, and none of the stored
+    The message depends on the kind of record alone, and none of the stored
     bytes, the record's id, the damaged column or the decoding failure's type name
     reaches the wire.
     """
@@ -4179,7 +4178,7 @@ class TestCorruptRecord:
         text = str(excinfo.value)
         assert text.startswith(subject)
         assert _DAMAGED_BYTES_MARKER not in text
-        assert "repair" in text
+        assert "whoever operates this server" in text
         _assert_no_leak(text)
 
     async def test_get_thought_on_a_damaged_thought(self, store: SqliteEngravaCore) -> None:

@@ -115,14 +115,13 @@ model / key), which the server needs to embed a *new query* at search time for
 semantic search. With only `ENGRAVA_DB_PATH` set, the server emits a startup
 warning that semantic search is inert and points you at `ENGRAVA_MCP_CONFIG`.
 
-At search time, the server embeds the query with the provider this `yaml`
-declares. Whether this server's writes embed anything is decided by the same
-`yaml`'s `embeddings.auto_embed`, which Engrava leaves off by default. With it
+The provider this `yaml` declares is also the one that embeds search queries.
+The same `yaml`'s `embeddings.auto_embed` is off by default. With it
 off, a thought created through `store_thought` gets no embedding, so
 `search_memory`'s vector ranking cannot match it — its keyword ranking still
 can — and an `update_thought` leaves whatever embedding the thought already had
-as it was, not refreshed. With it on, creating a thought, or changing its
-`essence` or `content`, also calls the provider.
+as it was, not refreshed. With it on and an embedding provider configured, creating a
+thought, or changing its `essence` or `content`, also calls the provider.
 
 ### Store-hook extensions need the config path
 
@@ -328,7 +327,9 @@ carries a `filtered` block that repeats the filters you sent. One limit: keyword
 scores are computed over the whole store, so a thought a filter excludes can still change
 an included thought's keyword score, and with it which included thoughts are returned and
 in what order; it never appears in the results. Every filter is applied before the order,
-the limit and the offset, so pages stay full and partition the matching thoughts.
+the limit and the offset, so a page is full whenever enough matching thoughts remain, and
+consecutive pages select each matching stored row once while the matching rows and their
+order do not change between them.
 Provenance is an unverified hint recorded by whoever wrote the thought, not an identity
 this server checks, and no tool of this server writes it, so on a store written only
 through this server provenance_filter matches nothing.
@@ -355,8 +356,10 @@ matching thoughts or distinct units exist.
 
 `list_edges` also accepts `scopes`, which keeps only edges whose two endpoints both exist
 and are in one of the listed scopes, and `offset`; the response carries the `limit` and
-`offset` that were applied. Every filter is applied before the limit and the offset, so
-pages stay full and partition the matching edges.
+`offset` that were applied. Every filter is applied before the limit and the offset, so a
+page is full whenever enough matching edges remain, and consecutive pages select each
+matching stored row once while the matching rows and their order do not change between
+them.
 `engrava://recent/{+scopes}` and the `scopes` argument of `summarize_recent_memory` read
 the most recently written or changed thoughts of the scopes you name: scope names, or
 `_default` for the default scope, separated by commas, as in `role-a,_default`.

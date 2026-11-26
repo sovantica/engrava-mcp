@@ -885,8 +885,8 @@ def words_of(started: Startup, row: Row, mode: str) -> str:
 def stamped_version(database: Path) -> int:
     """Read the ``user_version`` stamped on a database file, through a read-only connection.
 
-    The connection never creates a file, so a database that is not there is an error, not an
-    empty database made on the spot whose version reads as 0.
+    The connection never creates the database file, so a database that is not there is an error,
+    not an empty database made on the spot whose version reads as 0.
 
     Args:
         database: The file.

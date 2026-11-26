@@ -284,9 +284,10 @@ async def resolve_store(
     A read-write server opens the store with :func:`engrava.open_store`
     (:data:`DB_PATH_ENV_VAR`) or :meth:`SqliteEngravaCore.from_config`
     (:data:`CONFIG_ENV_VAR`).  A read-only server opens the database with
-    :func:`engrava.open_read_only` on both routes: no file is created, the
-    journal mode is not changed and the schema is not migrated, and the store is
-    engrava's read-only view.
+    :func:`engrava.open_read_only` on both routes: the database file is not created,
+    the journal mode is not changed and the schema is not migrated, and the store is
+    engrava's read-only view. SQLite's ``-shm`` and ``-wal`` files may still appear
+    beside a WAL database in a writable directory.
 
     Logs two ``INFO`` records on the ``engrava_mcp`` logger for whichever route
     is taken: one immediately after the route is chosen, naming only the

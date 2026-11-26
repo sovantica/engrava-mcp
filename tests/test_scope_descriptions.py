@@ -109,8 +109,10 @@ FACTS = [
     (
         "list_memory",
         (
-            "Every filter is applied before the order, the limit and the offset, so pages stay "
-            "full and partition the matching thoughts."
+            "Every filter is applied before the order, the limit and the offset, so a page is "
+            "full whenever enough matching thoughts remain, and consecutive pages select each "
+            "matching stored row once while the matching rows and their order do not change "
+            "between them."
         ),
     ),
     (
@@ -124,8 +126,9 @@ FACTS = [
     (
         "list_edges",
         (
-            "Every filter is applied before the limit and the offset, so pages stay full and "
-            "partition the matching edges."
+            "Every filter is applied before the limit and the offset, so a page is full "
+            "whenever enough matching edges remain, and consecutive pages select each matching "
+            "stored row once while the matching rows and their order do not change between them."
         ),
     ),
     (

@@ -491,10 +491,12 @@ async def _read_after_veto(
     """Read once through ``store`` after a ``delete_thought`` veto and classify the result.
 
     engrava quarantines a connection when a failed write's own recovery fails,
-    and every later operation then raises ``ConnectionQuarantinedError``; one
-    read shows whether that happened. Any other failure of the read (a damaged
-    record, say) says nothing about the connection. The read runs with access
-    tracking suppressed, like this module's other diagnostic reads.
+    and an operation that then reaches the database through that connection
+    raises ``ConnectionQuarantinedError``. This function returns
+    ``"quarantined"`` when its one read raised that error, which does not show
+    which connection was quarantined. Any other failure of the read (an
+    undecodable record, say) says nothing about the connection. The read runs
+    with access tracking suppressed, like this module's other diagnostic reads.
     Cancellation propagates.
 
     Args:
@@ -526,13 +528,13 @@ async def _delete_thought_residual_message(store: SqliteEngravaCore, thought_id:
     a failure in either unwinds both and leaves the thought exactly as it
     was. But when the unwind's own ``ROLLBACK TO`` / ``RELEASE`` also fails,
     engrava can no longer prove that, and quarantines the connection instead
-    of guessing -- every later call then fails fast with
-    ``ConnectionQuarantinedError``. This function cannot always tell the two
-    cases apart from here, so -- mirroring :func:`_store_thought_busy_message`'s
-    shape -- it reads the attempted id back once and reports only what that
-    one read found, never a durability claim the read cannot support. The
-    read runs with access tracking suppressed, for the same reason that
-    function's own read does.
+    of guessing -- every later operation that reaches the database through it
+    then fails fast with ``ConnectionQuarantinedError``. This function cannot
+    always tell the two cases apart from here, so -- mirroring
+    :func:`_store_thought_busy_message`'s shape -- it reads the attempted id
+    back once and reports only what that one read found, never a durability
+    claim the read cannot support. The read runs with access tracking
+    suppressed, for the same reason that function's own read does.
 
     Args:
         store: The store to read ``thought_id`` back from.
@@ -1367,11 +1369,9 @@ def _damaged_record_message(record_kind: str | None) -> str:
     else:
         subject = "A stored value"
     return (
-        f"{subject} could not be read: part of its saved data is damaged, "
-        "which can happen when the database file was edited or damaged "
-        "outside engrava. Retrying will not help -- "
-        "the stored record needs to be repaired or restored by whoever "
-        "operates this server."
+        f"{subject} could not be read, because part of its saved data could "
+        "not be decoded. This can happen when the database file was edited or "
+        "damaged outside engrava. Report this to whoever operates this server."
     )
 
 
@@ -2211,16 +2211,14 @@ async def _tool_errors(  # noqa: C901, PLR0912, PLR0915
         )
         raise ToolError(msg) from exc
     except CorruptRecordError as exc:
-        # A stored thought or edge whose payload engrava cannot decode: it
-        # never comes from engrava itself, only from a hand-edited or damaged
-        # database file. The message is chosen by record_kind alone. Neither
-        # the record's id, nor the damaged columns, nor the decoding failures'
-        # type names are echoed: engrava keeps stored text out of its own
-        # message, and this server keeps the rest out of the wire as well.
-        # The message makes no claim about what else the call did: a search
-        # may already have staged access counts before hydration met the
-        # damaged row. Retrying cannot help, since the stored bytes do not
-        # change.
+        # A stored record or value engrava could not decode. The message is
+        # chosen by record_kind alone. Neither the record's id, nor the
+        # undecodable columns, nor the decoding failures' type names are
+        # echoed: engrava's own message leaves out the undecodable payload,
+        # and this server also keeps the record's id, the columns and the type
+        # names out of the wire. The message makes no claim about what else the
+        # call did: a search may already have staged access counts before
+        # hydration met the undecodable row.
         raise ToolError(_damaged_record_message(exc.record_kind)) from exc
     except _ResidualWriteError as exc:
         # store_thought only -- see the class docstring for why

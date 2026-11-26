@@ -385,9 +385,11 @@ def test_readme_says_which_writes_get_embedded(
     assert config.embeddings.auto_embed is False
 
     paragraph = _write_embedding_paragraph(readme)
-    assert "the server embeds the query with the provider this `yaml` declares" in paragraph
+    assert (
+        "The provider this `yaml` declares is also the one that embeds search queries"
+    ) in paragraph
     assert "`embeddings.auto_embed`" in paragraph
-    assert "leaves off by default" in paragraph
+    assert "is off by default" in paragraph
     assert "`store_thought` gets no embedding" in paragraph
     assert "`search_memory`'s vector ranking cannot match it" in paragraph
     assert "keyword ranking still can" in paragraph
@@ -396,7 +398,8 @@ def test_readme_says_which_writes_get_embedded(
         "as it was, not refreshed"
     ) in paragraph
     assert (
-        "creating a thought, or changing its `essence` or `content`, also calls the provider"
+        "With it on and an embedding provider configured, creating a thought, or changing "
+        "its `essence` or `content`, also calls the provider"
     ) in paragraph
 
 

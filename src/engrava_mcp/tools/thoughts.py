@@ -209,7 +209,8 @@ async def list_memory_impl(
     (:data:`_CYCLE_ORDERING_NOTE`).
     Every filter, the scope included, is applied in the store's query before the
     order, the limit and the offset, so a page is full whenever enough matching
-    thoughts remain and the pages partition the matches.
+    thoughts remain, and consecutive pages select each matching stored row once
+    while the matching rows and their order do not change between them.
     Unlike :func:`search_memory_impl` this is a plain
     browse: there is no relevance ranking and therefore no score.  It is
     the right tool when a caller wants an exhaustive, paginated slice of
@@ -237,10 +238,11 @@ async def list_memory_impl(
             recorded; no tool of this server writes it.
 
     Returns:
-        A dict with a ``thoughts`` list of JSON-serialisable thoughts
-        (highest cognitive cycle first), the ``count`` of thoughts on this
-        page, and the ``limit`` / ``offset`` that were applied so the
-        caller can drive pagination.
+        A dict with a ``thoughts`` list holding one JSON-serialisable thought
+        for each stored row the page selected, in that order (highest stored
+        cognitive cycle first), the ``count`` of thoughts on this page, and the
+        ``limit`` / ``offset`` that were applied so the caller can drive
+        pagination.
 
     Raises:
         OutOfRangeBoundError: If ``limit``, ``offset``, ``min_cycle``, or
@@ -440,9 +442,8 @@ async def _read_stored_scope(store: SqliteEngravaCore, thought_id: str) -> _Stor
     The scope comes from the stored row, through a ``FIND`` that runs no hook: the
     versioned record is what a configured ``on_retrieve`` hook produced, and a hook
     that changes or removes the scope would otherwise rewrite the stored one.  The
-    write is then guarded by the token, so a write by another caller in between makes
-    engrava refuse it and write nothing; a scope read after the token cannot be stale
-    for a write that succeeds.
+    write is then guarded by the token: when another caller's write in between
+    advanced the thought's revision, engrava refuses it and writes nothing.
 
     Args:
         store: The store to read from.

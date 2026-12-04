@@ -277,7 +277,7 @@ from pathlib import Path
 
 from engrava_mcp import server
 
-report = Path(sys.argv[1])
+report = Path(sys.argv.pop(1))
 real_resolve_route = server._resolve_route
 
 

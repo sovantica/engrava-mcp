@@ -758,7 +758,10 @@ class TestLifespanRecordsTheStore:
 
 
 class TestMainInstallsAndRestoresTheHandler:
-    """``main`` installs :func:`_on_sigint` first and restores what it replaced, once."""
+    """``main`` installs :func:`_on_sigint` before the server runs, once its arguments are read.
+
+    It restores what it replaced, once.
+    """
 
     def _record_signal_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, object]]:
         installed: list[tuple[int, object]] = []

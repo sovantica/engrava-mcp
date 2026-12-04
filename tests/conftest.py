@@ -7,6 +7,7 @@ thoughts.  Tools are exercised directly against this store.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -60,6 +61,16 @@ def make_thought(
         updated_cycle=0,
         source="test",
     )
+
+
+@pytest.fixture(autouse=True)
+def _launched_without_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every test the command line of a client's launch: the program name, no argument.
+
+    ``main`` reads ``sys.argv[1:]`` first and refuses what it does not know, so a test that
+    calls it in this process must not inherit pytest's own arguments.
+    """
+    monkeypatch.setattr(sys, "argv", ["engrava-mcp"])
 
 
 @pytest.fixture

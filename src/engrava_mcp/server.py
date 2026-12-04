@@ -154,6 +154,7 @@ mutation logic unit-testable without a running server.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import importlib.metadata
@@ -289,7 +290,7 @@ from engrava_mcp.tools.thoughts import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterator, Sequence
     from types import FrameType
 
     from mcp.server.mcpserver import MCPServer
@@ -848,11 +849,118 @@ def build_server(
     return server
 
 
+#: The width, in characters, the ``--help`` text is laid out at.  Fixed, so the text is the
+#: same whatever the width of the terminal or the value of ``COLUMNS``.
+_HELP_WIDTH = 80
+
+
+#: The ``--help`` description.  Written out line by line: the formatter keeps it as it is.
+_HELP_DESCRIPTION = (
+    "Serve an engrava memory store to an MCP client over stdio. The client starts\n"
+    f"this command and sets its environment: {DB_PATH_ENV_VAR} or {CONFIG_ENV_VAR}\n"
+    "is required."
+)
+
+
+#: The variables ``--help`` lists, each with what it does, in the order ``server.json``
+#: declares them.
+_HELP_ENVIRONMENT = (
+    (DB_PATH_ENV_VAR, "the SQLite database file; use an absolute path"),
+    (CONFIG_ENV_VAR, f"an engrava.yaml; takes precedence over {DB_PATH_ENV_VAR}"),
+    (READ_ONLY_ENV_VAR, "1, true or yes: no write tools; opens the database read-only"),
+    (DEBUG_ENV_VAR, "1, true or yes: detailed startup diagnostics; logs show paths"),
+)
+
+
+#: The width of the variable names column of the ``--help`` text: the longest name.
+_HELP_NAME_WIDTH = max(len(name) for name, _ in _HELP_ENVIRONMENT)
+
+
+#: The ``--help`` text below the options: the variables, then where the documentation is.
+_HELP_EPILOG = "\n".join(
+    [
+        "environment variables:",
+        *(f"  {name:<{_HELP_NAME_WIDTH}}  {meaning}" for name, meaning in _HELP_ENVIRONMENT),
+        "",
+        "Documentation: https://docs.engrava.ai/guides/mcp/",
+    ]
+)
+
+
+#: The message of a command line that argparse accepts but that is not exactly one of the four
+#: arguments the program answers.
+_ONE_ARGUMENT_MESSAGE = "give only one of -h, --help, -V or --version"
+
+
+class _FixedWidthHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Lay the help out at :data:`_HELP_WIDTH` and keep the description and epilog as written."""
+
+    def __init__(self, prog: str) -> None:
+        super().__init__(prog, width=_HELP_WIDTH)
+
+
+def _answer_command_line(arguments: Sequence[str]) -> None:
+    """Answer the command line, or return when it holds no argument.
+
+    The help and the version are chosen on the argument list as given, never on
+    the flags argparse parses from it, so a cluster such as ``-hh`` or ``-VV`` is
+    refused like any other list that is not exactly one of ``-h``, ``--help``,
+    ``-V`` and ``--version``.  The parser does not use argparse's own ``help`` and
+    ``version`` actions: they exit as soon as they are met, before argparse has
+    rejected the rest of the line, so ``--bogus --help`` would exit 0.
+
+    Args:
+        arguments: The command line without the program name.
+
+    Raises:
+        SystemExit: Always, for a non-empty list.  With status 0 after the help
+            text or the version line was written to standard output; with
+            status 2 after a usage line and an error message were written to
+            standard error.
+
+    """
+    if not arguments:
+        return
+    parser = argparse.ArgumentParser(
+        prog="engrava-mcp",
+        description=_HELP_DESCRIPTION,
+        epilog=_HELP_EPILOG,
+        formatter_class=_FixedWidthHelpFormatter,
+        add_help=False,
+        allow_abbrev=False,
+    )
+    parser.add_argument("-h", "--help", action="store_true", help="show this help message and exit")
+    parser.add_argument(
+        "-V", "--version", action="store_true", help="show program's version number and exit"
+    )
+    given = list(arguments)
+    parser.parse_args(given)
+    if given in (["-h"], ["--help"]):
+        parser.print_help()
+        raise SystemExit(0)
+    if given in (["-V"], ["--version"]):
+        try:
+            engrava_version = importlib.metadata.version("engrava")
+        except importlib.metadata.PackageNotFoundError:
+            engrava_version = _UNKNOWN_VERSION
+        sys.stdout.write(f"engrava-mcp {_server_version()} (engrava {engrava_version})\n")
+        raise SystemExit(0)
+    parser.error(_ONE_ARGUMENT_MESSAGE)
+
+
 def main() -> None:
     """Run the engrava MCP server over stdio.
 
-    Installs :func:`_on_sigint` as the SIGINT handler before anything else
-    runs and restores the disposition it replaced, once, in a ``finally``
+    Reads ``sys.argv[1:]`` first, before any launch work.  ``-h`` or ``--help`` alone
+    prints the usage and the environment variables to standard output and exits 0;
+    ``-V`` or ``--version`` alone prints the engrava-mcp and engrava versions and exits 0;
+    any other argument ends the process with status 2, nothing on standard output and
+    a usage line and an error message on standard error.  In those cases no SIGINT
+    handler is installed, no store is resolved, no configuration file or database is
+    opened and standard input is not read.  With no argument it serves, as described next.
+
+    Installs :func:`_on_sigint` as the SIGINT handler before the server runs
+    and restores the disposition it replaced, once, in a ``finally``
     around everything after the install, whether the server ends normally or
     by an exception.  A soft warning is emitted next if the installed engrava
     version is outside the tested range, then the server is built with
@@ -882,6 +990,7 @@ def main() -> None:
     unchanged, so an unanticipated failure still shows its full detail
     rather than being silently flattened into a misleading one-liner.
     """
+    _answer_command_line(sys.argv[1:])
     _sigint_state.reset()
     previous_disposition = signal.signal(signal.SIGINT, _on_sigint)
     # Installed before anything is built and kept until main returns, so the SDK's own

@@ -67,7 +67,7 @@ from engrava_mcp.provider import (
     DEBUG_ENV_VAR,
     READ_ONLY_ENV_VAR,
     _debug_enabled,
-    _read_only_enabled,
+    _read_only_setting,
 )
 
 if TYPE_CHECKING:
@@ -172,10 +172,21 @@ _NO_STORE_CONFIGURED_MESSAGE = (
 class StoreResolutionError(RuntimeError):
     """Raised when no store can be resolved from the environment.
 
+    Also raised when :data:`~engrava_mcp.provider.READ_ONLY_ENV_VAR` holds a value that
+    is not understood, because the store cannot be opened in a mode nobody chose.
+
     Args:
         message: Human-readable description of the resolution failure.
 
     """
+
+
+#: What :func:`_read_only_enabled` raises, and what a start that stops for it writes
+#: after the program name.  The value is not repeated: it is the caller's own text.
+_READ_ONLY_VALUE_NOT_ACCEPTED = (
+    f"{READ_ONLY_ENV_VAR} is set to a value it does not accept. Set it to 1, true or yes to "
+    "open the store read-only, or to 0, false or no, or leave it empty, to open it read-write."
+)
 
 
 @dataclass(frozen=True)
@@ -272,6 +283,29 @@ def _active_route() -> _ActiveRoute | None:
     return None
 
 
+def _read_only_enabled() -> bool:
+    """Report whether the environment asks for a read-only server.
+
+    The one function that decides it.  Surrounding whitespace and case are ignored:
+    ``1``, ``true`` or ``yes`` is read-only; an unset variable, an empty value (or only
+    whitespace), ``0``, ``false`` or ``no`` is read-write.  Any other value is refused,
+    because a safety switch that is set and not understood must not open a read-write
+    store.
+
+    Returns:
+        ``True`` for a read-only deployment, ``False`` for a read-write one.
+
+    Raises:
+        StoreResolutionError: If the variable is set to a value that is not understood.
+            The message does not repeat the value.
+
+    """
+    setting = _read_only_setting()
+    if setting is None:
+        raise StoreResolutionError(_READ_ONLY_VALUE_NOT_ACCEPTED)
+    return setting
+
+
 async def resolve_store(
     *, read_only: bool | None = None, redactor: PathRedactor | None = None
 ) -> ResolvedStore:
@@ -299,10 +333,11 @@ async def resolve_store(
 
     Args:
         read_only: Whether to open the database read-only.  ``None`` reads the
-            environment through :func:`~engrava_mcp.provider._read_only_enabled`,
-            the one function that decides it; ``build_server`` reads it once and
+            environment through :func:`_read_only_enabled`, the one function that
+            decides it, before the route is read; ``build_server`` reads it once and
             passes it, so the tool set it registers and the store it opens
-            cannot disagree.
+            cannot disagree.  A given ``True`` or ``False`` is used as it is and the
+            variable is not read.
         redactor: When given, told the database path and the configuration path
             as soon as they are known, so log records carrying either are
             redacted (see :class:`~engrava_mcp.redaction.PathRedactor`).
@@ -312,7 +347,10 @@ async def resolve_store(
         store and, with it, the connection it owns.
 
     Raises:
-        StoreResolutionError: If neither environment variable is set.
+        StoreResolutionError: If neither environment variable is set, or if
+            ``read_only`` is ``None`` and :data:`~engrava_mcp.provider.READ_ONLY_ENV_VAR`
+            holds a value that is not understood.  The second is raised before the
+            route is read and before anything is opened.
         ConfigError: If the configured ``engrava.yaml`` is invalid.
         ReadOnlyOpenError: A read-only open of a file that does not exist, or of
             a WAL database in a directory this process cannot write.
@@ -320,9 +358,9 @@ async def resolve_store(
             schema, or any open of one written by a newer engrava.
 
     """
-    route = _active_route()
     if read_only is None:
         read_only = _read_only_enabled()
+    route = _active_route()
     return await _resolve_route(route=route, read_only=read_only, redactor=redactor)
 
 

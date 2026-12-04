@@ -1,9 +1,13 @@
 """Holds the active store for a running server, and its environment switches.
 
-Two independent environment switches live here, both booleans parsed the same
-way (:func:`_env_var_enabled`): :data:`READ_ONLY_ENV_VAR`, which governs which
-tools register, and :data:`DEBUG_ENV_VAR`, which governs how much detail a
-startup failure prints (see :mod:`engrava_mcp.config`).
+Two independent environment switches live here, both read the same way (surrounding
+whitespace removed, case ignored; :func:`_normalised_value`): :data:`READ_ONLY_ENV_VAR`,
+which governs which tools register and how the store opens, and :data:`DEBUG_ENV_VAR`,
+which governs how much detail a startup failure prints (see :mod:`engrava_mcp.config`).
+The read-only switch is a safety switch, so a value it does not understand is not
+read as "off": :func:`_read_only_setting` reports it, and the start stops for it (see
+:func:`engrava_mcp.config._read_only_enabled`).  The debug switch fails closed, so a value
+it does not understand means off.
 """
 
 from __future__ import annotations
@@ -31,9 +35,15 @@ DEBUG_ENV_VAR = "ENGRAVA_MCP_DEBUG"
 
 
 #: Values that enable read-only mode or debug mode (compared
-#: case-insensitively after stripping surrounding whitespace).  Any other
-#: value — including unset or empty — leaves the corresponding switch off.
+#: case-insensitively after stripping surrounding whitespace).  For debug mode any
+#: other value, including unset or empty, leaves the switch off.  For read-only mode
+#: only :data:`_READ_ONLY_FALSY_VALUES` leave it off, and any value outside both sets is
+#: not understood.
 READ_ONLY_TRUTHY_VALUES = frozenset({"1", "true", "yes"})
+
+#: Values that leave read-only mode off, compared like the truthy values.  The empty
+#: string stands for a variable that is unset, empty or only whitespace.
+_READ_ONLY_FALSY_VALUES = frozenset({"", "0", "false", "no"})
 
 
 class StoreProvider:
@@ -118,14 +128,27 @@ class StoreProvider:
         return self._read_store
 
 
+def _normalised_value(name: str) -> str:
+    """Read the environment variable ``name`` the way both switches read theirs.
+
+    Args:
+        name: The environment variable to read.
+
+    Returns:
+        The value with surrounding whitespace removed and lower-cased; the empty
+        string when the variable is unset.
+
+    """
+    return os.environ.get(name, "").strip().lower()
+
+
 def _env_var_enabled(name: str) -> bool:
     """Report whether the environment variable ``name`` is set to a truthy value.
 
-    Reads ``name`` and compares it against :data:`READ_ONLY_TRUTHY_VALUES`
-    after stripping surrounding whitespace and lower-casing.  An unset or
-    empty value compares ``False``.  Shared by :func:`_read_only_enabled` and
-    :func:`_debug_enabled` so the two switches can never parse their value
-    differently.
+    Compares the variable against :data:`READ_ONLY_TRUTHY_VALUES` after
+    :func:`_normalised_value`.  An unset or empty value compares ``False``, and so
+    does every value that is not truthy.  Used by :func:`_debug_enabled`, whose
+    switch fails closed.
 
     Args:
         name: The environment variable to read.
@@ -135,19 +158,26 @@ def _env_var_enabled(name: str) -> bool:
         otherwise ``False``.
 
     """
-    raw = os.environ.get(name, "")
-    return raw.strip().lower() in READ_ONLY_TRUTHY_VALUES
+    return _normalised_value(name) in READ_ONLY_TRUTHY_VALUES
 
 
-def _read_only_enabled() -> bool:
-    """Report whether the server should expose a read-only surface.
+def _read_only_setting() -> bool | None:
+    """Report what :data:`READ_ONLY_ENV_VAR` asks for, or that it is not understood.
 
     Returns:
-        ``True`` when the environment requests a read-only surface,
-        otherwise ``False``.
+        ``True`` for a value in :data:`READ_ONLY_TRUTHY_VALUES` (read-only),
+        ``False`` for a value in :data:`_READ_ONLY_FALSY_VALUES` or an unset
+        variable (read-write), and ``None`` for any other value.  The caller decides
+        what a value that is not understood means; a safety switch must not read it
+        as "off".
 
     """
-    return _env_var_enabled(READ_ONLY_ENV_VAR)
+    value = _normalised_value(READ_ONLY_ENV_VAR)
+    if value in READ_ONLY_TRUTHY_VALUES:
+        return True
+    if value in _READ_ONLY_FALSY_VALUES:
+        return False
+    return None
 
 
 def _debug_enabled() -> bool:

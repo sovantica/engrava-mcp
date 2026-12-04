@@ -172,12 +172,15 @@ from engrava import ReadOnlyEngrava
 
 from engrava_mcp._compat import warn_if_engrava_out_of_range
 from engrava_mcp.config import (
+    _READ_ONLY_VALUE_NOT_ACCEPTED,
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
     ResolvedStore,
+    StoreResolutionError,
     _active_route,
     _describe_resolution_failure,
     _known_database_path,
+    _read_only_enabled,
     _resolve_route,
     _startup_failure_marker,
     _StartupResolutionError,
@@ -243,7 +246,6 @@ from engrava_mcp.provider import (
     READ_ONLY_TRUTHY_VALUES,
     StoreProvider,
     _debug_enabled,
-    _read_only_enabled,
 )
 from engrava_mcp.redaction import PathRedactor, redacting_log_records
 from engrava_mcp.refusals import CuratedMCPServer
@@ -701,15 +703,22 @@ def build_server(
     Returns:
         A configured :class:`MCPServer` server ready to ``run()``.
 
+    Raises:
+        StoreResolutionError: If :data:`READ_ONLY_ENV_VAR` holds a value that is not
+            understood (see :func:`engrava_mcp.config._read_only_enabled`).  Nothing
+            has been set up and no store is resolved.
+
     """
-    _quiet_http_client_logging()
-    provider = StoreProvider()
     # Read once and reuse: this decides both how the store is opened (in
-    # resolve_store) and which tools register (in register_tools). Calling
+    # _resolve_route) and which tools register (in register_tools). Calling
     # _read_only_enabled() twice and independently would let the two disagree if
     # the environment changed between build_server() and serving: read-only
-    # registration paired with a read-write store, or the reverse.
+    # registration paired with a read-write store, or the reverse.  It is read
+    # first, so a value that is not understood stops the build before anything is
+    # set up.
     read_only = _read_only_enabled()
+    _quiet_http_client_logging()
+    provider = StoreProvider()
     redactor = log_redactor if log_redactor is not None else PathRedactor()
     install_factory = redact_log_paths and log_redactor is None
 
@@ -957,7 +966,13 @@ def main() -> None:
     any other argument ends the process with status 2, nothing on standard output and
     a usage line and an error message on standard error.  In those cases no SIGINT
     handler is installed, no store is resolved, no configuration file or database is
-    opened and standard input is not read.  With no argument it serves, as described next.
+    opened and standard input is not read.  With no argument it checks
+    :data:`READ_ONLY_ENV_VAR` next: a value that is not understood (anything but 1, true or
+    yes, or 0, false, no or empty, surrounding whitespace and case ignored) ends the process
+    with status 1 and, by default, one line on standard error, which does not repeat the
+    value; with :data:`DEBUG_ENV_VAR` on, the traceback follows that line.  This is done
+    before anything else, the engrava compatibility warning included.  With a value that is
+    understood it serves, as described next.
 
     Installs :func:`_on_sigint` as the SIGINT handler before the server runs
     and restores the disposition it replaced, once, in a ``finally``
@@ -991,6 +1006,7 @@ def main() -> None:
     rather than being silently flattened into a misleading one-liner.
     """
     _answer_command_line(sys.argv[1:])
+    _refuse_unaccepted_read_only_value()
     _sigint_state.reset()
     previous_disposition = signal.signal(signal.SIGINT, _on_sigint)
     # Installed before anything is built and kept until main returns, so the SDK's own
@@ -1005,6 +1021,43 @@ def main() -> None:
             _run_server(redactor)
     finally:
         signal.signal(signal.SIGINT, previous_disposition)
+
+
+def _write_start_failure(summary: str, exc: BaseException) -> None:
+    """Write the one line a start that stops says, and the traceback when debugging.
+
+    A logger's reach depends on the embedding application's own logging configuration
+    (see ``resolve_store``'s own INFO records); a fatal startup diagnostic the user must
+    see cannot depend on that, so it is printed directly rather than logged.
+
+    Args:
+        summary: The line to write to standard error.
+        exc: The failure; its traceback follows the line when :data:`DEBUG_ENV_VAR` is on.
+
+    """
+    print(summary, file=sys.stderr)  # noqa: T201 -- see the docstring above
+    if _debug_enabled():
+        traceback.print_exception(exc, file=sys.stderr)
+
+
+def _refuse_unaccepted_read_only_value() -> None:
+    """Stop the start, by default with one line and status 1, if the read-only value is refused.
+
+    It runs before anything else is done for a launch: no signal handler is installed,
+    nothing is resolved, no configuration file or database is opened or created and
+    standard input is not read.  The value is not repeated in the line.  With
+    :data:`DEBUG_ENV_VAR` on, the traceback follows the line.
+
+    Raises:
+        SystemExit: With status 1, after the line was written to standard error, when
+            :data:`READ_ONLY_ENV_VAR` holds a value that is not understood.
+
+    """
+    try:
+        _read_only_enabled()
+    except StoreResolutionError as exc:
+        _write_start_failure(f"engrava-mcp: {_READ_ONLY_VALUE_NOT_ACCEPTED}", exc)
+        raise SystemExit(1) from exc
 
 
 def _run_server(redactor: PathRedactor) -> None:
@@ -1035,13 +1088,7 @@ def _run_server(redactor: PathRedactor) -> None:
             summary = _describe_resolution_failure(exc)
             if summary is None:
                 raise
-            # A logger's reach depends on the embedding application's own logging
-            # configuration (see resolve_store's own INFO records); a fatal
-            # startup diagnostic the user must see cannot depend on that, so it
-            # is printed directly rather than logged.
-            print(summary, file=sys.stderr)  # noqa: T201 -- see comment above
-            if _debug_enabled():
-                traceback.print_exception(exc, file=sys.stderr)
+            _write_start_failure(summary, exc)
         finally:
             signal.signal(signal.SIGINT, previous_disposition)
         raise SystemExit(1) from exc

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from engrava_mcp.config import StoreResolutionError
 from engrava_mcp.server import (
     DEBUG_ENV_VAR,
     READ_ONLY_ENV_VAR,
@@ -94,10 +95,18 @@ class TestTruthyParsing:
         monkeypatch.setenv(READ_ONLY_ENV_VAR, value)
         assert _read_only_enabled() is True
 
-    @pytest.mark.parametrize("value", ["0", "false", "no", "off", "", "  ", "maybe"])
+    @pytest.mark.parametrize("value", ["0", "false", "no", "", "  "])
     def test_falsy_values_keep_writes(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
         monkeypatch.setenv(READ_ONLY_ENV_VAR, value)
         assert _read_only_enabled() is False
+
+    @pytest.mark.parametrize("value", ["off", "maybe"])
+    def test_values_that_are_not_understood_are_refused(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv(READ_ONLY_ENV_VAR, value)
+        with pytest.raises(StoreResolutionError):
+            _read_only_enabled()
 
     def test_unset_keeps_writes(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)

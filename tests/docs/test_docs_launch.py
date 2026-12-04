@@ -20,7 +20,7 @@ import aiosqlite
 import pytest
 from engrava import open_store
 
-from engrava_mcp.config import resolve_store
+from engrava_mcp.config import DB_PATH_ENV_VAR, resolve_store
 from tests.conftest import make_thought
 from tests.docs.harness import (
     McpProcess,
@@ -67,7 +67,11 @@ SPELLINGS = {
 }
 
 #: For each client block: its root key and whether it is a VS Code ``servers`` object.
-CLIENT_BLOCKS = {"R4": ("mcpServers", False), "R5": ("servers", True)}
+CLIENT_BLOCKS = {
+    "R4": ("mcpServers", False),
+    "R5": ("servers", True),
+    "R11": ("mcpServers", False),
+}
 
 
 def _entry_of(ref: str) -> tuple[dict[str, object], bool]:
@@ -117,6 +121,56 @@ def test_client_block_launches_the_server_and_a_write_lands(ref: str, tmp_path: 
         assert process.close() == 0
 
     assert thought_count(tmp_path / "memory.db") == 1
+
+
+def test_the_opening_client_entry_is_the_uvx_launch_on_the_database_variable() -> None:
+    """The entry for Cursor and Claude Desktop runs ``uvx engrava-mcp`` with one variable.
+
+    The block is read in full: its one root key is ``mcpServers``, its one entry is ``engrava``,
+    and the entry holds ``command``, ``args`` and ``env`` and nothing else. ``env`` holds the
+    server's own database variable with the placeholder path that the paragraph below the block
+    names.
+    """
+    entry_json, vscode = _entry_of("R11")
+    assert not vscode
+    assert set(entry_json) == {"command", "args", "env"}
+    entry = validate_client_entry(entry_json, vscode=vscode)
+    assert (entry.command, entry.args) == ("uvx", (console_script(),))
+    placeholder = example("R11.path")
+    assert placeholder.text == placeholder.entry.approved
+    assert PurePosixPath(placeholder.text).is_absolute()
+    assert dict(entry.env) == {DB_PATH_ENV_VAR: placeholder.text}
+
+
+def test_the_opening_client_entry_starts_the_server_and_creates_the_database_file(
+    tmp_path: Path,
+) -> None:
+    """The documented env, its placeholder replaced by a case path, starts a server that stores.
+
+    ``uvx engrava-mcp`` runs the console script of this package, so the case runs that console
+    script from the test environment with the entry's ``env``, as a client would give it. The
+    database file does not exist before the server starts, and the write lands in the file the
+    server created.
+    """
+    entry_json, vscode = _entry_of("R11")
+    entry = validate_client_entry(entry_json, vscode=vscode)
+    assert (entry.command, entry.args) == ("uvx", (console_script(),))
+    placeholder = example("R11.path")
+    assert dict(entry.env) == {DB_PATH_ENV_VAR: placeholder.text}
+
+    database = tmp_path / "memory.db"
+    assert not database.exists()
+    adapted = adapt_placeholder(entry, placeholder.text, str(database))
+    env = client_environment(adapted, tmp_path / "home")
+    assert sorted(key for key in env if key.startswith("ENGRAVA_")) == [DB_PATH_ENV_VAR]
+    command = resolve_in_environment(console_script(), env)
+
+    with McpProcess([command, *entry.args[1:]], env, tmp_path / "cwd") as process:
+        _write_one_thought(process)
+        assert process.close() == 0
+
+    assert database.is_file()
+    assert thought_count(database) == 1
 
 
 def test_file_name_spans_label_the_block_they_stand_before() -> None:

@@ -21,6 +21,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
+from engrava_mcp.config import DB_PATH_ENV_VAR
 from tests.docs.harness import hermetic_env
 from tests.docs.registry import (
     REPO_ROOT,
@@ -39,9 +40,11 @@ from tests.docs.support import (
     engrava_requirement,
     import_statement,
     in_migration_table,
+    json_fence,
     migration_example,
     pyproject,
     use_documents,
+    validate_client_entry,
     with_cell,
     workflow,
 )
@@ -71,6 +74,42 @@ def test_the_compile_option_is_the_one_option_of_the_recommended_install() -> No
 def test_the_import_statement_is_exactly_one_import_of_the_library() -> None:
     """``import engrava`` is one plain import statement of the engrava module."""
     assert import_statement(example("I4")) == "import engrava"
+
+
+# ----- the one-liner of the opening section -----------------------------------------------------
+
+
+def test_the_claude_code_one_liner_names_the_scope_the_database_and_the_launch() -> None:
+    """The one command adds the server for every project, on the variable the server reads.
+
+    The command is read from the document and is not run: running it needs the Claude Code CLI.
+    It has the form ``claude mcp add --scope S NAME -e VARIABLE=VALUE -- LAUNCH``. The name stands
+    before ``-e``, whose values run on until the next option, and the launch is what follows
+    ``--``. The variable is the one the server reads, the value is the placeholder that the client
+    entry below the command holds too, and the launch is the one the opening section documents.
+    """
+    assert commands_of("R10") == ["R10.c1"], "the block holds the one command and no other"
+    assert example("R10").item.language == "bash"
+    argv = example("R10.c1").argv
+    assert argv[:3] == ["claude", "mcp", "add"]
+    assert "--" in argv, f"the command does not separate the launch with '--': {argv}"
+    separator = argv.index("--")
+    options, launch = argv[3:separator], argv[separator + 1 :]
+    assert len(options) == 5, f"expected --scope S NAME -e VARIABLE=VALUE before '--': {options}"
+    scope_option, scope, name, env_option, assignment = options
+    assert (scope_option, scope) == ("--scope", "user")
+    assert env_option == "-e"
+    variable, equals, value = assignment.partition("=")
+    assert (variable, equals) == (DB_PATH_ENV_VAR, "=")
+
+    placeholder = example("R11.path")
+    assert placeholder.text == placeholder.entry.approved
+    assert value == placeholder.text
+    servers = json_fence(example("R11"))["mcpServers"]
+    assert list(servers) == [name], f"the command adds {name!r}, the entry is {list(servers)}"
+    entry = validate_client_entry(servers[name], vscode=False)
+    assert dict(entry.env) == {variable: value}
+    assert launch == example("I1").argv == [entry.command, *entry.args]
 
 
 # ----- the three launch commands and the four extras -------------------------------------------

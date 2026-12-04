@@ -50,7 +50,7 @@ SELECTIONS = (
 )
 
 #: How many fenced blocks each document holds.
-FENCE_COUNTS = {"README.md": 9, "CONTRIBUTING.md": 5, "BRANCHING.md": 1}
+FENCE_COUNTS = {"README.md": 11, "CONTRIBUTING.md": 5, "BRANCHING.md": 1}
 
 _STRUCTURE_CODES = {"missing entry", "unmatched entry", "duplicate entry", "duplicate item"}
 
@@ -66,7 +66,7 @@ def _report(failures: list[Failure]) -> str:
 
 
 def test_the_census_finds_the_fenced_blocks_each_document_holds() -> None:
-    """README.md holds 9 fenced blocks, CONTRIBUTING.md 5 and BRANCHING.md 1."""
+    """README.md holds 11 fenced blocks, CONTRIBUTING.md 5 and BRANCHING.md 1."""
     found = {name: len(repo_discoveries()[name].of_kind("fence")) for name in DOCUMENTS}
     assert found == FENCE_COUNTS
 

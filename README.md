@@ -32,6 +32,33 @@ Installing `engrava-mcp` pulls in `engrava` transitively, so you also get the
 
 Full documentation: [docs.engrava.ai/guides/mcp](https://docs.engrava.ai/guides/mcp/).
 
+Connect it to Claude Code, for every project, with one command:
+
+```bash
+claude mcp add --scope user engrava -e ENGRAVA_DB_PATH="/absolute/path/to/memory.db" -- uvx engrava-mcp
+```
+
+Cursor and Claude Desktop take the same server as an `mcpServers` entry:
+
+```json
+{
+  "mcpServers": {
+    "engrava": {
+      "command": "uvx",
+      "args": ["engrava-mcp"],
+      "env": {
+        "ENGRAVA_DB_PATH": "/absolute/path/to/memory.db"
+      }
+    }
+  }
+}
+```
+
+Replace `/absolute/path/to/memory.db` with a path in a directory that exists and
+that the server can write; the server creates the file when it first starts.
+Client setup, below, covers VS Code, an `engrava.yaml` for vector search, and
+read-only mode.
+
 ## Compatibility
 
 `engrava-mcp` follows Engrava's version: **each `engrava-mcp X.Y.z` release targets `engrava X.Y`**

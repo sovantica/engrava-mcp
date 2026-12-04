@@ -93,7 +93,7 @@ def test_the_powershell_activation_line_activates_the_virtual_environment(case_t
     assert ran.returncode == 0, f"{raw}\n{ran.stdout}\n{ran.stderr}"
     virtual_env, python = ran.stdout.strip().splitlines()[-2:]
     venv = work / ".venv"
-    assert os.path.normcase(virtual_env) == os.path.normcase(str(venv)), virtual_env
-    assert os.path.normcase(str(Path(python).parent)) == os.path.normcase(str(venv / "Scripts")), (
-        python
-    )
+    # The temporary directory can be spelled with an 8.3 short name on one side and the long name
+    # on the other, so the directory is compared, not its spelling.
+    assert Path(virtual_env).samefile(venv), virtual_env
+    assert Path(python).parent.samefile(venv / "Scripts"), python

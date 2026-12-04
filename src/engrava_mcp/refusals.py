@@ -15,12 +15,18 @@ its log for a refused call, so the log carries no caller key or value either.
 Two refusals of the collapse arguments of ``search_memory`` are built here too,
 because the schema cannot state them: a path that starts with ``scope``, and a
 depth sent without a key.
+
+A tool refuses an argument it does not declare, where the SDK would drop it and run
+the call without it: :class:`CuratedMCPServer` closes each tool's argument model, so
+the input schema publishes ``additionalProperties: false`` and the call is refused
+from the same model, naming the arguments the tool does take.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import inspect
+import types
 import typing
 from typing import TYPE_CHECKING, Any
 
@@ -29,7 +35,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
-from pydantic import ValidationError, validate_call
+from pydantic import ConfigDict, ValidationError, validate_call
 
 from engrava_mcp.constants import (
     METADATA_PATH_PATTERN,
@@ -42,9 +48,10 @@ from engrava_mcp.constants import (
 from engrava_mcp.text_arguments import TextPassingMetadata
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from mcp.server.mcpserver.context import Context
+    from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase
     from mcp.types import (
         CallToolResult,
         GetPromptResult,
@@ -64,6 +71,9 @@ _PROMPT_WHOLE_NUMBER = "a whole number"
 #: caller's own names, so the sentence names none of them.
 _TOOL_UNDECLARED = "Only the arguments this tool lists are accepted."
 _PROMPT_UNDECLARED = "Only the arguments this prompt lists are accepted."
+
+#: What is said after :data:`_TOOL_UNDECLARED` for a tool that declares no argument.
+_TOOL_TAKES_NONE = "This tool takes no arguments."
 
 #: What a tool's number argument accepts.
 _NUMBER = "a number, not true, false or text"
@@ -348,6 +358,49 @@ def describe_refusal(
     return " ".join([*sentences, undeclared] if stray else sentences)
 
 
+def _tool_undeclared(names: Sequence[str]) -> str:
+    """Say that a tool refuses arguments it does not declare, and which it does.
+
+    The names are the tool's own, so they are safe to tell the caller; the caller's
+    undeclared names are not echoed.
+
+    Args:
+        names: The tool's declared argument names, in the order its schema lists them.
+
+    Returns:
+        The fixed sentence, then the tool's argument names, or that it takes none.
+
+    """
+    listed = f"This tool's arguments: {', '.join(names)}." if names else _TOOL_TAKES_NONE
+    return f"{_TOOL_UNDECLARED} {listed}"
+
+
+def _refusing_undeclared(model: type[ArgModelBase]) -> type[ArgModelBase]:
+    """Return a copy of a tool's argument model that refuses a key it does not declare.
+
+    The SDK's argument model ignores extra keys, so the SDK silently drops an argument
+    the tool does not declare and runs the call without it.  The copy inherits every
+    field of the original and differs only in forbidding extra keys, which is also what
+    makes its JSON schema publish ``additionalProperties: false``.  It keeps the
+    original's name, because the schema's title is taken from it.
+
+    Args:
+        model: The argument model the SDK built for a tool.
+
+    Returns:
+        A subclass of ``model`` that forbids extra keys.
+
+    """
+
+    def body(namespace: dict[str, Any]) -> None:
+        namespace["model_config"] = ConfigDict(extra="forbid")
+        namespace["__module__"] = model.__module__
+
+    return typing.cast(
+        "type[ArgModelBase]", types.new_class(model.__name__, (model,), exec_body=body)
+    )
+
+
 _CallableT = typing.TypeVar("_CallableT", bound="Callable[..., Any]")
 
 
@@ -390,13 +443,15 @@ class CuratedMCPServer(MCPServer[None]):
         except ToolError as exc:
             if not isinstance(exc.__cause__, ValidationError):
                 raise
-            declared = frozenset(
+            names = [
                 key
                 for tool in await self.list_tools()
                 if tool.name == name
                 for key in tool.input_schema.get("properties", {})
+            ]
+            detail = describe_refusal(
+                exc.__cause__, declared=frozenset(names), undeclared=_tool_undeclared(names)
             )
-            detail = describe_refusal(exc.__cause__, declared=declared, undeclared=_TOOL_UNDECLARED)
             message = f"Error executing tool {name}: {detail}"
             raise ToolError(message) from None
 
@@ -411,12 +466,15 @@ class CuratedMCPServer(MCPServer[None]):
         meta: dict[str, Any] | None = None,
         structured_output: bool | None = None,  # noqa: FBT001 -- the SDK's own signature
     ) -> None:
-        """Register a tool, so that a string sent for a text argument reaches it unchanged.
+        """Register a tool that refuses an undeclared argument and takes text as sent.
 
         The SDK's registration builds the tool's argument metadata; this replaces it with
         :class:`~engrava_mcp.text_arguments.TextPassingMetadata`, which differs only in
         leaving a text argument as the caller sent it.  The SDK documents that the
-        metadata is read on each call, so the replacement takes effect.
+        metadata is read on each call, so the replacement takes effect.  The argument
+        model in it is replaced by a copy that forbids extra keys, and the schema the SDK
+        saved when it registered the tool is built again from that copy, so the schema
+        a client reads and the refusal a call meets come from the same model.
 
         Args:
             fn: The tool function.
@@ -447,7 +505,10 @@ class CuratedMCPServer(MCPServer[None]):
         if tool is None:
             msg = f"the SDK did not register tool {name or fn.__name__!r}"
             raise RuntimeError(msg)
-        tool.fn_metadata = TextPassingMetadata.of(tool.fn_metadata)
+        metadata = TextPassingMetadata.of(tool.fn_metadata)
+        metadata.arg_model = _refusing_undeclared(metadata.arg_model)
+        tool.fn_metadata = metadata
+        tool.parameters = metadata.arg_model.model_json_schema(by_alias=True)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- forwarded to the SDK unchanged
         """Build the server; arguments are those of the SDK server."""

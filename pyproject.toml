@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "engrava-mcp"
-version = "0.7.0"
+version = "0.8.0"
 description = "Model Context Protocol server for Engrava - expose an agent memory database to any MCP client over stdio."
 readme = "README.md"
 # SPDX license expression (PEP 639), not the deprecated {text = "MIT"} table: setuptools marks

@@ -102,7 +102,7 @@ dev = [
     # CPY001 across every file (see the ignore below) -- mypy, pytest,
     # pytest-asyncio and pytest-cov were measured at their current latest
     # with zero new failures, so those four stay floors.
-    "ruff==0.16.10",
+    "ruff==0.17.6",
 ]
 
 [project.scripts]

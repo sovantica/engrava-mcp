@@ -14,7 +14,7 @@ The argument is ``expires_after_seconds``.  What these tests pin:
 from __future__ import annotations
 
 import asyncio
-import datetime
+import datetime as dt
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -86,9 +86,7 @@ async def _store(client: Client, **arguments: Any) -> dict[str, Any]:  # noqa: A
 
 def _seconds_from_now(stamp: str) -> float:
     """Return how many seconds ``stamp`` lies after the present moment."""
-    return (
-        datetime.datetime.fromisoformat(stamp) - datetime.datetime.now(datetime.UTC)
-    ).total_seconds()
+    return (dt.datetime.fromisoformat(stamp) - dt.datetime.now(dt.UTC)).total_seconds()
 
 
 class TestTheSchema:

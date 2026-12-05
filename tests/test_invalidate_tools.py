@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import datetime
+import datetime as dt
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -502,8 +502,8 @@ class TestTheTimestampCheck:
         for value in ("2026-06-01T12:30:00+05:30", "2026-06-01T07:00:00", "20260601T070000Z"):
             record = _thought("t", valid_until=value)
             assert record.valid_until is not None
-            assert parse_valid_until(value) == datetime.datetime.fromisoformat(record.valid_until)
-            assert parse_valid_until(value).tzinfo == datetime.UTC
+            assert parse_valid_until(value) == dt.datetime.fromisoformat(record.valid_until)
+            assert parse_valid_until(value).tzinfo == dt.UTC
 
     def test_the_two_messages_name_the_argument_and_never_repeat_the_value(self) -> None:
         for message in (MALFORMED_VALID_UNTIL_MESSAGE, NO_UTC_FORM_VALID_UNTIL_MESSAGE):
@@ -971,7 +971,7 @@ class TestInvalidateThoughtAfterTheCommit:
 class TestHoldsComparesInstants:
     """The read-back's comparison of a requested instant with a stored value."""
 
-    REQUESTED = datetime.datetime(2026, 6, 1, 10, 0, tzinfo=datetime.UTC)
+    REQUESTED = dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC)
 
     @pytest.mark.parametrize(
         "stored",

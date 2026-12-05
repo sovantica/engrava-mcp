@@ -37,7 +37,7 @@ stalled start can never hang a run.
 from __future__ import annotations
 
 import asyncio
-import datetime
+import datetime as dt
 import errno
 import importlib
 import io
@@ -2704,7 +2704,7 @@ class TestMemoryDatabase:
             cwd=folder,
             default=unexpected_summary(CFG, "ValueError"),
             debug_words=unexpected_debug_words(CFG, "ValueError"),
-            cause=error_text(lambda: datetime.date(2026, 2, 31)),
+            cause=error_text(lambda: dt.date(2026, 2, 31)),
             labels=labels_of(":memory:"),
         )
 

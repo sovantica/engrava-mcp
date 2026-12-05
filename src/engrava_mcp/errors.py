@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import datetime
+import datetime as dt
 import json
 import re
 import sqlite3
@@ -1204,15 +1204,15 @@ def _holds(stored: object, requested: object) -> bool:
         not an instant, when an instant was requested, is not.
 
     """
-    if not isinstance(requested, datetime.datetime):
+    if not isinstance(requested, dt.datetime):
         return stored == requested
     if not isinstance(stored, str):
         return False
     try:
-        parsed = datetime.datetime.fromisoformat(stored)
+        parsed = dt.datetime.fromisoformat(stored)
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=datetime.UTC)
-        return parsed.astimezone(datetime.UTC) == requested
+            parsed = parsed.replace(tzinfo=dt.UTC)
+        return parsed.astimezone(dt.UTC) == requested
     except (ValueError, OverflowError):
         return False
 

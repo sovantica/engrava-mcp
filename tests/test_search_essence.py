@@ -19,7 +19,7 @@ structural checks of the store surfaces inspect the classes directly and start n
 from __future__ import annotations
 
 import asyncio
-import datetime
+import datetime as dt
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -57,7 +57,7 @@ SEEDS = (
     ("t-b", "Beta essence notes", "Beta content about notes."),
     ("t-c", "Gamma essence notes", "Gamma content about notes."),
 )
-FROZEN = datetime.datetime(2031, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
+FROZEN = dt.datetime(2031, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
 
 
 class _Hooks(DefaultEngravaHooks):
@@ -177,12 +177,12 @@ def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fix the clock the store stamps accesses with."""
     import engrava.infrastructure.sqlite.engrava_core as core
 
-    class _Fixed(datetime.datetime):
+    class _Fixed(dt.datetime):
         @classmethod
-        def now(cls, tz: datetime.tzinfo | None = None) -> _Fixed:
-            return cls.fromtimestamp(FROZEN.timestamp(), tz or datetime.UTC)
+        def now(cls, tz: dt.tzinfo | None = None) -> _Fixed:
+            return cls.fromtimestamp(FROZEN.timestamp(), tz or dt.UTC)
 
-    shim = SimpleNamespace(**vars(datetime))
+    shim = SimpleNamespace(**vars(dt))
     shim.datetime = _Fixed
     monkeypatch.setattr(core, "datetime", shim)
 

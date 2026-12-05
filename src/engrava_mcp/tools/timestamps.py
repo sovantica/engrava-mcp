@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import datetime
+import datetime as dt
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -20,7 +20,7 @@ NO_UTC_FORM_VALID_UNTIL_MESSAGE = (
 )
 
 
-def parse_valid_until(value: str) -> datetime.datetime:
+def parse_valid_until(value: str) -> dt.datetime:
     """Check a ``valid_until`` argument and return its instant in UTC.
 
     This repeats engrava's own algorithm, because engrava's validator is private and
@@ -48,10 +48,10 @@ def parse_valid_until(value: str) -> datetime.datetime:
 
     """
     try:
-        parsed = datetime.datetime.fromisoformat(value)
+        parsed = dt.datetime.fromisoformat(value)
         if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=datetime.UTC)
-        return parsed.astimezone(datetime.UTC)
+            return parsed.replace(tzinfo=dt.UTC)
+        return parsed.astimezone(dt.UTC)
     except OverflowError as exc:
         raise ToolError(NO_UTC_FORM_VALID_UNTIL_MESSAGE) from exc
     except ValueError as exc:

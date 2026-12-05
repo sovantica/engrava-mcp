@@ -30,7 +30,7 @@ npm into the directory named by --node-dir, which defaults to the repository roo
 from __future__ import annotations
 
 import argparse
-import datetime
+import datetime as dt
 import json
 import re
 import subprocess
@@ -375,7 +375,7 @@ def write_changelog_section(
         msg = "--changelog needs --date YYYY-MM-DD"
         raise NotesError(msg)
     try:
-        datetime.date.fromisoformat(date)
+        dt.date.fromisoformat(date)
     except ValueError as error:
         msg = f"{date!r} is not a date of the form YYYY-MM-DD"
         raise NotesError(msg) from error
@@ -434,7 +434,7 @@ def _verified_section(request: NotesRequest, backends: Backends) -> str:
         msg = f"the CHANGELOG section of {tag} has no dated heading"
         raise NotesError(msg)
     try:
-        datetime.date.fromisoformat(match[2])
+        dt.date.fromisoformat(match[2])
     except ValueError as error:
         msg = f"the CHANGELOG section of {tag} has an invalid heading date {match[2]!r}"
         raise NotesError(msg) from error

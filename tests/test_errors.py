@@ -45,12 +45,14 @@ import re
 import sqlite3
 import textwrap
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import aiosqlite
 import pytest
 from engrava import (
+    ActionStatus,
     ConnectionQuarantinedError,
+    CorruptRecordError,
     DefaultEngravaHooks,
     DerivedRecord,
     DerivedRecordError,
@@ -59,9 +61,13 @@ from engrava import (
     EmbeddingGenerationError,
     EmbeddingModelMismatchError,
     EmbeddingQueryPrefixMismatchError,
+    InvalidTransitionError,
+    LifecycleStatus,
     Priority,
     SqliteEngravaCore,
     StaleDataError,
+    ThoughtNotFoundError,
+    ThoughtRecord,
     ThoughtType,
     VectorDimensionMismatchError,
     WriteContentionError,
@@ -95,7 +101,7 @@ from tests.inprocess_client import connect_client
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
-    from engrava import DeriveContext, ThoughtRecord
+    from engrava import DeriveContext
     from mcp import Client
 
 #: Substrings that would indicate a leaked traceback or internal symbol.
@@ -126,10 +132,11 @@ _LEAK_MARKERS = (
     "ThoughtRecord",
     "pydantic",
     "errors.pydantic.dev",
-    # Lifecycle-transition internals: the raw InvalidTransitionError message
-    # names the internal status type.
+    # Lifecycle- and action-transition internals: the raw InvalidTransitionError
+    # message names the internal status type.
     "InvalidTransitionError",
     "Invalid LifecycleStatus transition",
+    "Invalid ActionStatus transition",
     # StaleDataError's raw message names the internal entity-type symbol.
     "StaleDataError",
     "Stale data:",
@@ -170,6 +177,11 @@ _LEAK_MARKERS = (
     "max_derived_per_source",
     "identity collides with",
     "[source=",
+    # A damaged stored record's error must not name its own type or the decoding
+    # failure types engrava records for it.
+    "CorruptRecordError",
+    "UnicodeDecodeError",
+    "metadata_json",
     # The residual write guard must not name its own private type, or the
     # exception type/text of whatever it wrapped.
     "_ResidualWriteError",
@@ -206,7 +218,7 @@ async def _client_for(store: SqliteEngravaCore) -> AsyncIterator[Client]:
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=store)
+    provider.set(store)
     register_tools(server, provider, read_only=False)
     async with connect_client(server) as client:
         yield client
@@ -460,7 +472,7 @@ class TestMalformedFind:
     """A query whose own verb is FIND reports the parser's specific diagnosis.
 
     ``query_memory_impl`` classifies the verb itself, before ``parse()`` ever
-    runs (see ``_query_declares_find`` in ``server.py``): when the query's
+    runs (see ``_query_declares_find`` in ``tools/query.py``): when the query's
     first token, after an optional ``EXPLAIN`` prefix, is ``FIND``
     case-insensitively, whatever ``parse()`` then rejects the query for
     cannot be the unrecognised-verb message — it is necessarily about that
@@ -468,7 +480,7 @@ class TestMalformedFind:
     — so the raw diagnosis is surfaced verbatim instead of the generic
     FIND-only message. A query whose verb is *not* FIND (an unrecognised verb,
     or anything the classifier does not confidently recognise) keeps the
-    pre-existing generic message; that side is covered by
+    generic message; that side is covered by
     :class:`TestGuardPreservation`.
     """
 
@@ -599,7 +611,16 @@ class TestUnexecutableFind:
 
 
 class TestUpdateMissingThought:
-    """Updating an absent thought names the missing identifier."""
+    """Updating an absent thought names the missing identifier.
+
+    Over the real wire, an ``update_thought`` of a missing thought reaches the
+    text below through its own post-write read-back (its ``NOT_FOUND``
+    outcome), not through this module's ``ThoughtNotFoundError`` branch --
+    the two happen to use the identical curated wording. The second test here
+    pins that branch directly. A ``ThoughtNotFoundError`` that arrives through
+    ``store.create_thought`` (a provider can raise any type after the thought
+    is stored) also reaches that branch.
+    """
 
     async def test_missing_thought_reports_id_with_hint(
         self,
@@ -616,6 +637,17 @@ class TestUpdateMissingThought:
         # The offending id is echoed so the caller knows which one is wrong.
         assert "ghost-thought" in text
         # An actionable next step is offered.
+        assert "search_memory" in text or "list_memory" in text
+        _assert_no_leak(text)
+
+    async def test_direct_error_maps_to_the_same_message_shape(self) -> None:
+        missing_id = "ghost-thought-direct"
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise ThoughtNotFoundError(missing_id)
+
+        text = str(excinfo.value)
+        assert "ghost-thought-direct" in text
         assert "search_memory" in text or "list_memory" in text
         _assert_no_leak(text)
 
@@ -693,8 +725,8 @@ class TestDuplicateEdge:
         # The store signals a duplicate edge with a typed DuplicateEdgeError
         # whose own message spells out the endpoints in the store's phrasing.
         # That wording is the store's to change at will, so it must never reach
-        # the client: the guard maps it to our curated message instead. This is
-        # the regression guard for that mapping going stale.
+        # the client: the guard maps it to our curated message instead. This test
+        # pins that mapping.
         await link_thoughts_impl(store, "thought-alpha", "thought-beta", EdgeType.ASSOCIATED)
 
         with pytest.raises(ToolError) as excinfo:
@@ -734,15 +766,15 @@ class TestInvalidFieldValue:
     ) -> None:
         # ``essence`` has a minimum length; an empty string fails domain-model
         # validation. The raw Pydantic error names the model class and links
-        # its docs site — the client must get a curated message instead.
-        async with _client_for(store) as client:
-            result = await client.call_tool(
-                "store_thought",
-                {"essence": "", "content": "some content"},
-            )
+        # its docs site — the client must get a curated message instead. The
+        # tool's input schema refuses an empty essence before the tool
+        # runs, so this drives the implementation directly: it is the
+        # translation of the domain error that is under test.
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                await store_thought_impl(store, essence="", content="some content")
 
-        assert result.is_error is True
-        text = _error_text(result.content)
+        text = str(excinfo.value)
         # Actionable: it points at the offending field and says it is invalid ...
         assert "invalid" in text.lower()
         assert "essence" in text.lower()
@@ -753,25 +785,33 @@ class TestInvalidFieldValue:
         self,
         store: SqliteEngravaCore,
     ) -> None:
-        # ``confidence`` is constrained to [0.0, 1.0] by the domain model (not
-        # by the tool's argument schema), so an out-of-range value reaches the
-        # tool body and is rejected there — exercising the ValidationError
+        # ``confidence`` is constrained to [0.0, 1.0] by the domain model, and
+        # the tool's input schema publishes the same range, so over the wire an
+        # out-of-range value never reaches the tool body. This drives the
+        # implementation directly, which still reaches the ValidationError
         # mapping. The curated message names the field, never the model.
-        async with _client_for(store) as client:
-            result = await client.call_tool(
-                "store_thought",
-                {"essence": "ok", "content": "c", "confidence": 5.0},
-            )
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                await store_thought_impl(store, essence="ok", content="c", confidence=5.0)
 
-        assert result.is_error is True
-        text = _error_text(result.content)
+        text = str(excinfo.value)
         assert "invalid" in text.lower()
         assert "confidence" in text.lower()
         _assert_no_leak(text)
 
 
 class TestIllegalTransition:
-    """An illegal lifecycle change is mapped without the internal type name."""
+    """An illegal lifecycle change is mapped without the internal type name.
+
+    Over the real wire, an illegal ``update_thought`` transition reaches the
+    text below through its own post-write read-back (its ``MISMATCH``
+    outcome's detail sentence), not through this module's
+    ``InvalidTransitionError`` branch -- the detail sentence is that branch's
+    own rule text. The last test here pins that branch directly. An
+    ``InvalidTransitionError`` that arrives through ``store.create_thought``
+    (a provider can raise any type after the thought is stored) also reaches
+    that branch.
+    """
 
     async def test_backwards_transition_reports_clean_message(
         self,
@@ -794,6 +834,15 @@ class TestIllegalTransition:
         assert "ACTIVE" in text
         assert "CREATED" in text
         assert "not allowed" in text.lower() or "cannot" in text.lower()
+        # ... and names what IS allowed from ACTIVE (ARCHIVED, DONE) instead of
+        # restating a fixed chain: a chain such as "cannot move backwards or
+        # skip ahead" would be false, because ARCHIVED -> ACTIVE moves
+        # backwards and ACTIVE -> ARCHIVED skips DONE, and both are allowed by
+        # LifecycleStatus.allowed_transitions().
+        assert "ARCHIVED" in text
+        assert "DONE" in text
+        assert "skip" not in text.lower()
+        assert "backwards" not in text.lower()
         # ... and leaks neither the raw "Invalid LifecycleStatus transition"
         # phrasing nor the exception class name.
         _assert_no_leak(text)
@@ -815,6 +864,108 @@ class TestIllegalTransition:
         assert after.is_error is False
         assert after.structured_content is not None
         assert after.structured_content["thought"]["lifecycle_status"] == "ACTIVE"
+
+    async def test_direct_error_maps_to_the_same_message_shape(self) -> None:
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise InvalidTransitionError(
+                    entity_type="LifecycleStatus", current_state="ACTIVE", target_state="CREATED"
+                )
+
+        text = str(excinfo.value)
+        assert "ACTIVE" in text
+        assert "CREATED" in text
+        assert "cannot" in text.lower()
+        _assert_no_leak(text)
+
+
+class TestTransitionMessageMatchesAllowedTransitions:
+    """The curated message never asserts a rule ``allowed_transitions()`` contradicts.
+
+    Swept for every state of both state-machine enums ``InvalidTransitionError``
+    can carry — including ``ActionStatus``, not reachable through any tool this
+    server exposes today, because ``entity_type`` alone decides the branch and a
+    future tool must not inherit a stale message. ``LifecycleStatus`` and
+    ``ActionStatus`` share no state-value strings, so a swept assertion that a
+    non-allowed value is absent cannot pass by accident on the other enum's
+    value of the same name.
+    """
+
+    @staticmethod
+    async def _raise_invalid_transition(exc: InvalidTransitionError) -> ToolError:
+        """Run ``exc`` through ``_tool_errors`` and return the curated ``ToolError``."""
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise exc
+        return excinfo.value
+
+    @pytest.mark.parametrize("current", list(LifecycleStatus))
+    async def test_lifecycle_status_names_only_actually_allowed_targets(
+        self, current: LifecycleStatus
+    ) -> None:
+        exc = InvalidTransitionError(
+            entity_type="LifecycleStatus", current_state=current.value, target_state="X"
+        )
+        tool_error = await self._raise_invalid_transition(exc)
+        text = str(tool_error)
+
+        assert current.value in text
+        allowed = current.allowed_transitions()
+        if allowed:
+            for target in allowed:
+                assert target.value in text
+            for other in LifecycleStatus:
+                if other not in allowed and other is not current:
+                    assert other.value not in text
+        else:
+            assert "terminal" in text.lower()
+            for other in LifecycleStatus:
+                if other is not current:
+                    assert other.value not in text
+        assert "skip" not in text.lower()
+        assert "backwards" not in text.lower()
+        _assert_no_leak(text)
+
+    @pytest.mark.parametrize("current", list(ActionStatus))
+    async def test_action_status_names_only_actually_allowed_targets(
+        self, current: ActionStatus
+    ) -> None:
+        exc = InvalidTransitionError(
+            entity_type="ActionStatus", current_state=current.value, target_state="X"
+        )
+        tool_error = await self._raise_invalid_transition(exc)
+        text = str(tool_error)
+
+        assert current.value in text
+        allowed = current.allowed_transitions()
+        if allowed:
+            for target in allowed:
+                assert target.value in text
+            for other in ActionStatus:
+                if other not in allowed and other is not current:
+                    assert other.value not in text
+        else:
+            assert "terminal" in text.lower()
+            for other in ActionStatus:
+                if other is not current:
+                    assert other.value not in text
+        _assert_no_leak(text)
+
+    async def test_unrecognised_entity_type_states_no_specific_rule(self) -> None:
+        # A future engrava release could raise InvalidTransitionError for some
+        # other entity_type; the message must not guess at a chain for it, and
+        # must not crash trying.
+        exc = InvalidTransitionError(
+            entity_type="SomeFutureEntity", current_state="A", target_state="B"
+        )
+        tool_error = await self._raise_invalid_transition(exc)
+        text = str(tool_error)
+
+        assert "A" in text
+        assert "B" in text
+        assert "allowed transitions" not in text.lower()
+        assert "terminal" not in text.lower()
+        _assert_no_leak(text)
 
 
 class TestSuccessPathUnchanged:
@@ -927,9 +1078,9 @@ class TestDuplicateThoughtId:
         assert read_back.essence == "original"
 
     async def test_deduplicate_true_is_unaffected(self, store: SqliteEngravaCore) -> None:
-        # deduplicate=True resolves by content hash, a different path that
-        # never reaches the id-collision ValueError -- the fix above must not
-        # have coupled the two.
+        # A deduplicating store of identical content is a content-hash hit: it
+        # returns the existing thought and raises no id-collision ValueError.
+        # (A content-hash miss with an existing id does raise it.)
         content = "shared body for dedup-true regression"
         first = await store_thought_impl(store, essence="a", content=content, deduplicate=True)
         second = await store_thought_impl(store, essence="b", content=content, deduplicate=True)
@@ -952,10 +1103,10 @@ class TestConcurrentThoughtUpdate:
     def _install_racing_read(monkeypatch: pytest.MonkeyPatch, store: SqliteEngravaCore) -> None:
         """Make the next ``_get_thought_row`` also advance the real row.
 
-        The snapshot ``update_thought`` reads is returned unchanged, so its
-        own ``expected_cycle`` is now stale relative to the row it is about
-        to guard its write against -- reproducing what a second writer
-        landing in that exact window would do.
+        The snapshot ``update_thought`` reads is returned unchanged, so the
+        ``revision`` it captured is stale relative to the row its write is
+        guarded against -- reproducing what a second writer landing in that
+        exact window would do.
         """
         real_get_thought_row = type(store)._get_thought_row
 
@@ -1093,11 +1244,11 @@ class TestOversizedEdgeMetadata:
 
 
 class TestUnrelatedValueErrorIsNeverSwallowed:
-    """A ``ValueError`` matching neither curated prefix propagates unchanged.
+    """A ``ValueError`` matching none of the curated prefixes propagates unchanged.
 
-    The regression this guards: the plain ``ValueError`` branch added for (a)
-    and (c) must re-raise anything that is not one of those two specific
-    shapes, so a future, unrelated ``ValueError`` is never silently
+    The plain ``ValueError`` branch curates three specific shapes (a duplicate
+    ``thought_id``, a self-edge and oversized edge metadata) and must re-raise
+    anything else, so a future, unrelated ``ValueError`` is never silently
     misdescribed or swallowed.
     """
 
@@ -1182,7 +1333,7 @@ class TestEdgeIdCollision:
         self, store: SqliteEngravaCore
     ) -> None:
         # Regression guard: distinguishing the PK collision must not break
-        # the pre-existing, correct (from, to, type) mapping it sits beside.
+        # the (from, to, type) mapping it sits beside.
         await link_thoughts_impl(store, "thought-alpha", "thought-beta", EdgeType.ASSOCIATED)
         with pytest.raises(ToolError) as excinfo:
             async with _tool_errors():
@@ -1195,12 +1346,12 @@ class TestEdgeIdCollision:
 class TestOverflowingNumericBound:
     """A wire-supplied integer that would overflow SQLite's own bind range.
 
-    The primary fix is the type: ``offset`` / ``min_cycle`` / ``max_cycle``
-    are now bound to ``[..., SQLITE_MAX_BOUND_INT]`` (see ``test_wire_bounds.py``
-    for the wire-level rejection), so the values here should no longer reach
-    a bind call at all. This class covers the ``_tool_errors`` translation
-    directly, as defense in depth for any such parameter the type fix has not
-    caught, or a future one that forgets it.
+    ``offset`` / ``min_cycle`` / ``max_cycle`` are bound to
+    ``[..., SQLITE_MAX_BOUND_INT]`` by their types (see ``test_wire_bounds.py``
+    for the wire-level rejection), so such values do not reach a bind call.
+    This class covers the ``_tool_errors`` translation directly, as defense in
+    depth for any such parameter the type does not bound, or a future one that
+    forgets it.
     """
 
     async def test_direct_overflow_error_maps_to_a_clean_message(self) -> None:
@@ -1212,14 +1363,13 @@ class TestOverflowingNumericBound:
         assert str(SQLITE_MAX_BOUND_INT) in text
         _assert_no_leak(text)
 
-    async def test_offset_at_the_old_overflow_value_is_now_rejected_at_the_impl_layer(
+    async def test_offset_at_the_overflow_value_is_rejected_at_the_impl_layer(
         self, store: SqliteEngravaCore
     ) -> None:
-        # 2**63 is exactly the value the deep scan probed: it used to reach
-        # sqlite3's bind call inside list_memory_impl and raise a raw
-        # OverflowError. It is now rejected by _check_bound before the store
-        # is ever touched, with the same clean message this class's first
-        # test pins.
+        # 2**63 is the first value outside SQLite's signed 64-bit range. Without
+        # a bound it would reach sqlite3's bind call inside list_memory_impl and
+        # raise a raw OverflowError. _check_bound rejects it before the store is
+        # touched, with the same clean message this class's first test pins.
         with pytest.raises(ToolError) as excinfo:
             async with _tool_errors():
                 await server_module.list_memory_impl(store, offset=2**63)
@@ -1247,7 +1397,7 @@ class TestOverflowingNumericBound:
 class TestEmbeddingQueryRefusal:
     """``FIND embeddings`` is refused outright rather than crashing on the blob.
 
-    The crash this replaces happens *after* ``query_memory_impl`` returns --
+    Without the refusal, the crash would happen *after* ``query_memory_impl`` returns --
     inside MCPServer's own response serialisation, once the returned dict's
     ``rows`` carry the embedding's raw ``bytes`` -- which is outside
     ``_tool_errors``'s ``try``/``except`` by the time it happens. Refusing the
@@ -1268,9 +1418,9 @@ class TestEmbeddingQueryRefusal:
     async def test_find_embeddings_is_refused_even_with_a_stored_vector(
         self, store: SqliteEngravaCore
     ) -> None:
-        # The exact scenario the deep scan probed: a real stored vector
-        # present, so an unguarded query would fetch its raw bytes and crash
-        # unmapped during serialisation instead of returning cleanly.
+        # A real stored vector is present, so an unguarded query would fetch
+        # its raw bytes and crash unmapped during serialisation instead of
+        # returning cleanly.
         await store.store_embedding("thought-alpha", [0.1, 0.2, 0.3])
 
         async with _client_for(store) as client:
@@ -1301,11 +1451,16 @@ class TestBusyStore:
     """
 
     @pytest.mark.parametrize(
-        ("operation", "attempts"), [("create_thought", 3), ("update_thought", 1)]
+        ("operation", "attempts"), [("some_guarded_write", 3), ("another_guarded_write", 1)]
     )
     async def test_direct_error_maps_to_a_retry_safe_message(
         self, operation: str, attempts: int
     ) -> None:
+        # Pure translation-table coverage, independent of which real call
+        # site reaches it: neither store_thought's nor update_thought's own
+        # real path ends up here (both are intercepted earlier, with a
+        # read-back), so the two cases below are arbitrary operation
+        # names, not the tools of the same name.
         with pytest.raises(ToolError) as excinfo:
             async with _tool_errors():
                 raise WriteContentionError(operation=operation, attempts=attempts)
@@ -1327,6 +1482,11 @@ class TestBusyStore:
     async def test_update_thought_reports_the_busy_store_over_the_wire(
         self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # update_thought's own contention never reaches this
+        # class's own direct-raise branch above -- it is answered
+        # earlier, from a read-back (see TestUpdateThoughtPostWriteFailure's
+        # own, same-scenario test for the full detail); this still drives it
+        # over the real wire, to confirm the busy detail survives that path.
         async def _contended_update(
             self: SqliteEngravaCore, thought_id: str, **changes: object
         ) -> NoReturn:
@@ -1347,9 +1507,11 @@ class TestBusyStore:
 
         assert result.is_error is True
         text = _error_text(result.content)
-        assert "busy" in text.lower()
-        assert "nothing was changed" in text.lower()
-        assert "retry" in text.lower()
+        lowered = text.lower()
+        assert "busy" in lowered
+        assert "does not show the requested values" in lowered
+        assert "nothing was changed" not in lowered
+        assert "retrying the call is safe" not in lowered
         _assert_no_leak(text)
 
 
@@ -1474,6 +1636,28 @@ class TestUnusableStore:
         assert reason not in text
         _assert_no_leak(text)
 
+    async def test_verify_journal_reports_the_unusable_store_over_the_wire(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The journal check refuses a revoked connection with this type before it
+        # reads anything, so the tool is one more caller that can raise it.
+        reason = "open transaction left behind by a failed rollback"
+
+        async def _quarantined_check(self: SqliteEngravaCore) -> NoReturn:
+            raise ConnectionQuarantinedError(reason)
+
+        monkeypatch.setattr(type(store), "verify_journal", _quarantined_check)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("verify_journal", {})
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        assert "unusable" in text.lower()
+        assert "restarted" in text.lower()
+        assert reason not in text
+        _assert_no_leak(text)
+
 
 class _FakeEmbeddingProvider:
     """Minimal embedding provider for real write-path auto-embed reproductions.
@@ -1546,14 +1730,15 @@ async def _auto_embed_store(
 
 
 class TestEmbeddingModelMismatch:
-    """A write-path embedding whose model no longer matches this store's own.
+    """A write-path embedding whose model does not match this store's own.
 
     ``EmbeddingModelMismatchError`` is raised by ``store_embedding`` (via
     ``_ensure_embedding_model_lock``), reached through ``create_thought`` /
     ``update_thought`` only when ``embeddings.auto_embed`` is on. By the time
     it can fire, the thought row itself is already committed -- both commit
-    before auto-embed ever runs -- so the message must say the thought was
-    stored, never that the write failed.
+    before auto-embed ever runs. ``store_thought`` therefore says the thought
+    was stored; ``update_thought`` reports what a read of the thought shows,
+    and never that the write failed.
     """
 
     async def test_direct_error_maps_to_a_config_correction_message(self) -> None:
@@ -1583,7 +1768,7 @@ class TestEmbeddingModelMismatch:
         assert "768" not in text
         _assert_no_leak(text)
 
-    async def test_update_thought_reports_the_mismatch_over_the_wire_and_still_wrote_the_update(
+    async def test_update_thought_reports_values_in_place_over_the_wire_and_still_wrote_the_update(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         provider_a = _FakeEmbeddingProvider(dimension=3, model_name="provider-a-model")
@@ -1620,9 +1805,12 @@ class TestEmbeddingModelMismatch:
 
             assert result.is_error is True
             text = _error_text(result.content)
-            lowered = text.lower()
-            assert "stored" in lowered
-            assert "embedding" in lowered
+            # The read-back finds the requested essence in place, so this gets the
+            # generic "values in place" message. It never names the embedding: only
+            # a refused vector width adds an embedding sentence to an update's
+            # message, and a model mismatch has none.
+            expected = _expected_post_write_matches_message("thought-gamma")
+            assert text == f"Error executing tool update_thought: {expected}"
             assert "provider-a-model" not in text
             assert "provider-b-model" not in text
             _assert_no_leak(text)
@@ -2154,7 +2342,7 @@ class TestDerivedRecordForeignCollision:
 
 
 # ---------------------------------------------------------------------------
-# store_thought / update_thought: the phase-agnostic residual write guard.
+# store_thought: the phase-agnostic residual write guard.
 # ---------------------------------------------------------------------------
 
 
@@ -2227,37 +2415,13 @@ async def _hooks_store(hooks: DefaultEngravaHooks) -> AsyncIterator[SqliteEngrav
         await connection.close()
 
 
-def _expected_update_residual_message(thought_id: str) -> str:
-    """The exact ``update_thought`` residual message, written out literally.
-
-    Not imported from :mod:`engrava_mcp.server` -- comparing against an
-    imported constant would make the exact-equality check below
-    tautological. This is this test module's own, independent copy of the
-    approved wording.
-
-    Args:
-        thought_id: The identifier the update attempted.
-
-    Returns:
-        The exact message text, unprefixed by MCPServer's own
-        ``"Error executing tool <name>: "`` wrapper.
-
-    """
-    return (
-        f"update_thought for {thought_id!r} ended with an error this "
-        "server does not recognise, so whether the update was applied "
-        "could not be confirmed. Read the thought back with get_thought "
-        "before retrying. The error may originate in engrava itself, or "
-        "in an extension this server's engrava.yaml configures -- this "
-        "server cannot tell which from here."
-    )
-
-
 def _expected_store_residual_message(thought_id: str) -> str:
     """The exact ``store_thought`` (``deduplicate=False``) residual message.
 
-    See :func:`_expected_update_residual_message` for why this is written
-    out literally rather than imported.
+    Not imported from :mod:`engrava_mcp.server` -- comparing against an
+    imported constant would make the exact-equality check tautological. This
+    is this test module's own, independent copy of the wording, and the
+    ``_expected_*`` functions below follow the same rule.
 
     Args:
         thought_id: The identifier the store attempted.
@@ -2281,8 +2445,7 @@ def _expected_store_residual_message(thought_id: str) -> str:
 def _expected_store_deduplicate_residual_message(thought_id: str) -> str:
     """The exact ``store_thought`` (``deduplicate=True``) residual message.
 
-    See :func:`_expected_update_residual_message` for why this is written
-    out literally rather than imported.
+    Written out literally, like :func:`_expected_store_residual_message`.
 
     Args:
         thought_id: The identifier the store attempted.
@@ -2306,35 +2469,98 @@ def _expected_store_deduplicate_residual_message(thought_id: str) -> str:
     )
 
 
+def _expected_post_write_read_failed_message(thought_id: str) -> str:
+    """The exact post-write "read failed" message, written out literally.
+
+    Written out literally, like :func:`_expected_store_residual_message`.
+
+    Args:
+        thought_id: The identifier the update attempted.
+
+    Returns:
+        The exact message text, unprefixed by MCPServer's own
+        ``"Error executing tool <name>: "`` wrapper.
+
+    """
+    return (
+        f"Whether the change to {thought_id!r} is in place could not be "
+        "confirmed, because the confirming read failed too. Read the "
+        "thought back with get_thought before retrying."
+    )
+
+
+def _expected_post_write_matches_message(thought_id: str) -> str:
+    """The exact post-write "values in place" message, written out literally.
+
+    Covers the read-back finding every field the call asked for already in
+    place. Written out literally, like :func:`_expected_store_residual_message`.
+
+    Args:
+        thought_id: The identifier the update attempted.
+
+    Returns:
+        The exact message text, unprefixed by MCPServer's own
+        ``"Error executing tool <name>: "`` wrapper.
+
+    """
+    return (
+        f"A read just now found the requested values in place for "
+        f"{thought_id!r}, so the call need not be repeated. The call "
+        "itself still reported an error."
+    )
+
+
+def _expected_post_write_mismatch_message(thought_id: str, detail: str | None = None) -> str:
+    """The exact post-write "does not show" message, written out literally.
+
+    Covers the read-back finding the thought present but not holding every
+    field the call asked for. Written out literally, like
+    :func:`_expected_store_residual_message`.
+
+    Args:
+        thought_id: The identifier the update attempted.
+        detail: The one-sentence report on what engrava raised, if the
+            exception type has one, exactly as it should appear between the
+            base text and the final retry instruction.
+
+    Returns:
+        The exact message text, unprefixed by MCPServer's own
+        ``"Error executing tool <name>: "`` wrapper.
+
+    """
+    tail = f" {detail}" if detail else ""
+    return (
+        f"A read just now does not show the requested values for "
+        f"{thought_id!r}, and whether this call applied them could not be "
+        f"confirmed.{tail} Read the thought with get_thought before "
+        "retrying."
+    )
+
+
 def _assert_residual_message(
     text: str, *, tool: str, thought_id: str, deduplicate: bool = False
 ) -> None:
     """Assert ``text`` is exactly the residual write-failure message for ``tool``.
 
-    Compares by exact equality against one of the three ``_expected_*``
-    functions above, each an independent literal copy of the approved
-    wording (never imported from :mod:`engrava_mcp.server` -- that would
-    make the comparison tautological, always passing regardless of what the
-    real message says). A regex or forbidden-phrase sweep was tried first
-    and dropped: it cannot be complete -- it missed active-voice claims
-    ("the call stored the thought") and step names ("journal", "commit",
-    "insert") the approved wording never needed to guard against, because
-    the wording itself does not say them. Exact equality pins the real
-    contract directly.
+    Compares by exact equality against one of the two ``_expected_*``
+    functions above, each an independent literal copy of the wording (never
+    imported from :mod:`engrava_mcp.server` -- that would make the comparison
+    tautological, always passing regardless of what the real message says).
+    A regex or forbidden-phrase check cannot be complete: it would miss
+    active-voice claims ("the call stored the thought") and step names
+    ("journal", "commit", "insert") that the wording does not say. Exact
+    equality pins the contract directly.
 
     Args:
         text: The client-facing error message to inspect, including
             MCPServer's own ``"Error executing tool <name>: "`` prefix.
-        tool: The tool name (``"store_thought"`` or ``"update_thought"``).
+        tool: The tool name; only ``"store_thought"`` has a residual message.
         thought_id: The identifier the write attempted, exactly as the
             message should echo it.
-        deduplicate: The ``store_thought`` call's own ``deduplicate``
-            value; ignored for ``update_thought``.
+        deduplicate: The ``store_thought`` call's own ``deduplicate`` value.
 
     """
-    if tool == "update_thought":
-        expected = _expected_update_residual_message(thought_id)
-    elif deduplicate:
+    if deduplicate:
         expected = _expected_store_deduplicate_residual_message(thought_id)
     else:
         expected = _expected_store_residual_message(thought_id)
@@ -2502,9 +2728,14 @@ class TestResidualWriteFailure:
         _assert_residual_message(text, tool="store_thought", thought_id="thought-operational-error")
         _assert_no_leak(text)
 
-    async def test_embedding_provider_raising_on_update_thought_reports_the_residual_message(
+    async def test_embedding_provider_raising_on_update_thought_reports_the_stored_message(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # update_thought commits, then re-embeds when essence
+        # or content changed -- a later step, not the write itself. The
+        # post-write read-back answers an unclassified failure there by
+        # finding the change already applied and saying so, rather than
+        # the generic residual message.
         async with _auto_embed_store(provider=_FakeEmbeddingProvider()) as backend:
             await backend.create_thought(
                 make_thought(
@@ -2532,19 +2763,18 @@ class TestResidualWriteFailure:
 
             assert result.is_error is True
             text = _error_text(result.content)
-            _assert_residual_message(
-                text, tool="update_thought", thought_id="thought-update-target"
-            )
+            expected = _expected_post_write_matches_message("thought-update-target")
+            assert text == f"Error executing tool update_thought: {expected}"
+            assert "does not recognise" not in text.lower()
+            assert "could not be confirmed" not in text.lower()
             _assert_no_leak(text)
 
     async def test_embedding_provider_raising_plain_value_error_reports_the_residual_message(
         self,
     ) -> None:
-        # The widening this guard closes: previously a bare ValueError from
-        # an extension was treated by both prior guards as an already-
-        # handled type, so it escaped raw through _tool_errors's own
-        # trailing `raise` in its ValueError branch instead of being
-        # curated or wrapped.
+        # A bare ValueError from an extension matches no curated ValueError
+        # prefix, so _tool_errors' ValueError branch re-raises it. The guard
+        # then wraps it as a residual failure instead of letting it escape raw.
         provider = _FakeEmbeddingProvider(failure=ValueError("provider says something unrelated"))
         async with _auto_embed_store(provider=provider) as backend:
             async with _client_for(backend) as client:
@@ -2707,38 +2937,786 @@ class TestResidualWriteFailure:
             _assert_no_leak(text)
 
 
-class TestResidualGuardPassesThroughCuratedExceptions:
-    """A curated exception raised from inside the guarded call keeps its own message.
+class TestUpdateThoughtPostWriteFailure:
+    """An ``update_thought`` ``Exception`` is answered from one post-write read-back.
 
-    :func:`_residual_write_guard` wraps ``store.create_thought`` and
-    ``store.update_thought``; classifying a curated exception through
-    :func:`_tool_errors`'s own chain must not change what the client sees
-    for it -- one case reachable through each guarded call. The typed-error
-    test classes elsewhere in this module (derived records, the write-time
-    embedding errors) exercise the rest of the reachable branches and must
-    keep passing unmodified.
+    Two cases make no read: a ``CorruptRecordError`` from the update gets the
+    damaged-record message (whether it was raised before the write or after
+    the commit), and cancellation, which is not an ``Exception``, propagates.
+
+    engrava's ``update_thought`` commits, then re-embeds when essence or
+    content changed, re-binds a consolidated reflection, and runs the TTL
+    cleanup of other records -- each of which can itself write and fail,
+    with the change already durable by the time it does. Post-commit
+    auto-embedding passes a provider's own exception through unchanged,
+    whatever its type, so even ``ThoughtNotFoundError``,
+    ``InvalidTransitionError`` and ``StaleDataError`` are reachable this
+    way -- apart from ``CorruptRecordError``, no ``Exception`` type is
+    answered by its type alone. (With ``require_embedding`` on, engrava
+    converts an ordinary failure of the guarded embedding call to
+    ``EmbeddingGenerationError``; a ``CorruptRecordError`` propagates
+    unchanged and a failure reading the provider's ``model_name`` is not
+    converted.) No
+    outcome states what the call did, which step failed, that nothing changed, or
+    that retrying is safe: a read-back is a snapshot, and a value found in
+    place may have been there before the call, not because of it.
     """
 
-    async def test_write_contention_through_store_thought_keeps_its_own_message(
+    async def test_cleanup_step_failure_reports_values_in_place_and_essence_is_changed(
         self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def _contended_create(
-            self: SqliteEngravaCore, thought: ThoughtRecord, **kwargs: object
-        ) -> NoReturn:
-            raise WriteContentionError(operation="create_thought", attempts=1)
+        # A step the store runs after a write (here, the TTL cleanup
+        # pass) fails with the change already committed: the message must
+        # not say the update's own outcome is unconfirmed when a read
+        # already shows the requested essence in place.
+        async def _failing_cleanup(*, exclude_id: str | None = None) -> None:
+            msg = "cleanup of another record failed"
+            raise ValueError(msg)
 
-        monkeypatch.setattr(type(store), "create_thought", _contended_create)
+        monkeypatch.setattr(store, "_maybe_auto_cleanup", _failing_cleanup)
 
         async with _client_for(store) as client:
             result = await client.call_tool(
-                "store_thought", {"essence": "contended", "content": "raced by another writer"}
+                "update_thought",
+                {"thought_id": "thought-alpha", "essence": "changed essence"},
+            )
+
+        # State first: the write landed before the cleanup step ran.
+        updated = await store.get_thought("thought-alpha")
+        assert updated is not None
+        assert updated.essence == "changed essence"
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_matches_message("thought-alpha")
+        assert text == f"Error executing tool update_thought: {expected}"
+        assert "does not recognise" not in text.lower()
+        # No claim that a later step failed -- the values may have been
+        # there before this call, not because of it.
+        assert "later step" not in text.lower()
+        assert "failed afterwards" not in text.lower()
+        _assert_no_leak(text)
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            ThoughtNotFoundError("provider-record"),
+            StaleDataError(
+                entity_type="ThoughtRecord", entity_id="provider-record", expected_version=1
+            ),
+            InvalidTransitionError(
+                entity_type="LifecycleStatus", current_state="ACTIVE", target_state="CREATED"
+            ),
+        ],
+        ids=["thought-not-found", "stale-data", "invalid-transition"],
+    )
+    async def test_provider_exception_after_the_commit_reports_values_in_place(
+        self, failure: Exception
+    ) -> None:
+        # A configured embedding provider's own exception passes through engrava's
+        # post-commit re-embed unchanged (with require_embedding off; when it is
+        # on, only an ordinary failure of the embedding call is converted),
+        # whatever its type. The update is durable, so the message comes from the
+        # read, never from the type's own mapping.
+        provider = _FakeEmbeddingProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            await backend.create_thought(
+                make_thought("provider-record", essence="Original essence", content="Original.")
+            )
+            provider._failure = failure
+
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "update_thought",
+                    {"thought_id": "provider-record", "essence": "Changed essence"},
+                )
+
+            updated = await backend.get_thought("provider-record")
+            assert updated is not None
+            assert updated.essence == "Changed essence"
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_matches_message("provider-record")
+        assert text == f"Error executing tool update_thought: {expected}"
+        assert "No thought exists" not in text
+        assert "Another write changed" not in text
+        _assert_no_leak(text)
+
+    @pytest.mark.parametrize("applied", [True, False], ids=["applied", "not-applied"])
+    async def test_read_back_compares_the_stored_row_not_a_hooks_view(
+        self, monkeypatch: pytest.MonkeyPatch, applied: bool
+    ) -> None:
+        # get_thought returns what a configured on_retrieve hook produced, which can
+        # differ from what is stored. The comparison reads the stored columns.
+        class _ShowsOtherEssence(DefaultEngravaHooks):
+            def __init__(self) -> None:
+                self.shown: str | None = None
+
+            async def on_retrieve(self, thought: ThoughtRecord) -> ThoughtRecord:
+                if self.shown is None:
+                    return thought
+                return thought.model_copy(update={"essence": self.shown})
+
+        hooks = _ShowsOtherEssence()
+        connection = await aiosqlite.connect(":memory:")
+        connection.row_factory = aiosqlite.Row
+        backend = SqliteEngravaCore(connection, hooks=hooks)
+        await backend.ensure_schema()
+        try:
+            await backend.create_thought(
+                make_thought("thought-hooked", essence="Stored essence", content="c")
+            )
+            if applied:
+                # The change is stored; the hook shows something else.
+                async def _failing_cleanup(*, exclude_id: str | None = None) -> None:
+                    msg = "cleanup of another record failed"
+                    raise ValueError(msg)
+
+                monkeypatch.setattr(backend, "_maybe_auto_cleanup", _failing_cleanup)
+                hooks.shown = "What the hook shows"
+            else:
+                # Nothing is stored; the hook shows exactly what was requested.
+                async def _contended(
+                    self: SqliteEngravaCore, thought_id: str, **changes: object
+                ) -> NoReturn:
+                    raise WriteContentionError(operation="update_thought", attempts=1)
+
+                monkeypatch.setattr(type(backend), "update_thought", _contended)
+                hooks.shown = "Requested essence"
+
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "update_thought",
+                    {
+                        "thought_id": "thought-hooked",
+                        "essence": "Requested essence" if not applied else "Stored essence",
+                    },
+                )
+        finally:
+            await connection.close()
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        if applied:
+            expected = _expected_post_write_matches_message("thought-hooked")
+        else:
+            expected = _expected_post_write_mismatch_message(
+                "thought-hooked", detail="The store was busy."
+            )
+        assert text == f"Error executing tool update_thought: {expected}"
+
+    @pytest.mark.parametrize(
+        "scenario", ["matches", "mismatch", "not-found", "read-failed", "damaged-read"]
+    )
+    async def test_every_failure_outcome_performs_exactly_one_confirming_read(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch, scenario: str
+    ) -> None:
+        current = await store.get_thought("thought-alpha")
+        assert current is not None
+        thought_id = "missing-thought" if scenario == "not-found" else "thought-alpha"
+        requested = "never applied" if scenario == "mismatch" else current.essence
+        failure: Exception = (
+            ThoughtNotFoundError(thought_id)
+            if scenario == "not-found"
+            else WriteContentionError(operation="update_thought", attempts=1)
+        )
+
+        async def _failing_update(
+            self: SqliteEngravaCore, thought_id: str, **changes: object
+        ) -> NoReturn:
+            raise failure
+
+        monkeypatch.setattr(type(store), "update_thought", _failing_update)
+
+        finds: list[object] = []
+        suppressed_during_find: list[bool] = []
+        gets: list[str] = []
+        real_find = type(store).execute_mindql
+        real_get = type(store).get_thought
+        real_suppress = type(store).suppress_access_tracking
+        inside_suppression = [False]
+
+        @asynccontextmanager
+        async def _spy_suppress(self: SqliteEngravaCore) -> AsyncIterator[None]:
+            inside_suppression[0] = True
+            try:
+                async with real_suppress(self):
+                    yield
+            finally:
+                inside_suppression[0] = False
+
+        async def _counting_find(
+            self: SqliteEngravaCore, query: object, **kwargs: object
+        ) -> object:
+            finds.append(query)
+            suppressed_during_find.append(inside_suppression[0])
+            if scenario == "read-failed":
+                msg = "the confirming read failed"
+                raise RuntimeError(msg)
+            if scenario == "damaged-read":
+                damaged = CorruptRecordError("thought", "x", ("metadata_json",), ("ValueError",))
+                raise damaged
+            return await real_find(self, query, **kwargs)  # type: ignore[arg-type]
+
+        async def _counting_get(self: SqliteEngravaCore, thought_id: str) -> object:
+            gets.append(thought_id)
+            return await real_get(self, thought_id)
+
+        monkeypatch.setattr(type(store), "suppress_access_tracking", _spy_suppress)
+        monkeypatch.setattr(type(store), "execute_mindql", _counting_find)
+        monkeypatch.setattr(type(store), "get_thought", _counting_get)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": thought_id, "essence": requested}
+            )
+
+        assert result.is_error is True
+        assert len(finds) == 1
+        assert suppressed_during_find == [True]
+        assert gets == []
+        if scenario == "damaged-read":
+            assert "A stored thought could not be read" in _error_text(result.content)
+
+    async def test_a_damaged_record_error_performs_no_read(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _damaged_update(
+            self: SqliteEngravaCore, thought_id: str, **changes: object
+        ) -> NoReturn:
+            damaged = CorruptRecordError("thought", thought_id, ("metadata_json",), ("ValueError",))
+            raise damaged
+
+        reads: list[object] = []
+
+        async def _counting_find(
+            self: SqliteEngravaCore, query: object, **kwargs: object
+        ) -> NoReturn:
+            reads.append(query)
+            raise AssertionError
+
+        monkeypatch.setattr(type(store), "update_thought", _damaged_update)
+        monkeypatch.setattr(type(store), "execute_mindql", _counting_find)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": "thought-alpha", "essence": "x"}
+            )
+
+        assert result.is_error is True
+        assert reads == []
+        assert "A stored thought could not be read" in _error_text(result.content)
+
+    @pytest.mark.parametrize("thought_id", ["it's-a-thought", "back\\slash", "o''quote"])
+    async def test_read_back_finds_an_id_with_quotes_in_it(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch, thought_id: str
+    ) -> None:
+        await store.create_thought(make_thought(thought_id, essence="Quoted id", content="c"))
+
+        async def _failing_cleanup(*, exclude_id: str | None = None) -> None:
+            msg = "cleanup of another record failed"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(store, "_maybe_auto_cleanup", _failing_cleanup)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": thought_id, "essence": "Changed"}
+            )
+
+        text = _error_text(result.content)
+        assert text == (
+            "Error executing tool update_thought: "
+            f"{_expected_post_write_matches_message(thought_id)}"
+        )
+
+    async def test_pre_write_contention_reports_mismatch_and_busy_detail(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Contention while taking update_thought's *own* write lock -- the
+        # guarded UPDATE never runs, so the post-write read-back finds the
+        # essence unchanged (a mismatch) and reports the busy detail.
+        async def _contended_update(
+            self: SqliteEngravaCore, thought_id: str, **changes: object
+        ) -> NoReturn:
+            raise WriteContentionError(operation="update_thought", attempts=1)
+
+        monkeypatch.setattr(type(store), "update_thought", _contended_update)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought",
+                {"thought_id": "thought-alpha", "essence": "never applied"},
+            )
+
+        read_back = await store.get_thought("thought-alpha")
+        assert read_back is not None
+        assert read_back.essence != "never applied"
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_mismatch_message(
+            "thought-alpha", detail="The store was busy."
+        )
+        assert text == f"Error executing tool update_thought: {expected}"
+        # No unconditional "nothing was changed, retrying is safe" claim --
+        # this read-back cannot make that promise.
+        assert "nothing was changed" not in text.lower()
+        assert "retrying the call is safe" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_pre_write_lock_timeout_with_value_already_stored_reports_values_in_place(
+        self,
+    ) -> None:
+        # The requested essence already matches what is stored -- a no-op
+        # from the caller's own perspective. A pre-write WriteLockTimeoutError
+        # (contention on *this* call's own write lock, via a held
+        # suspend_auto_commit window, mirroring TestWriteTimeout's own real
+        # reproduction) still reports values-in-place: the read-back cannot
+        # tell whether this call wrote it or it was already there, and must
+        # not claim a later step failed, since none ran.
+        connection = await aiosqlite.connect(":memory:")
+        connection.row_factory = aiosqlite.Row
+        backend = SqliteEngravaCore(connection, write_lock_acquire_timeout_seconds=0.05)
+        await backend.ensure_schema()
+        await backend.create_thought(
+            make_thought("thought-already-set", essence="same essence", content="c")
+        )
+        window_open = asyncio.Event()
+        close_window = asyncio.Event()
+
+        async def _hold_the_window() -> None:
+            async with backend.suspend_auto_commit():
+                window_open.set()
+                await close_window.wait()
+
+        holder = asyncio.create_task(_hold_the_window())
+        try:
+            await window_open.wait()
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "update_thought",
+                    {"thought_id": "thought-already-set", "essence": "same essence"},
+                )
+            close_window.set()
+            await holder
+        finally:
+            close_window.set()
+            await holder
+            await connection.close()
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_matches_message("thought-already-set")
+        assert text == f"Error executing tool update_thought: {expected}"
+        assert "later step" not in text.lower()
+        assert "failed afterwards" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_illegal_transition_reports_mismatch_and_the_transition_rule(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # The seeded thought is ACTIVE; ACTIVE -> CREATED is backwards and
+        # illegal, raised before the guarded write ever runs. The read-back
+        # finds lifecycle_status unchanged (a mismatch) and reports the
+        # allowed-transitions detail sentence (built from
+        # LifecycleStatus.allowed_transitions(), never a fixed chain --
+        # ARCHIVED -> ACTIVE moves backwards and ACTIVE -> ARCHIVED skips
+        # DONE, and both are allowed).
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought",
+                {"thought_id": "thought-alpha", "lifecycle_status": "CREATED"},
+            )
+
+        read_back = await store.get_thought("thought-alpha")
+        assert read_back is not None
+        assert read_back.lifecycle_status.value == "ACTIVE"
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_mismatch_message(
+            "thought-alpha",
+            detail=(
+                "Cannot change lifecycle status from ACTIVE to CREATED: that "
+                "transition is not allowed. From ACTIVE, the allowed "
+                "transitions are: ARCHIVED, DONE."
+            ),
+        )
+        assert text == f"Error executing tool update_thought: {expected}"
+        assert "skip" not in text.lower()
+        assert "backwards" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_illegal_transition_from_archived_reports_its_own_allowed_targets(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # A second current state, to show the detail sentence is genuinely
+        # derived per-state rather than a fixed chain: ARCHIVED's only
+        # allowed target is ACTIVE (LifecycleStatus.allowed_transitions()),
+        # so ARCHIVED -> DONE is illegal and the message must name ACTIVE,
+        # not restate anything about moving backwards or skipping ahead.
+        await store.update_thought("thought-alpha", lifecycle_status="DONE")
+        await store.update_thought("thought-alpha", lifecycle_status="ARCHIVED")
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought",
+                {"thought_id": "thought-alpha", "lifecycle_status": "DONE"},
+            )
+
+        read_back = await store.get_thought("thought-alpha")
+        assert read_back is not None
+        assert read_back.lifecycle_status.value == "ARCHIVED"
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_mismatch_message(
+            "thought-alpha",
+            detail=(
+                "Cannot change lifecycle status from ARCHIVED to DONE: that "
+                "transition is not allowed. From ARCHIVED, the allowed "
+                "transitions are: ACTIVE."
+            ),
+        )
+        assert text == f"Error executing tool update_thought: {expected}"
+        assert "does not show the requested values" in text.lower()
+        assert "skip" not in text.lower()
+        assert "backwards" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_oversized_essence_reports_mismatch_and_the_invalid_fields(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # A pydantic ValidationError from current.evolve(**changes), raised
+        # before the guarded write ever runs. The read-back finds the
+        # stored essence unchanged (a mismatch) and reports the invalid
+        # field as its detail sentence.
+        # The tool's input schema refuses an essence over 200 characters before
+        # the tool runs, so this drives the implementation directly: the
+        # read-back translation of the domain error is what is under test.
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                await update_thought_impl(store, "thought-alpha", essence="x" * 201)
+
+        read_back = await store.get_thought("thought-alpha")
+        assert read_back is not None
+        assert read_back.essence != "x" * 201
+
+        text = str(excinfo.value)
+        expected = _expected_post_write_mismatch_message(
+            "thought-alpha", detail="The store reported invalid fields (check: essence)."
+        )
+        assert text == expected
+        assert "does not recognise" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_post_commit_validation_error_about_another_record_does_not_blame_this_call(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # This call's own essence is valid and commits fine. A step the
+        # store runs after the write then does two things: a second,
+        # unrelated write changes this same thought's essence again (so the
+        # read-back finds a mismatch on the field this call asked for), and
+        # a pydantic ValidationError fires about a *different* thought's own
+        # essence field. The field name happens to be the same ("essence")
+        # as the one this call supplied, but this call's own value was
+        # never the problem -- the detail sentence must report what the
+        # store said, not claim this call's own supplied essence was
+        # invalid.
+        async def _concurrent_write_then_unrelated_validation_error(
+            *, exclude_id: str | None = None
+        ) -> None:
+            await store._db.execute(
+                "UPDATE thought SET essence = ? WHERE thought_id = ?",
+                ("concurrently changed essence", "thought-alpha"),
+            )
+            ThoughtRecord(
+                thought_id="unrelated-thought",
+                thought_type=ThoughtType.NOTE,
+                essence="",
+                content="unrelated content",
+                priority=Priority.P3,
+                lifecycle_status=LifecycleStatus.CREATED,
+                created_cycle=0,
+                updated_cycle=0,
+                source="agent",
+            )
+
+        monkeypatch.setattr(
+            store, "_maybe_auto_cleanup", _concurrent_write_then_unrelated_validation_error
+        )
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought",
+                {"thought_id": "thought-alpha", "essence": "this call's own valid essence"},
+            )
+
+        # State: this call's own commit landed, but the concurrent write
+        # overwrote it before the read-back ran -- a real mismatch, not one
+        # caused by this call's own essence being invalid.
+        read_back = await store.get_thought("thought-alpha")
+        assert read_back is not None
+        assert read_back.essence == "concurrently changed essence"
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_mismatch_message(
+            "thought-alpha", detail="The store reported invalid fields (check: essence)."
+        )
+        assert text == f"Error executing tool update_thought: {expected}"
+        # Never a caller-blaming claim: this call's own supplied essence is
+        # not named or quoted anywhere in the message.
+        assert "this call's own valid essence" not in text
+        assert "supplied" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_unknown_id_reports_the_not_found_message(self, store: SqliteEngravaCore) -> None:
+        # The read-back's own NOT_FOUND outcome gives the same curated
+        # not-found message ThoughtNotFoundError already gets directly --
+        # whatever store.update_thought actually raised.
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": "ghost-thought", "essence": "x"}
+            )
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        assert text == (
+            "Error executing tool update_thought: No thought exists with id "
+            "'ghost-thought'. Check the identifier, or use search_memory or "
+            "list_memory to find it."
+        )
+        assert "does not recognise" not in text.lower()
+        _assert_no_leak(text)
+
+    async def test_failed_read_back_reports_the_outcome_as_unconfirmed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with _auto_embed_store(provider=_FakeEmbeddingProvider()) as backend:
+            await backend.create_thought(
+                make_thought(
+                    "thought-update-readback-fails",
+                    essence="Original essence",
+                    content="Original content.",
+                )
+            )
+            failing_provider = _FakeEmbeddingProvider(
+                failure=_UnclassifiedError("provider blew up")
+            )
+            monkeypatch.setattr(backend, "_embedding_provider", failing_provider)
+
+            async def _broken_find(query: object, **kwargs: object) -> NoReturn:
+                msg = "the read-back itself failed"
+                raise RuntimeError(msg)
+
+            monkeypatch.setattr(backend, "execute_mindql", _broken_find)
+
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "update_thought",
+                    {
+                        "thought_id": "thought-update-readback-fails",
+                        "content": "Updated content.",
+                    },
+                )
+
+            assert result.is_error is True
+            text = _error_text(result.content)
+            expected = _expected_post_write_read_failed_message("thought-update-readback-fails")
+            assert text == f"Error executing tool update_thought: {expected}"
+            _assert_no_leak(text)
+
+
+class TestReadBackSuppressesAccessTracking:
+    """Every read-back this module performs runs with access tracking suppressed.
+
+    ``_store_thought_busy_message`` and ``_delete_thought_residual_message``
+    wrap their own ``get_thought``, and ``_post_write_read_back`` its MindQL
+    ``FIND``, in ``store.suppress_access_tracking()``: the read is this module's own
+    diagnostic machinery, never a caller retrieval, and must not feed the
+    store's access-frequency signal. Two kinds of test pin this, and they
+    complement each other. The tests in this class build a store with
+    ``access_tracking_enabled=True``, trigger the failure path that runs the
+    read-back, flush the access buffer, and read the raw row back (never
+    through ``get_thought``, which would itself buffer a new access and mask
+    what is being checked); a ``FIND`` does not buffer an access, so for
+    ``update_thought`` this check alone cannot see suppression removed. The
+    spy assertions in ``TestUpdateThoughtPostWriteFailure`` and in
+    ``TestStoreThoughtDiagnosticReadCount`` (``tests/test_busy_store.py``)
+    check that each diagnostic read runs inside
+    ``suppress_access_tracking()``, which catches that case. The other tests
+    for these paths leave access tracking off.
+    """
+
+    async def test_store_thought_busy_readback_does_not_track_access(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connection = await aiosqlite.connect(":memory:")
+        connection.row_factory = aiosqlite.Row
+        backend = SqliteEngravaCore(connection, access_tracking_enabled=True)
+        await backend.ensure_schema()
+        await backend.create_thought(
+            make_thought("thought-access-store", essence="original essence", content="c")
+        )
+
+        async def _contended_create(
+            self: SqliteEngravaCore, thought: object, **kwargs: object
+        ) -> NoReturn:
+            raise WriteContentionError(operation="create_thought", attempts=1)
+
+        monkeypatch.setattr(type(backend), "create_thought", _contended_create)
+
+        try:
+            async with _client_for(backend) as client:
+                # The attempted id already exists, so the busy read-back's
+                # own get_thought finds it -- the "present" branch, the one
+                # that actually performs the suppressed read.
+                result = await client.call_tool(
+                    "store_thought",
+                    {
+                        "essence": "contended, access tracking on",
+                        "content": "irrelevant -- the id collision is what matters",
+                        "thought_id": "thought-access-store",
+                    },
+                )
+            assert result.is_error is True
+
+            await backend.flush_access_buffer()
+            cursor = await connection.execute(
+                "SELECT access_count, last_accessed_at FROM thought WHERE thought_id = ?",
+                ("thought-access-store",),
+            )
+            row = await cursor.fetchone()
+            assert row["access_count"] == 0
+            assert row["last_accessed_at"] is None
+        finally:
+            await connection.close()
+
+    async def test_delete_thought_residual_readback_does_not_track_access(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connection = await aiosqlite.connect(":memory:")
+        connection.row_factory = aiosqlite.Row
+        backend = SqliteEngravaCore(connection, access_tracking_enabled=True)
+        await backend.ensure_schema()
+        await backend.create_thought(
+            make_thought("thought-access-delete", essence="original essence", content="c")
+        )
+
+        async def _failing_delete(self: SqliteEngravaCore, thought_id: str) -> NoReturn:
+            msg = "an error this guard has never seen"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(type(backend), "delete_thought", _failing_delete)
+
+        try:
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "delete_thought", {"thought_id": "thought-access-delete"}
+                )
+            assert result.is_error is True
+
+            await backend.flush_access_buffer()
+            cursor = await connection.execute(
+                "SELECT access_count, last_accessed_at FROM thought WHERE thought_id = ?",
+                ("thought-access-delete",),
+            )
+            row = await cursor.fetchone()
+            assert row["access_count"] == 0
+            assert row["last_accessed_at"] is None
+        finally:
+            await connection.close()
+
+    async def test_update_thought_post_write_readback_does_not_track_access(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connection = await aiosqlite.connect(":memory:")
+        connection.row_factory = aiosqlite.Row
+        backend = SqliteEngravaCore(connection, access_tracking_enabled=True)
+        await backend.ensure_schema()
+        await backend.create_thought(
+            make_thought("thought-access-update", essence="original essence", content="c")
+        )
+
+        async def _failing_cleanup(*, exclude_id: str | None = None) -> None:
+            msg = "cleanup of another record failed"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(backend, "_maybe_auto_cleanup", _failing_cleanup)
+
+        try:
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "update_thought",
+                    {"thought_id": "thought-access-update", "essence": "changed essence"},
+                )
+            assert result.is_error is True
+
+            await backend.flush_access_buffer()
+            cursor = await connection.execute(
+                "SELECT access_count, last_accessed_at FROM thought WHERE thought_id = ?",
+                ("thought-access-update",),
+            )
+            row = await cursor.fetchone()
+            assert row["access_count"] == 0
+            assert row["last_accessed_at"] is None
+        finally:
+            await connection.close()
+
+
+class TestResidualGuardPassesThroughCuratedExceptions:
+    """A curated exception from ``store.create_thought`` keeps its own message.
+
+    :func:`_residual_write_guard` classifies a ``store.create_thought`` failure
+    through :func:`_tool_errors`'s own chain, and a curated exception keeps the
+    message that chain gives it. ``update_thought`` is not classified: an
+    ``Exception`` from it is answered by a read-back (a ``CorruptRecordError``
+    by the damaged-record message with no read), and a missing thought gets the
+    same wording from that read-back's no-such-thought outcome. The
+    typed-error test classes elsewhere in this module (derived records, the
+    write-time embedding errors) exercise the rest of the reachable branches.
+
+    A busy ``sqlite3.OperationalError`` and a typed ``WriteContentionError``
+    from ``store.create_thought`` are not examples of this:
+    :class:`tests.test_busy_store.TestStoreThoughtTypedContention` and
+    ``TestStoreThoughtBusyGuard`` cover those, which
+    :func:`_residual_write_guard` answers before classification (see that
+    function's own docstring).
+    """
+
+    async def test_duplicate_id_through_store_thought_keeps_its_own_message(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Untyped (a bare ValueError, see TestDuplicateThoughtId), but still a
+        # curated classification _tool_errors's own chain recognises --
+        # demonstrates create_thought's classify-once pass-through for a case the
+        # contention special-casing does not touch.
+        async def _colliding_create(
+            self: SqliteEngravaCore, thought: ThoughtRecord, **kwargs: object
+        ) -> NoReturn:
+            msg = f"Thought already exists: {thought.thought_id}"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(type(store), "create_thought", _colliding_create)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "store_thought",
+                {
+                    "essence": "colliding",
+                    "content": "the store reports a duplicate id",
+                    "thought_id": "thought-residual-duplicate",
+                },
             )
 
         assert result.is_error is True
         text = _error_text(result.content)
         lowered = text.lower()
-        assert "busy" in lowered
-        assert "another writer" in lowered
+        assert "thought-residual-duplicate" in text
+        assert "already exists" in lowered
         assert "does not recognise" not in lowered
         _assert_no_leak(text)
 
@@ -2839,7 +3817,7 @@ class TestToolErrorsChainsEveryMappingBranch:
 
 
 # ---------------------------------------------------------------------------
-# Deliverable 5: the exception-surface sweep.
+# The exception-surface sweep.
 # ---------------------------------------------------------------------------
 
 #: Every public exception type ``engrava.domain.exceptions`` defines that
@@ -2851,11 +3829,11 @@ class TestToolErrorsChainsEveryMappingBranch:
 #: its domain exceptions, so it is where a newly added one appears.
 _OUT_OF_SCOPE: dict[str, str] = {
     "EngravaError": ("abstract base; engrava raises a concrete subclass, never this type itself"),
-    "ActionNotFoundError": "no MCP tool touches the Action domain",
     "ReadOnlyViolationError": (
         "read-only mode is enforced by not registering write tools and by "
-        "engrava_mcp's own ReadOnlyStore, never by engrava's ReadOnlyEngrava -- "
-        "this type cannot be raised through this server"
+        "serving reads from engrava's ReadOnlyEngrava over a mode=ro connection; "
+        "no tool calls a write method on it, so this type cannot be raised "
+        "through this server"
     ),
     "EmbeddingProviderContractError": (
         "raised when the store needs an embedding provider's dimension (for a "
@@ -2865,7 +3843,8 @@ _OUT_OF_SCOPE: dict[str, str] = {
     ),
     "JournalIntegrityError": (
         "raised only by from_config's on-open journal verification, before the "
-        "lifespan starts serving any tool call"
+        "lifespan starts serving any tool call; verify_journal reports a broken "
+        "chain in its result and does not raise this type"
     ),
     "ExtensionMigrationError": "requires an installed extension; this server registers none",
     "CoreMigrationError": (
@@ -2896,6 +3875,37 @@ _OUT_OF_SCOPE: dict[str, str] = {
         "library's own store class directly, so no override can be installed, and "
         "the window itself runs none of the configured hooks (on_store runs after "
         "both of its locks are released)"
+    ),
+    "EmbeddingDimensionUnknownError": (
+        "raised by a provider's dimension before it has embedded anything. Writes "
+        "treat it as no dimension declared, and search embeds the query first, "
+        "which gives each of the four built-in providers (the only ones a "
+        "configuration can build) a dimension before the vector search reads "
+        "it; only a provider that never learns one, which this server cannot be "
+        "given, can reach it"
+    ),
+    "EngineOwnedFieldError": (
+        "raised when an update names a field the engine owns; update_thought "
+        "forwards only essence, content, priority, lifecycle_status and "
+        "confidence, none of which is engine-owned, and invalidate_thought and "
+        "invalidate_edge forward only valid_until, which is not engine-owned either; "
+        "no other tool updates an edge, and update_action forwards only status and "
+        "verification_status to an update that makes no such check"
+    ),
+    "InvalidRevisionTokenError": (
+        "raised for an expected_revision token that cannot belong to the call; "
+        "no tool accepts or forwards a revision token, invalidate_thought, "
+        "invalidate_edge and update_action included"
+    ),
+    "ReadOnlyOpenError": (
+        "startup only, reported by the startup summary: raised by engrava's "
+        "read-only opener when the server opens its store, before any tool call "
+        "is possible, so no tool can raise it"
+    ),
+    "SupersessionError": (
+        "raised only by the supersession call, which no tool makes; link_thoughts "
+        "refuses the SUPERSEDES edge type before it calls create_edge, which "
+        "applies no supersession rule anyway"
     ),
 }
 
@@ -2952,10 +3962,14 @@ def _handled_public_exception_names(public_types: dict[str, type[EngravaError]])
     """Names from ``public_types`` that ``_tool_errors`` actually maps.
 
     A name is "handled" only when it is both named in one of
-    ``_tool_errors``'s own ``except`` clauses AND bound, in
-    :mod:`engrava_mcp.server`'s own module namespace, to the exact class
-    object ``public_types`` gives it -- not merely text-matched -- so an
-    unrelated same-named symbol cannot pass as coverage.
+    ``_tool_errors``'s own ``except`` clauses AND bound, in the namespace
+    ``_tool_errors`` is defined in, to the exact class object ``public_types``
+    gives it -- not merely text-matched -- so an unrelated same-named symbol
+    cannot pass as coverage. ``_tool_errors`` lives in
+    :mod:`engrava_mcp.errors`, so the lookup resolves names through that
+    module's globals, not :mod:`engrava_mcp.server`'s. ``inspect.unwrap`` is
+    needed because ``_tool_errors`` is wrapped by ``@asynccontextmanager``,
+    whose own ``__globals__`` are ``contextlib``'s.
 
     Args:
         public_types: The mapping from :func:`_engrava_public_exception_types`.
@@ -2965,10 +3979,11 @@ def _handled_public_exception_names(public_types: dict[str, type[EngravaError]])
 
     """
     named = _except_clause_type_names(server_module._tool_errors)
+    tool_errors_globals = inspect.unwrap(server_module._tool_errors).__globals__
     return {
         name
         for name in named
-        if name in public_types and getattr(server_module, name, None) is public_types[name]
+        if name in public_types and tool_errors_globals.get(name) is public_types[name]
     }
 
 
@@ -3060,11 +4075,13 @@ class TestExceptionSurfaceSweep:
         assert _unaccounted_exception_types(public_types, handled_narrow, excused) == []
 
     def test_every_currently_mapped_type_is_reachable_through_the_import(self) -> None:
-        # The identity check in _handled_public_exception_names depends on
-        # engrava_mcp.server importing each mapped type by its real name; this
-        # pins that precondition so a future refactor (e.g. importing under an
-        # alias) fails here with a clear reason rather than silently reopening
-        # every type it renamed as "unmapped".
+        # The identity check in _handled_public_exception_names depends on each
+        # mapped type being imported by its real name into the namespace
+        # _tool_errors is defined in (engrava_mcp.errors's own module
+        # globals -- see inspect.unwrap(server_module._tool_errors).__globals__);
+        # this pins that precondition so a future refactor (e.g. importing under
+        # an alias) fails here with a clear reason rather than silently
+        # reopening every type it renamed as "unmapped".
         public_types = _engrava_public_exception_types()
         handled = _handled_public_exception_names(public_types)
         assert "ThoughtNotFoundError" in handled
@@ -3073,3 +4090,645 @@ class TestExceptionSurfaceSweep:
         assert "WriteContentionError" in handled
         assert "WriteLockTimeoutError" in handled
         assert "ConnectionQuarantinedError" in handled
+
+
+# ---------------------------------------------------------------------------
+# Damaged stored records, write-side vector width refusals, and the types
+# this server excuses because no tool can reach them.
+# ---------------------------------------------------------------------------
+
+#: Text planted inside a damaged payload. A curated message must never carry it.
+_DAMAGED_BYTES_MARKER = "stored-bytes-marker-7f3a"
+
+
+#: One fixed UPDATE per table, so no statement is built from a name.
+_DAMAGE_STATEMENTS = {
+    "thought": "UPDATE thought SET metadata_json = X'FF' || CAST(? AS BLOB) WHERE thought_id = ?",
+    "edge": "UPDATE edge SET metadata_json = X'FF' || CAST(? AS BLOB) WHERE edge_id = ?",
+}
+
+_THOUGHT_ALPHA_ROW = (
+    "SELECT CAST(metadata_json AS BLOB), essence FROM thought WHERE thought_id = 'thought-alpha'"
+)
+
+
+async def _damage_payload(
+    store: SqliteEngravaCore, table: Literal["thought", "edge"], row_id: str
+) -> None:
+    """Overwrite one row's ``metadata_json`` with bytes engrava cannot decode.
+
+    Args:
+        store: The store whose connection is written through.
+        table: ``"thought"`` or ``"edge"``.
+        row_id: The id of the row to damage.
+
+    """
+    await store._db.execute(_DAMAGE_STATEMENTS[table], (_DAMAGED_BYTES_MARKER, row_id))
+    await store._db.commit()
+
+
+def _assert_damaged_record_message(text: str, *, subject: str) -> None:
+    """Assert the curated damaged-record message, naming no stored text.
+
+    Args:
+        text: The client-facing error message.
+        subject: The leading words the record kind selects.
+
+    """
+    assert subject in text
+    assert "could not be read" in text
+    assert "Nothing was changed" not in text
+    assert _DAMAGED_BYTES_MARKER not in text
+    assert "thought-alpha" not in text
+    assert "thought-beta" not in text
+    _assert_no_leak(text)
+
+
+class TestCorruptRecord:
+    """A stored record engrava cannot decode reaches the client as a curated message.
+
+    The message depends on the kind of record alone, and none of the stored
+    bytes, the record's id, the damaged column or the decoding failure's type name
+    reaches the wire.
+    """
+
+    @pytest.mark.parametrize(
+        ("kind", "subject"),
+        [
+            ("thought", "A stored thought"),
+            ("edge", "A stored edge"),
+            ("journal_entry", "A journal entry"),
+            (None, "A stored value"),
+        ],
+    )
+    async def test_the_message_is_chosen_by_record_kind(
+        self, kind: Literal["thought", "edge", "journal_entry"] | None, subject: str
+    ) -> None:
+        err = CorruptRecordError(
+            kind,
+            f"id-{_DAMAGED_BYTES_MARKER}",
+            ("metadata_json",),
+            ("UnicodeDecodeError",),
+            repair_blocked=True,
+        )
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise err
+
+        text = str(excinfo.value)
+        assert text.startswith(subject)
+        assert _DAMAGED_BYTES_MARKER not in text
+        assert "whoever operates this server" in text
+        _assert_no_leak(text)
+
+    async def test_get_thought_on_a_damaged_thought(self, store: SqliteEngravaCore) -> None:
+        await _damage_payload(store, "thought", "thought-alpha")
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("get_thought", {"thought_id": "thought-alpha"})
+
+        assert result.is_error is True
+        _assert_damaged_record_message(_error_text(result.content), subject="A stored thought")
+
+    async def test_list_memory_over_a_damaged_thought(self, store: SqliteEngravaCore) -> None:
+        await _damage_payload(store, "thought", "thought-alpha")
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("list_memory", {})
+
+        assert result.is_error is True
+        _assert_damaged_record_message(_error_text(result.content), subject="A stored thought")
+
+    async def test_update_thought_on_a_damaged_thought_writes_nothing(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        await _damage_payload(store, "thought", "thought-alpha")
+        cursor = await store._db.execute(_THOUGHT_ALPHA_ROW)
+        before = tuple(await cursor.fetchone())  # type: ignore[arg-type]
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": "thought-alpha", "essence": "A new essence"}
+            )
+
+        cursor = await store._db.execute(_THOUGHT_ALPHA_ROW)
+        assert tuple(await cursor.fetchone()) == before  # type: ignore[arg-type]
+        assert result.is_error is True
+        text = _error_text(result.content)
+        _assert_damaged_record_message(text, subject="A stored thought")
+        assert "does not recognise" not in text
+
+    async def test_update_thought_damaged_record_after_the_commit_is_the_damaged_record_message(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # engrava re-raises a CorruptRecordError that an embedding provider meets after
+        # the update committed. A post-commit step stands in for the provider here.
+        # The damaged-record message makes no claim about what the call did, so it is
+        # true here as it is for a refused update of a damaged thought.
+        async def _cleanup_meets_a_damaged_record(*, exclude_id: str | None = None) -> None:
+            damaged = CorruptRecordError(
+                "thought", "thought-beta", ("metadata_json",), ("ValueError",)
+            )
+            raise damaged
+
+        monkeypatch.setattr(store, "_maybe_auto_cleanup", _cleanup_meets_a_damaged_record)
+
+        async with _client_for(store) as client:
+            result = await client.call_tool(
+                "update_thought", {"thought_id": "thought-alpha", "essence": "A new essence"}
+            )
+
+        updated = await store.get_thought("thought-alpha")
+        assert updated is not None
+        assert updated.essence == "A new essence"
+        assert result.is_error is True
+        text = _error_text(result.content)
+        assert text.startswith("Error executing tool update_thought: A stored thought could not")
+        assert "A read just now" not in text
+        assert "Nothing was changed" not in text
+        assert _DAMAGED_BYTES_MARKER not in text
+        _assert_no_leak(text)
+
+    @pytest.mark.parametrize("tool", ["get_edges", "list_edges"])
+    async def test_edge_reads_over_a_damaged_edge(
+        self, store: SqliteEngravaCore, tool: str
+    ) -> None:
+        async with _client_for(store) as client:
+            linked = await client.call_tool(
+                "link_thoughts",
+                {
+                    "from_thought_id": "thought-alpha",
+                    "to_thought_id": "thought-beta",
+                    "edge_type": "ASSOCIATED",
+                },
+            )
+            assert linked.structured_content is not None
+            edge_id = linked.structured_content["edge"]["edge_id"]
+            await _damage_payload(store, "edge", edge_id)
+
+            arguments = {"thought_id": "thought-alpha"} if tool == "get_edges" else {}
+            result = await client.call_tool(tool, arguments)
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        _assert_damaged_record_message(text, subject="A stored edge")
+        assert edge_id not in text
+
+    async def test_query_memory_over_an_undecodable_text_value(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # A TEXT value the SQLite driver cannot decode: a raw reader cannot tell
+        # which table it came from, so the record kind is unknown.
+        await store._db.execute(
+            "UPDATE thought SET essence = CAST(X'FF' || CAST(? AS BLOB) AS TEXT) "
+            "WHERE thought_id = 'thought-alpha'",
+            (_DAMAGED_BYTES_MARKER,),
+        )
+        await store._db.commit()
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("query_memory", {"query": "FIND thoughts"})
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        assert "A stored value could not be read" in text
+        assert _DAMAGED_BYTES_MARKER not in text
+        _assert_no_leak(text)
+
+
+class _WidthDriftProvider(_FakeEmbeddingProvider):
+    """A provider whose vectors can be made to differ in length from its declared dimension."""
+
+    def __init__(self) -> None:
+        super().__init__(dimension=3, model_name="width-drift-model")
+        self.vector_length = 3
+
+    async def embed(self, text: str) -> list[float]:
+        del text
+        return [0.1] * self.vector_length
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        return [await self.embed(text) for text in texts]
+
+
+#: What a refused embedding width says, and nothing more: it names no embedding, so
+#: it cannot blame the wrong one, and it predicts no later failure.
+_WIDTH_SENTENCE = (
+    "An embedding was refused because its size differs from the size this memory's "
+    "embeddings use. The embedding configuration may need to be corrected by whoever "
+    "operates this server."
+)
+
+
+class TestWriteSideVectorWidthRefusal:
+    """A vector the store refuses to write is not reported as a search that could not run.
+
+    ``VectorDimensionMismatchError`` carries the thought's id for a write and
+    ``None`` for a query. The query case keeps its own message (see
+    ``TestVectorDimensionMismatch``); for ``store_thought`` the write case says
+    the thought was stored and that an embedding was refused, without saying
+    whose, and ``update_thought`` adds the same refusal sentence to its
+    read-back message.
+    """
+
+    async def test_direct_write_refusal_does_not_read_as_a_failed_search(self) -> None:
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise VectorDimensionMismatchError(expected=5, actual=3, thought_id="t-secret-id")
+
+        text = str(excinfo.value)
+        assert "search_memory could not run" not in text
+        assert text == f"The thought was stored. {_WIDTH_SENTENCE}"
+        assert "t-secret-id" not in text
+        assert "5" not in text
+        assert "3" not in text
+        _assert_no_leak(text)
+
+    async def test_direct_query_refusal_keeps_the_search_message(self) -> None:
+        with pytest.raises(ToolError) as excinfo:
+            async with _tool_errors():
+                raise VectorDimensionMismatchError(expected=5, actual=3)
+
+        assert str(excinfo.value).startswith("search_memory could not run")
+
+    async def test_store_thought_over_the_wire_says_the_thought_was_stored(self) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            provider.vector_length = 2  # every vector is now shorter than the declared width
+
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "store_thought",
+                    {
+                        "essence": "Tea steeping notes",
+                        "content": "Steep gently.",
+                        "thought_id": "drift-1",
+                    },
+                )
+
+            # State first: the thought is committed before auto-embed runs.
+            assert await backend.get_thought("drift-1") is not None
+            assert result.is_error is True
+            text = _error_text(result.content)
+            assert "search_memory could not run" not in text
+            assert "thought was stored" in text.lower()
+            assert "drift-1" not in text
+            _assert_no_leak(text)
+
+    async def test_update_thought_over_the_wire_reports_the_update_and_the_refused_embedding(
+        self,
+    ) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            async with _client_for(backend) as client:
+                stored = await client.call_tool(
+                    "store_thought",
+                    {
+                        "essence": "Tea steeping notes",
+                        "content": "Steep gently.",
+                        "thought_id": "drift-2",
+                    },
+                )
+                assert stored.is_error is False
+                provider.vector_length = 2  # the re-embed is now shorter than the declared width
+
+                result = await client.call_tool(
+                    "update_thought",
+                    {"thought_id": "drift-2", "content": "Steep for three minutes."},
+                )
+
+            # State first: the update is committed, and the earlier vector stays.
+            updated = await backend.get_thought("drift-2")
+            assert updated is not None
+            assert updated.content == "Steep for three minutes."
+            assert await backend.get_embedding("drift-2") is not None
+            assert result.is_error is True
+            text = _error_text(result.content)
+            # The read finds the requested content in place, so the read-back message
+            # leads; the width refusal adds one sentence that says only what is known.
+            # The id in the text is the caller's own argument, not the provider's or
+            # the store's.
+            expected = _expected_post_write_matches_message("drift-2")
+            assert text == f"Error executing tool update_thought: {expected} {_WIDTH_SENTENCE}"
+            assert "search_memory could not run" not in text
+            _assert_no_leak(text)
+
+    async def test_refused_reflection_rebind_does_not_blame_the_updated_thoughts_embedding(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # After the update's own embedding is written, engrava re-binds a dependent
+        # reflection, and that reflection's centroid can be the vector the store
+        # refuses. The error then carries the reflection's id, not the updated
+        # thought's, and the updated thought's embedding is in place.
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            await backend.create_thought(
+                make_thought("member-1", essence="Original essence", content="Original.")
+            )
+
+            async def _refused_rebind(source_id: str) -> None:
+                raise VectorDimensionMismatchError(
+                    expected=3, actual=2, thought_id="the-reflection-id"
+                )
+
+            monkeypatch.setattr(backend, "_rebind_after_write", _refused_rebind)
+
+            async with _client_for(backend) as client:
+                result = await client.call_tool(
+                    "update_thought", {"thought_id": "member-1", "content": "Changed content."}
+                )
+
+            updated = await backend.get_thought("member-1")
+            assert updated is not None
+            assert updated.content == "Changed content."
+            assert await backend.get_embedding("member-1") is not None
+
+        assert result.is_error is True
+        text = _error_text(result.content)
+        expected = _expected_post_write_matches_message("member-1")
+        assert text == f"Error executing tool update_thought: {expected} {_WIDTH_SENTENCE}"
+        assert "new embedding could not be written" not in text
+        assert "the-reflection-id" not in text
+
+    async def test_a_transient_width_refusal_does_not_predict_later_failures(self) -> None:
+        provider = _WidthDriftProvider()
+        async with (
+            _auto_embed_store(provider=provider) as backend,
+            _client_for(backend) as client,
+        ):
+            stored = await client.call_tool(
+                "store_thought",
+                {"essence": "Tea", "content": "Steep gently.", "thought_id": "flaky-1"},
+            )
+            assert stored.is_error is False
+            provider.vector_length = 2  # one short vector ...
+            failed = await client.call_tool(
+                "update_thought", {"thought_id": "flaky-1", "content": "Steep two minutes."}
+            )
+            provider.vector_length = 3  # ... then the provider recovers
+            retried = await client.call_tool(
+                "update_thought", {"thought_id": "flaky-1", "content": "Steep three minutes."}
+            )
+            stored_again = await client.call_tool(
+                "store_thought",
+                {"essence": "Tea 2", "content": "More tea.", "thought_id": "flaky-2"},
+            )
+
+        assert failed.is_error is True
+        assert retried.is_error is False
+        assert stored_again.is_error is False
+        text = _error_text(failed.content)
+        assert "later" not in text.lower()
+        assert "Retrying will not help" not in text
+        assert "every" not in text.lower()
+
+
+class TestMemoryStatsEmbeddingCoverage:
+    """``memory_stats`` and ``engrava://stats`` carry the store's embedding coverage."""
+
+    async def test_embedded_thoughts_are_counted_with_their_model(self) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            async with _client_for(backend) as client:
+                for thought_id in ("cov-1", "cov-2"):
+                    stored = await client.call_tool(
+                        "store_thought",
+                        {"essence": "Tea notes", "content": "Steep.", "thought_id": thought_id},
+                    )
+                    assert stored.is_error is False
+                result = await client.call_tool("memory_stats", {})
+
+            assert result.is_error is False
+            coverage = result.structured_content["metrics"]["embeddings"]  # type: ignore[index]
+            assert coverage == {
+                "eligible": 2,
+                "embedded": 2,
+                "missing": 0,
+                "model_name": "width-drift-model",
+                "dimension": 3,
+            }
+
+    async def test_a_thought_whose_embedding_failed_counts_as_missing(self) -> None:
+        provider = _WidthDriftProvider()
+        async with _auto_embed_store(provider=provider) as backend:
+            async with _client_for(backend) as client:
+                await client.call_tool(
+                    "store_thought",
+                    {"essence": "Tea notes", "content": "Steep.", "thought_id": "cov-ok"},
+                )
+                provider.vector_length = 2
+                await client.call_tool(
+                    "store_thought",
+                    {"essence": "Coffee notes", "content": "Grind.", "thought_id": "cov-gap"},
+                )
+                result = await client.call_tool("memory_stats", {})
+
+            coverage = result.structured_content["metrics"]["embeddings"]  # type: ignore[index]
+            assert coverage["eligible"] == 2
+            assert coverage["embedded"] == 1
+            assert coverage["missing"] == 1
+
+    async def test_a_store_without_embeddings_reports_none(self, store: SqliteEngravaCore) -> None:
+        async with _client_for(store) as client:
+            result = await client.call_tool("memory_stats", {})
+
+        assert result.structured_content["metrics"]["embeddings"] is None  # type: ignore[index]
+
+
+class TestExcusedTypesAreUnreachable:
+    """What the excuses in ``_OUT_OF_SCOPE`` rest on, pinned where a tool could change it."""
+
+    async def test_the_tool_surface_the_excuses_were_probed_on(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # Several excuses say "no tool calls X". A tool added later can make one
+        # reachable, so a change to this set is the moment to re-run the census
+        # and re-read every entry that names what no tool does.
+        async with _client_for(store) as client:
+            names = sorted(tool.name for tool in (await client.list_tools()).tools)
+
+        assert names == sorted(
+            [
+                "delete_edge",
+                "delete_thought",
+                "get_actions",
+                "get_edges",
+                "get_thought",
+                "invalidate_edge",
+                "invalidate_thought",
+                "link_thoughts",
+                "list_edges",
+                "list_memory",
+                "memory_stats",
+                "query_memory",
+                "search_keywords",
+                "search_memory",
+                "store_action",
+                "store_thought",
+                "update_action",
+                "update_thought",
+                "verify_journal",
+            ]
+        )
+
+    async def test_deleting_an_absent_edge_returns_false_instead_of_raising(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        async with _client_for(store) as client:
+            result = await client.call_tool("delete_edge", {"edge_id": "no-such-edge"})
+
+        assert result.is_error is False
+        assert result.structured_content == {"deleted": False}
+
+    async def test_no_tool_forwards_an_engine_owned_field_or_a_revision_token(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: dict[str, list[dict[str, object]]] = {}
+
+        def _spy(name: str) -> None:
+            original = getattr(store, name)
+
+            async def _recorded(*args: object, **kwargs: object) -> object:
+                seen.setdefault(name, []).append(dict(kwargs))
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(store, name, _recorded)
+
+        for name in (
+            "update_thought",
+            "create_thought",
+            "delete_thought",
+            "create_edge",
+            "invalidate_thought",
+            "invalidate_edge",
+            "create_action",
+            "update_action",
+        ):
+            _spy(name)
+
+        async with _client_for(store) as client:
+            await client.call_tool(
+                "update_thought",
+                {
+                    "thought_id": "thought-alpha",
+                    "essence": "Coffee grinding notes",
+                    "content": "Grind just before brewing.",
+                    "priority": "P1",
+                    "lifecycle_status": "ACTIVE",
+                    "confidence": 0.5,
+                    "confirmation_count": 9,
+                    "expected_revision": "r1",
+                },
+            )
+            await client.call_tool("store_thought", {"essence": "Another note", "content": "x"})
+            linked = await client.call_tool(
+                "link_thoughts",
+                {
+                    "from_thought_id": "thought-alpha",
+                    "to_thought_id": "thought-beta",
+                    "edge_type": "ASSOCIATED",
+                },
+            )
+            assert linked.structured_content is not None
+            await client.call_tool(
+                "invalidate_edge",
+                {
+                    "edge_id": linked.structured_content["edge"]["edge_id"],
+                    "valid_until": "2026-06-01T00:00:00Z",
+                },
+            )
+            await client.call_tool(
+                "invalidate_thought",
+                {"thought_id": "thought-alpha", "valid_until": "2026-06-01T00:00:00Z"},
+            )
+            await client.call_tool(
+                "store_action",
+                {
+                    "source_thought_id": "thought-alpha",
+                    "action_type": "TOOL_CALL",
+                    "intent": "Grind the beans",
+                    "action_id": "census-action",
+                },
+            )
+            await client.call_tool(
+                "update_action",
+                {
+                    "action_id": "census-action",
+                    "status": "EXECUTING",
+                    "verification_status": "PARTIAL",
+                    "expected_revision": "r1",
+                    "action_outcome_score": 1.0,
+                },
+            )
+            await client.call_tool("delete_thought", {"thought_id": "thought-beta"})
+
+        engine_owned = {
+            "confirmation_count",
+            "access_count",
+            "last_accessed_at",
+            "action_outcome_score",
+        }
+        # invalidate_thought writes through update_thought, so that spy sees a second call:
+        # the update_thought tool's own call, then the one that closes the window.
+        assert [set(call) for call in seen["update_thought"]] == [
+            {"essence", "content", "priority", "lifecycle_status", "confidence"},
+            {"valid_until"},
+        ]
+        assert not engine_owned & {key for call in seen["update_thought"] for key in call}
+        assert set(seen) == {
+            "update_thought",
+            "create_thought",
+            "create_edge",
+            "delete_thought",
+            "invalidate_thought",
+            "invalidate_edge",
+            "create_action",
+            "update_action",
+        }
+        # The invalidate calls pass only the identifier and the caller's timestamp.
+        assert seen["invalidate_thought"] == [{}]
+        assert seen["invalidate_edge"] == [{}]
+        # create_action takes the record alone; update_action takes the two fields it
+        # advances, as keywords, and nothing the engine owns.
+        assert seen["create_action"] == [{}]
+        assert seen["update_action"] == [{"status": "EXECUTING", "verification_status": "PARTIAL"}]
+        for calls in seen.values():
+            for kwargs in calls:
+                assert "expected_revision" not in kwargs
+
+    async def test_search_succeeds_on_a_provider_that_learns_its_dimension_while_embedding(
+        self, store: SqliteEngravaCore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The four built-in providers a configuration can build establish their
+        # dimension before the vector search needs it: the three remote providers
+        # from their configuration, the local one while loading model metadata.
+        # Search embeds the query before the vector search reads the dimension.
+        # This stand-in learns its dimension only on its first embedding, which
+        # shows that embedding the query first is enough.
+        class _LearnsOnFirstEmbed:
+            model_name = "learns-on-first-embed"
+
+            def __init__(self) -> None:
+                self._dimension: int | None = None
+
+            @property
+            def dimension(self) -> int:
+                if self._dimension is None:
+                    msg = "Dimension not yet known."
+                    raise engrava_exceptions.EmbeddingDimensionUnknownError(msg)
+                return self._dimension
+
+            async def embed(self, text: str) -> list[float]:
+                del text
+                self._dimension = 4
+                return [0.1] * 4
+
+            async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+                return [await self.embed(text) for text in texts]
+
+        monkeypatch.setattr(store, "_embedding_provider", _LearnsOnFirstEmbed())
+
+        async with _client_for(store) as client:
+            result = await client.call_tool("search_memory", {"query_text": "coffee"})
+
+        assert result.is_error is False

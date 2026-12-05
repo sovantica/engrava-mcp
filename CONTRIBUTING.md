@@ -87,7 +87,7 @@ pytest --cov --cov-fail-under=90
    pytest --cov --cov-fail-under=90
    ```
 3. **Write clear commit messages** — Conventional Commits 1.0.0, imperative mood
-   ("Add read-only gating", not "Added read-only gating").
+   (`Add read-only gating`, not `Added read-only gating`).
 4. **Update documentation** if your change affects the tool surface, configuration,
    or client setup.
 5. **Add docstrings** — Google-style docstrings on all public symbols.
@@ -102,7 +102,7 @@ This repo follows a three-tier `feature/* → release/vX.Y.Z → main` flow.
 | `release/v<X.Y.Z>` | The active integration and stabilisation branch for the next version. Feature branches land here (squash), then it is forward-merged into `main`. |
 | `<type>/<kebab-description>` | Feature / fix / chore branches. Plain English; ≤ 50 chars; lowercase kebab-case (e.g. `feature/read-only-resources`, `fix/empty-config-warning`). |
 
-Open PRs from your feature branch targeting the active `release/vX.Y.Z` branch. CI must be green before review. The CHANGELOG is hand-maintained: add your user-facing change to the current release's section as part of your PR.
+Open PRs from your feature branch targeting the active `release/vX.Y.Z` branch. CI must be green before review. Do not edit the CHANGELOG in your PR: each new section is generated at release prep by the notes script (`scripts/release_notes.py`) from the commit messages, so write the subject of a `feat`, `fix` or `perf` commit as the one-line entry a user should read; an entry is corrected in its commit message.
 
 ## Commit messages — Conventional Commits 1.0.0
 

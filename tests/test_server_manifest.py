@@ -1,10 +1,10 @@
 """Guards on the registry manifest's declared environment variables.
 
 ``server.json`` is what the MCP Registry publishes and what a host reads to
-build the launch command for this server. The server reads exactly three
-environment variables and refuses to start unless a store variable is set.
-This module guards that the manifest declares them, and proves that a host
-supplying only what the manifest asks for gets a server that starts.
+build the launch command for this server. The server refuses to start unless
+a store variable is set. This module guards that the manifest declares the
+variables listed in :data:`EXPECTED_DECLARATIONS`, in order, and proves that a
+host supplying only what the manifest asks for gets a server that starts.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
+from engrava_mcp.provider import DEBUG_ENV_VAR
 from engrava_mcp.server import READ_ONLY_ENV_VAR
 
 if TYPE_CHECKING:
@@ -41,6 +42,7 @@ EXPECTED_DECLARATIONS: Mapping[str, Mapping[str, object]] = {
     DB_PATH_ENV_VAR: {"isRequired": True, "format": "filepath"},
     CONFIG_ENV_VAR: {"isRequired": False, "format": "filepath"},
     READ_ONLY_ENV_VAR: {"isRequired": False, "format": "boolean"},
+    DEBUG_ENV_VAR: {"isRequired": False, "format": "boolean"},
 }
 
 
@@ -76,15 +78,17 @@ def _manifest_environment_variables() -> list[dict[str, object]]:
     return declared
 
 
-def test_manifest_declares_the_three_environment_variables() -> None:
-    """The manifest declares exactly the three variables the server reads, in order.
+def test_manifest_declares_the_environment_variables_in_order() -> None:
+    """The manifest declares exactly the expected variables, in order.
 
     The ordered list of names is asserted exactly against
     :data:`EXPECTED_DECLARATIONS`, which also rules out duplicates. Each
     entry's key set must be exactly ``{"name", "description", "isRequired",
     "format"}`` -- so a ``default``, ``value``, ``placeholder`` or
     ``isSecret`` fails this test too -- with a non-empty description and the
-    ``isRequired`` / ``format`` from :data:`EXPECTED_DECLARATIONS`.
+    ``isRequired`` / ``format`` from :data:`EXPECTED_DECLARATIONS`. The
+    ``isRequired`` comparison is by identity, so a JSON ``0`` or ``1`` fails
+    where ``==`` would pass it as ``False`` or ``True``.
 
     A manifest without the field fails here.
     """
@@ -99,7 +103,7 @@ def test_manifest_declares_the_three_environment_variables() -> None:
         assert entry["description"]
 
         expected = EXPECTED_DECLARATIONS[entry["name"]]
-        assert entry["isRequired"] == expected["isRequired"], entry["name"]
+        assert entry["isRequired"] is expected["isRequired"], entry["name"]
         assert entry["format"] == expected["format"], entry["name"]
 
 

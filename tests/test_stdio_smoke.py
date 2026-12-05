@@ -20,7 +20,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 if TYPE_CHECKING:
     from pathlib import Path
 
-#: Every tool the server advertises over stdio (6 read + 5 write).
+#: Every tool the server advertises over stdio (9 read, 9 write and the journal check).
 EXPECTED_TOOL_NAMES = frozenset(
     {
         "get_thought",
@@ -31,11 +31,17 @@ EXPECTED_TOOL_NAMES = frozenset(
         "memory_stats",
         "get_edges",
         "list_edges",
+        "get_actions",
         "store_thought",
         "update_thought",
         "link_thoughts",
         "delete_thought",
         "delete_edge",
+        "invalidate_thought",
+        "invalidate_edge",
+        "store_action",
+        "update_action",
+        "verify_journal",
     }
 )
 
@@ -65,7 +71,7 @@ def _server_params(db_path: Path) -> StdioServerParameters:
 async def test_stdio_subprocess_serves_tools(tmp_path: Path) -> None:
     """Spawn the real server and round-trip a tool call over stdio.
 
-    Asserts the client initialises, the full 13-tool surface is advertised,
+    Asserts the client initialises, the full 19-tool surface is advertised,
     and a ``memory_stats`` call returns a valid result for the empty store.
 
     Args:

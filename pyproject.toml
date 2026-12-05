@@ -1,13 +1,23 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+# PEP 639 (SPDX `license` string below) needs setuptools' own support for it. setuptools 77.0.0
+# added that support; the first version pip can actually install is 77.0.1 (77.0.0 and 77.0.2
+# carry no PyPI file; verified against the PyPI JSON API 2026-10-16). A setuptools below that line
+# rejects a string `license` outright: "project.license must be valid exactly by one definition",
+# still expecting the old {text = ...}/{file = ...} table.
+requires = ["setuptools>=77.0.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "engrava-mcp"
-version = "0.7.0"
+version = "0.8.0"
 description = "Model Context Protocol server for Engrava - expose an agent memory database to any MCP client over stdio."
 readme = "README.md"
-license = {text = "MIT"}
+# SPDX license expression (PEP 639), not the deprecated {text = "MIT"} table: setuptools marks
+# that table form deprecated with a 2027-02-18 removal target, which is not a guaranteed cutoff --
+# past that date setuptools still only warns unless SETUPTOOLS_ENFORCE_DEPRECATION is set, it does
+# not reject the table form on its own. No classifier alongside it -- PEP 639 deprecates the
+# "License :: OSI Approved :: ..." classifiers in favor of this expression.
+license = "MIT"
 requires-python = ">=3.11"
 authors = [{name = "Sovantica", email = "hello@sovantica.ai"}]
 keywords = [
@@ -17,21 +27,21 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
 
 dependencies = [
     # Same-minor range on engrava's public API (engrava guarantees no breaking
-    # change within an X.Y.x patch range). 0.7.0 is the first release carrying
-    # the public API this server's 0.7 surface consumes (for example
-    # `get_edges`' `limit` and the write-contention errors).
-    "engrava>=0.7,<0.8",
+    # change within an X.Y.x patch range). 0.8.0 is the first release carrying
+    # the behaviour this server's 0.8 surface relies on (for example the
+    # `top_k` fill, the FIND parser fixes and the exception types it maps).
+    "engrava>=0.8,<0.9",
     # Cap the MCP SDK major so a future incompatible release can't silently
     # break `uvx engrava-mcp`; widen only after testing a new major. The 1.x
     # line's import paths and ToolAnnotations field names are incompatible
@@ -52,7 +62,7 @@ dependencies = [
     # so semantic search and OpenAI/Ollama embeddings work out of the box once
     # an embedding provider is declared in engrava.yaml. Heavy local providers
     # (torch / sentence-transformers, HuggingFace Hub) stay opt-in extras.
-    "engrava[vec]>=0.7,<0.8",
+    "engrava[vec]>=0.8,<0.9",
     "httpx>=0.27.0",
 ]
 
@@ -60,24 +70,39 @@ dependencies = [
 # Mirror engrava's embedding-provider extras so users can install the matching
 # provider dependencies alongside the server, e.g.
 # `uvx --from "engrava-mcp[local]" engrava-mcp`.
-openai = ["engrava[embeddings-openai]>=0.7,<0.8"]
-ollama = ["engrava[embeddings-ollama]>=0.7,<0.8"]
-hf = ["engrava[embeddings-hf]>=0.7,<0.8"]
-local = ["engrava[embeddings-local]>=0.7,<0.8"]
+openai = ["engrava[embeddings-openai]>=0.8,<0.9"]
+ollama = ["engrava[embeddings-ollama]>=0.8,<0.9"]
+hf = ["engrava[embeddings-hf]>=0.8,<0.9"]
+local = ["engrava[embeddings-local]>=0.8,<0.9"]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=5.0.0",
-    "mypy>=1.11.0",
+    # 2.4.0 is the first mypy that type-checks this package against numpy 2.5 at the
+    # 3.11 target: numpy's own stubs use the 3.12 `type` statement, which 2.3.1
+    # and earlier reject as a syntax error before checking anything. engrava no
+    # longer caps numpy, so an install resolves a numpy whose stubs do that.
+    "mypy>=2.4.0",
     # Used directly by the pyproject-parsing tests; declare instead of relying on pytest
     # transitively.
     "packaging>=22",
     # Used directly by test_readme_claims.py to load the README's example config.
     "PyYAML>=6.0",
+    # Used directly by the published-constraints tests, to check the input schemas a client
+    # reads with a JSON Schema validator; declare instead of relying on the SDK transitively.
+    "jsonschema>=4.0",
+    # Used directly by the documentation tests (tests/docs), which read README.md, CONTRIBUTING.md
+    # and BRANCHING.md with a CommonMark parser (with tables) to find every example in them.
+    "markdown-it-py>=3.0.0",
     # Exact pin, not a floor: `[tool.ruff.lint] select = ["ALL"]` opts into
     # every rule a new ruff release adds, so a range lets CI and a developer
-    # lint identical source with different rule sets and disagree.
-    "ruff==0.15.22",
+    # lint identical source with different rule sets and disagree. Moved
+    # from 0.15.22 by a controlled upgrade: installed 0.16.10 against this
+    # tree, ran `ruff check --select ALL`, and the only new finding was
+    # CPY001 across every file (see the ignore below) -- mypy, pytest,
+    # pytest-asyncio and pytest-cov were measured at their current latest
+    # with zero new failures, so those four stay floors.
+    "ruff==0.16.10",
 ]
 
 [project.scripts]
@@ -85,7 +110,7 @@ engrava-mcp = "engrava_mcp.server:main"
 
 [project.urls]
 Homepage = "https://engrava.ai"
-Documentation = "https://engrava.ai/docs/guides/mcp/"
+Documentation = "https://docs.engrava.ai/guides/mcp/"
 Repository = "https://github.com/sovantica/engrava-mcp"
 Issues = "https://github.com/sovantica/engrava-mcp/issues"
 
@@ -109,6 +134,13 @@ ignore = [
     "D107",
     "TC001",
     "PLR0913",
+    # The repository carries a root LICENSE (MIT) and has never used
+    # per-file copyright headers; every source file is already covered by
+    # it. Adding a header to every file this flags would document nothing
+    # a `git log` doesn't already answer more precisely, for a project with
+    # a single copyright holder. Cost of ignoring: a future file added under
+    # a different holder would not be flagged for a header either.
+    "CPY001",
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -144,10 +176,10 @@ testpaths = ["tests"]
 # suite are pytest's own `parametrize`), which is the point: the three names are registered
 # so the first test that needs one does not invent a fourth, and strict checking turns a
 # typo into an error instead of a silently unselected test.
-addopts = "--strict-markers -m 'not external'"
-# `-m 'not external'` is what makes "never runs in the default selection" true rather than
-# aspirational: registering a marker does not deselect it. A CLI `-m` overrides this one, so
-# `pytest -m external` still runs them on purpose.
+addopts = "--strict-markers -m 'not external and not docs_release and not installer'"
+# `-m 'not external and not docs_release and not installer'` is what makes "never runs in the default selection"
+# true rather than aspirational: registering a marker does not deselect it. A CLI `-m` overrides
+# this one, so `pytest -m external` still runs them on purpose.
 # Set alongside the addopts flag, not instead of it. Measured 2026-09-01 in isolated venvs
 # on one unregistered marker: pytest 8.4.2 honours the flag and ignores this key, 9.0.3
 # does the reverse, 9.1.1 honours both. This project's floor is pytest>=8.0.0, so neither
@@ -157,4 +189,6 @@ markers = [
     "integration: touches real local resources (an on-disk database, a subprocess of this project's own CLI)",
     "external: touches the network, a third-party API or a package index; never in the default selection",
     "slow: over 5 seconds of wall clock; orthogonal to level",
+    "docs_release: needs the release tags and Node; runs in the release-notes job",
+    "installer: runs installers against a local index and the PyTorch and PyPI hosts",
 ]

@@ -1,0 +1,2413 @@
+{
+  "read_write": {
+    "get_thought": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "get_thoughtArguments",
+      "type": "object"
+    },
+    "search_memory": {
+      "$defs": {
+        "LifecycleStatus": {
+          "description": "Thought lifecycle states with enforced transitions (state machine).\n\nCREATED -> ACTIVE -> DONE -> ARCHIVED, plus ARCHIVED -> ACTIVE to restore\n(un-archive) a reversibly archived thought.\n\nExamples:\n    >>> LifecycleStatus.CREATED.allowed_transitions()\n    frozenset({<LifecycleStatus.ACTIVE: 'ACTIVE'>})\n    >>> LifecycleStatus.ACTIVE.can_transition_to(LifecycleStatus.DONE)\n    True\n    >>> LifecycleStatus.ARCHIVED.can_transition_to(LifecycleStatus.ACTIVE)\n    True",
+          "enum": [
+            "CREATED",
+            "ACTIVE",
+            "DONE",
+            "ARCHIVED"
+          ],
+          "title": "LifecycleStatus",
+          "type": "string"
+        },
+        "Priority": {
+          "description": "Thought priority levels with natural ordering (P1 highest, P4 lowest).\n\nExamples:\n    >>> Priority.P1 < Priority.P4\n    True\n    >>> Priority.P2 < Priority.P1\n    False",
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "ThoughtType": {
+          "description": "Classification of thought content.\n\nExamples:\n    >>> ThoughtType.TASK\n    <ThoughtType.TASK: 'TASK'>\n    >>> ThoughtType(\"OBSERVATION\")\n    <ThoughtType.OBSERVATION: 'OBSERVATION'>",
+          "enum": [
+            "TASK",
+            "OBSERVATION",
+            "BELIEF",
+            "REFLECTION",
+            "OUTPUT_DRAFT",
+            "NOTE"
+          ],
+          "title": "ThoughtType",
+          "type": "string"
+        },
+        "ThoughtVisibility": {
+          "description": "Visibility level of a thought for inner/outer speech boundary.\n\nControls whether a thought may be shared externally:\n- PRIVATE: never disclosed to external entities.\n- SELECTIVE: shared with trusted entities on request.\n- PUBLIC: may appear in outer speech.\n\nExamples:\n    >>> ThoughtVisibility.PRIVATE\n    <ThoughtVisibility.PRIVATE: 'private'>\n    >>> ThoughtVisibility.PUBLIC\n    <ThoughtVisibility.PUBLIC: 'public'>",
+          "enum": [
+            "private",
+            "selective",
+            "public"
+          ],
+          "title": "ThoughtVisibility",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "query_text": {
+          "title": "Query Text",
+          "type": "string"
+        },
+        "top_k": {
+          "default": 10,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Top K",
+          "type": "integer"
+        },
+        "include_reflections": {
+          "default": true,
+          "title": "Include Reflections",
+          "type": "boolean"
+        },
+        "thought_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lifecycle_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LifecycleStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "recency_now": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recency Now"
+        },
+        "include_archived": {
+          "default": false,
+          "title": "Include Archived",
+          "type": "boolean"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Read only thoughts in these scopes: a list of scope names, where null names the default scope (thoughts stored without a scope). Omit, or send null, to read every scope. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scopes"
+        },
+        "metadata_equals": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds each of these values: a mapping of field path to the value it must equal. A path names a field or a dotted path into nested metadata, for example source.kind. The path scope is not accepted: use scopes.",
+          "title": "Metadata Equals"
+        },
+        "metadata_in": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds, for each path, one of the listed values: a mapping of field path to the allowed values. An empty list matches nothing. The path scope is not accepted: use scopes.",
+          "title": "Metadata In"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose own visibility field has this value. It filters the thought's visibility field and is not access control."
+        },
+        "collapse_key": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$",
+                "type": "string"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only the best-ranked rows of each unit: one to 8 metadata paths, such as source.session, that together name a thought's unit. A path names a field or a dotted path into nested metadata. The path scope is not accepted: use scopes to choose scopes. Omit, or send null, for no collapse.",
+          "title": "Collapse Key"
+        },
+        "collapse_max_per_unit": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How many rows of each unit to keep, 1 to 1000. Omit, or send null, to keep one. It needs collapse_key and is refused without it.",
+          "title": "Collapse Max Per Unit"
+        }
+      },
+      "required": [
+        "query_text"
+      ],
+      "title": "search_memoryArguments",
+      "type": "object"
+    },
+    "list_memory": {
+      "$defs": {
+        "LifecycleStatus": {
+          "description": "Thought lifecycle states with enforced transitions (state machine).\n\nCREATED -> ACTIVE -> DONE -> ARCHIVED, plus ARCHIVED -> ACTIVE to restore\n(un-archive) a reversibly archived thought.\n\nExamples:\n    >>> LifecycleStatus.CREATED.allowed_transitions()\n    frozenset({<LifecycleStatus.ACTIVE: 'ACTIVE'>})\n    >>> LifecycleStatus.ACTIVE.can_transition_to(LifecycleStatus.DONE)\n    True\n    >>> LifecycleStatus.ARCHIVED.can_transition_to(LifecycleStatus.ACTIVE)\n    True",
+          "enum": [
+            "CREATED",
+            "ACTIVE",
+            "DONE",
+            "ARCHIVED"
+          ],
+          "title": "LifecycleStatus",
+          "type": "string"
+        },
+        "Priority": {
+          "description": "Thought priority levels with natural ordering (P1 highest, P4 lowest).\n\nExamples:\n    >>> Priority.P1 < Priority.P4\n    True\n    >>> Priority.P2 < Priority.P1\n    False",
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "ProvenanceFilter": {
+          "additionalProperties": false,
+          "description": "The ``provenance_filter`` of ``list_memory``: the identity a thought's provenance records.\n\nProvenance is an unverified hint the writer recorded, not an identity this\nserver checks.  The two keys are the scalar identity fields of engrava's\nprovenance record.  Each is text when given; a ``null`` is refused, and at\nleast one key must be given.",
+          "minProperties": 1,
+          "properties": {
+            "session_id": {
+              "default": null,
+              "title": "Session Id",
+              "type": "string"
+            },
+            "actor_id": {
+              "default": null,
+              "title": "Actor Id",
+              "type": "string"
+            }
+          },
+          "title": "ProvenanceFilter",
+          "type": "object"
+        },
+        "ThoughtType": {
+          "description": "Classification of thought content.\n\nExamples:\n    >>> ThoughtType.TASK\n    <ThoughtType.TASK: 'TASK'>\n    >>> ThoughtType(\"OBSERVATION\")\n    <ThoughtType.OBSERVATION: 'OBSERVATION'>",
+          "enum": [
+            "TASK",
+            "OBSERVATION",
+            "BELIEF",
+            "REFLECTION",
+            "OUTPUT_DRAFT",
+            "NOTE"
+          ],
+          "title": "ThoughtType",
+          "type": "string"
+        },
+        "ThoughtVisibility": {
+          "description": "Visibility level of a thought for inner/outer speech boundary.\n\nControls whether a thought may be shared externally:\n- PRIVATE: never disclosed to external entities.\n- SELECTIVE: shared with trusted entities on request.\n- PUBLIC: may appear in outer speech.\n\nExamples:\n    >>> ThoughtVisibility.PRIVATE\n    <ThoughtVisibility.PRIVATE: 'private'>\n    >>> ThoughtVisibility.PUBLIC\n    <ThoughtVisibility.PUBLIC: 'public'>",
+          "enum": [
+            "private",
+            "selective",
+            "public"
+          ],
+          "title": "ThoughtVisibility",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "thought_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lifecycle_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LifecycleStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "min_cycle": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Cycle"
+        },
+        "max_cycle": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Cycle"
+        },
+        "include_expired": {
+          "default": false,
+          "title": "Include Expired",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Read only thoughts in these scopes: a list of scope names, where null names the default scope (thoughts stored without a scope). Omit, or send null, to read every scope. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scopes"
+        },
+        "metadata_equals": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds each of these values: a mapping of field path to the value it must equal. A path names a field or a dotted path into nested metadata, for example source.kind. The path scope is not accepted: use scopes.",
+          "title": "Metadata Equals"
+        },
+        "metadata_in": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds, for each path, one of the listed values: a mapping of field path to the allowed values. An empty list matches nothing. The path scope is not accepted: use scopes.",
+          "title": "Metadata In"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose own visibility field has this value. It filters the thought's visibility field and is not access control."
+        },
+        "provenance_filter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProvenanceFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose recorded provenance has these values: session_id, actor_id or both, each equal to the given text. Provenance is an unverified hint the writer recorded, not an identity."
+        }
+      },
+      "title": "list_memoryArguments",
+      "type": "object"
+    },
+    "search_keywords": {
+      "properties": {
+        "query": {
+          "title": "Query",
+          "type": "string"
+        },
+        "top_k": {
+          "default": 10,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Top K",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "search_keywordsArguments",
+      "type": "object"
+    },
+    "query_memory": {
+      "properties": {
+        "query": {
+          "title": "Query",
+          "type": "string"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Limit"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Offset"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "query_memoryArguments",
+      "type": "object"
+    },
+    "memory_stats": {
+      "properties": {},
+      "title": "memory_statsArguments",
+      "type": "object"
+    },
+    "get_edges": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        },
+        "direction": {
+          "default": "BOTH",
+          "enum": [
+            "IN",
+            "OUT",
+            "BOTH"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Limit"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "get_edgesArguments",
+      "type": "object"
+    },
+    "list_edges": {
+      "$defs": {
+        "EdgeType": {
+          "description": "Typed relations between thoughts.\n\nExamples:\n    >>> EdgeType.ASSOCIATED\n    <EdgeType.ASSOCIATED: 'ASSOCIATED'>",
+          "enum": [
+            "ASSOCIATED",
+            "DEPENDS_ON",
+            "DERIVED_FROM",
+            "MESSAGE_OF",
+            "BRIDGE",
+            "CONSOLIDATED_FROM",
+            "CONTESTED_BY",
+            "SUPERSEDES"
+          ],
+          "title": "EdgeType",
+          "type": "string"
+        },
+        "KnowledgeSource": {
+          "description": "Origin of a thought or edge in the knowledge graph.\n\nExamples:\n    >>> KnowledgeSource.EXPERIENCE\n    <KnowledgeSource.EXPERIENCE: 'EXPERIENCE'>",
+          "enum": [
+            "EXPERIENCE",
+            "SEEDED_LLM",
+            "DISTILLED_LLM",
+            "DREAMING"
+          ],
+          "title": "KnowledgeSource",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "edge_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EdgeType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "metadata_equals": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metadata Equals"
+        },
+        "metadata_in": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metadata In"
+        },
+        "limit": {
+          "default": 100,
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only edges whose two endpoints both exist and are in these scopes: a list of scope names, where null names the default scope. Omit, or send null, to read every scope. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scopes"
+        }
+      },
+      "title": "list_edgesArguments",
+      "type": "object"
+    },
+    "get_actions": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "get_actionsArguments",
+      "type": "object"
+    },
+    "store_thought": {
+      "$defs": {
+        "Priority": {
+          "description": "Thought priority levels with natural ordering (P1 highest, P4 lowest).\n\nExamples:\n    >>> Priority.P1 < Priority.P4\n    True\n    >>> Priority.P2 < Priority.P1\n    False",
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "ThoughtType": {
+          "description": "Classification of thought content.\n\nExamples:\n    >>> ThoughtType.TASK\n    <ThoughtType.TASK: 'TASK'>\n    >>> ThoughtType(\"OBSERVATION\")\n    <ThoughtType.OBSERVATION: 'OBSERVATION'>",
+          "enum": [
+            "TASK",
+            "OBSERVATION",
+            "BELIEF",
+            "REFLECTION",
+            "OUTPUT_DRAFT",
+            "NOTE"
+          ],
+          "title": "ThoughtType",
+          "type": "string"
+        },
+        "ThoughtVisibility": {
+          "description": "Visibility level of a thought for inner/outer speech boundary.\n\nControls whether a thought may be shared externally:\n- PRIVATE: never disclosed to external entities.\n- SELECTIVE: shared with trusted entities on request.\n- PUBLIC: may appear in outer speech.\n\nExamples:\n    >>> ThoughtVisibility.PRIVATE\n    <ThoughtVisibility.PRIVATE: 'private'>\n    >>> ThoughtVisibility.PUBLIC\n    <ThoughtVisibility.PUBLIC: 'public'>",
+          "enum": [
+            "private",
+            "selective",
+            "public"
+          ],
+          "title": "ThoughtVisibility",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "essence": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Essence",
+          "type": "string"
+        },
+        "content": {
+          "minLength": 1,
+          "title": "Content",
+          "type": "string"
+        },
+        "thought_type": {
+          "$ref": "#/$defs/ThoughtType",
+          "default": "NOTE"
+        },
+        "priority": {
+          "$ref": "#/$defs/Priority",
+          "default": "P3"
+        },
+        "source": {
+          "default": "agent",
+          "minLength": 1,
+          "title": "Source",
+          "type": "string"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        },
+        "thought_id": {
+          "anyOf": [
+            {
+              "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Thought Id"
+        },
+        "deduplicate": {
+          "default": false,
+          "title": "Deduplicate",
+          "type": "boolean"
+        },
+        "expires_after_seconds": {
+          "anyOf": [
+            {
+              "maximum": 3155760000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Seconds from now until the thought expires, from 1 to 3155760000. Omit, or send null, to use the store's configured default expiry, or no expiry when the store has none.",
+          "title": "Expires After Seconds"
+        },
+        "metadata": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_]"
+                },
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Metadata to store with the thought: field names (letters, digits and underscores) to JSON scalars or to objects of the same shape; no lists. It cannot hold the key scope: use the scope argument. Omit, or send null, for none. With deduplicate, a matched thought keeps its own metadata.",
+          "title": "Metadata"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The thought's visibility field. Omit, or send null, for the default, selective. With deduplicate, a matched thought keeps its own visibility. It is not access control."
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The memory scope to store the thought in: a name of 1 to 64 characters of lowercase letters, digits and _ . : -, starting with a letter or a digit. Omit, or send null, for the default scope. With deduplicate, only a thought of the same scope is matched. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scope"
+        }
+      },
+      "required": [
+        "essence",
+        "content"
+      ],
+      "title": "store_thoughtArguments",
+      "type": "object"
+    },
+    "update_thought": {
+      "$defs": {
+        "LifecycleStatus": {
+          "description": "Thought lifecycle states with enforced transitions (state machine).\n\nCREATED -> ACTIVE -> DONE -> ARCHIVED, plus ARCHIVED -> ACTIVE to restore\n(un-archive) a reversibly archived thought.\n\nExamples:\n    >>> LifecycleStatus.CREATED.allowed_transitions()\n    frozenset({<LifecycleStatus.ACTIVE: 'ACTIVE'>})\n    >>> LifecycleStatus.ACTIVE.can_transition_to(LifecycleStatus.DONE)\n    True\n    >>> LifecycleStatus.ARCHIVED.can_transition_to(LifecycleStatus.ACTIVE)\n    True",
+          "enum": [
+            "CREATED",
+            "ACTIVE",
+            "DONE",
+            "ARCHIVED"
+          ],
+          "title": "LifecycleStatus",
+          "type": "string"
+        },
+        "Priority": {
+          "description": "Thought priority levels with natural ordering (P1 highest, P4 lowest).\n\nExamples:\n    >>> Priority.P1 < Priority.P4\n    True\n    >>> Priority.P2 < Priority.P1\n    False",
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "ThoughtVisibility": {
+          "description": "Visibility level of a thought for inner/outer speech boundary.\n\nControls whether a thought may be shared externally:\n- PRIVATE: never disclosed to external entities.\n- SELECTIVE: shared with trusted entities on request.\n- PUBLIC: may appear in outer speech.\n\nExamples:\n    >>> ThoughtVisibility.PRIVATE\n    <ThoughtVisibility.PRIVATE: 'private'>\n    >>> ThoughtVisibility.PUBLIC\n    <ThoughtVisibility.PUBLIC: 'public'>",
+          "enum": [
+            "private",
+            "selective",
+            "public"
+          ],
+          "title": "ThoughtVisibility",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        },
+        "essence": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged.",
+          "title": "Essence"
+        },
+        "content": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged.",
+          "title": "Content"
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged."
+        },
+        "lifecycle_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LifecycleStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged."
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged.",
+          "title": "Confidence"
+        },
+        "metadata": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_]"
+                },
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "New metadata, replacing the stored metadata whole: field names (letters, digits and underscores) to JSON scalars or to objects of the same shape; no lists. The thought's scope is kept. It cannot hold the key scope. Omit, or send null, to leave unchanged.",
+          "title": "Metadata"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged."
+        },
+        "clear": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "confidence",
+                  "metadata"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Fields to remove from the thought, by name. Confidence and metadata can be removed; clearing metadata keeps the thought's scope. Do not also give a value for a field you clear.",
+          "title": "Clear"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "update_thoughtArguments",
+      "type": "object"
+    },
+    "link_thoughts": {
+      "$defs": {
+        "EdgeType": {
+          "description": "Typed relations between thoughts.\n\nExamples:\n    >>> EdgeType.ASSOCIATED\n    <EdgeType.ASSOCIATED: 'ASSOCIATED'>",
+          "enum": [
+            "ASSOCIATED",
+            "DEPENDS_ON",
+            "DERIVED_FROM",
+            "MESSAGE_OF",
+            "BRIDGE",
+            "CONSOLIDATED_FROM",
+            "CONTESTED_BY",
+            "SUPERSEDES"
+          ],
+          "title": "EdgeType",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "from_thought_id": {
+          "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "From Thought Id",
+          "type": "string"
+        },
+        "to_thought_id": {
+          "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "To Thought Id",
+          "type": "string"
+        },
+        "edge_type": {
+          "$ref": "#/$defs/EdgeType"
+        },
+        "weight": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Weight",
+          "type": "number"
+        },
+        "edge_id": {
+          "anyOf": [
+            {
+              "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Edge Id"
+        },
+        "metadata": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_]"
+                },
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metadata"
+        }
+      },
+      "required": [
+        "from_thought_id",
+        "to_thought_id",
+        "edge_type"
+      ],
+      "title": "link_thoughtsArguments",
+      "type": "object"
+    },
+    "delete_thought": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "delete_thoughtArguments",
+      "type": "object"
+    },
+    "delete_edge": {
+      "properties": {
+        "edge_id": {
+          "title": "Edge Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "edge_id"
+      ],
+      "title": "delete_edgeArguments",
+      "type": "object"
+    },
+    "verify_journal": {
+      "properties": {},
+      "title": "verify_journalArguments",
+      "type": "object"
+    },
+    "invalidate_thought": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        },
+        "valid_until": {
+          "title": "Valid Until",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thought_id",
+        "valid_until"
+      ],
+      "title": "invalidate_thoughtArguments",
+      "type": "object"
+    },
+    "invalidate_edge": {
+      "properties": {
+        "edge_id": {
+          "title": "Edge Id",
+          "type": "string"
+        },
+        "valid_until": {
+          "title": "Valid Until",
+          "type": "string"
+        }
+      },
+      "required": [
+        "edge_id",
+        "valid_until"
+      ],
+      "title": "invalidate_edgeArguments",
+      "type": "object"
+    },
+    "store_action": {
+      "$defs": {
+        "ActionStatus": {
+          "description": "Action execution status with state machine transitions.\n\nExamples:\n    >>> ActionStatus.PLANNED.allowed_transitions()\n    frozenset({<ActionStatus.EXECUTING: 'EXECUTING'>, <ActionStatus.BLOCKED: 'BLOCKED'>})",
+          "enum": [
+            "PLANNED",
+            "EXECUTING",
+            "CONFIRMED",
+            "FAILED",
+            "BLOCKED"
+          ],
+          "title": "ActionStatus",
+          "type": "string"
+        },
+        "ActionType": {
+          "description": "Classification of actions originating from thoughts.\n\nExamples:\n    >>> ActionType.CLI_OUTPUT\n    <ActionType.CLI_OUTPUT: 'CLI_OUTPUT'>",
+          "enum": [
+            "CLI_OUTPUT",
+            "TOOL_CALL",
+            "MESSAGE",
+            "STATE_UPDATE"
+          ],
+          "title": "ActionType",
+          "type": "string"
+        },
+        "VerificationStatus": {
+          "description": "Action verification status.\n\nExamples:\n    >>> VerificationStatus.PENDING\n    <VerificationStatus.PENDING: 'PENDING'>",
+          "enum": [
+            "PENDING",
+            "CONFIRMED",
+            "PARTIAL",
+            "FAILED",
+            "UNVERIFIABLE"
+          ],
+          "title": "VerificationStatus",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "source_thought_id": {
+          "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Source Thought Id",
+          "type": "string"
+        },
+        "action_type": {
+          "$ref": "#/$defs/ActionType"
+        },
+        "intent": {
+          "minLength": 1,
+          "title": "Intent",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ActionStatus",
+          "default": "PLANNED"
+        },
+        "verification_status": {
+          "$ref": "#/$defs/VerificationStatus",
+          "default": "PENDING"
+        },
+        "raw_metrics_json": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Metrics Json"
+        },
+        "action_id": {
+          "anyOf": [
+            {
+              "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Action Id"
+        }
+      },
+      "required": [
+        "source_thought_id",
+        "action_type",
+        "intent"
+      ],
+      "title": "store_actionArguments",
+      "type": "object"
+    },
+    "update_action": {
+      "$defs": {
+        "ActionStatus": {
+          "description": "Action execution status with state machine transitions.\n\nExamples:\n    >>> ActionStatus.PLANNED.allowed_transitions()\n    frozenset({<ActionStatus.EXECUTING: 'EXECUTING'>, <ActionStatus.BLOCKED: 'BLOCKED'>})",
+          "enum": [
+            "PLANNED",
+            "EXECUTING",
+            "CONFIRMED",
+            "FAILED",
+            "BLOCKED"
+          ],
+          "title": "ActionStatus",
+          "type": "string"
+        },
+        "VerificationStatus": {
+          "description": "Action verification status.\n\nExamples:\n    >>> VerificationStatus.PENDING\n    <VerificationStatus.PENDING: 'PENDING'>",
+          "enum": [
+            "PENDING",
+            "CONFIRMED",
+            "PARTIAL",
+            "FAILED",
+            "UNVERIFIABLE"
+          ],
+          "title": "VerificationStatus",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "action_id": {
+          "title": "Action Id",
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged."
+        },
+        "verification_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerificationStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit, or send null, to leave unchanged."
+        }
+      },
+      "required": [
+        "action_id"
+      ],
+      "title": "update_actionArguments",
+      "type": "object"
+    }
+  },
+  "read_only": {
+    "get_thought": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "get_thoughtArguments",
+      "type": "object"
+    },
+    "search_memory": {
+      "$defs": {
+        "LifecycleStatus": {
+          "description": "Thought lifecycle states with enforced transitions (state machine).\n\nCREATED -> ACTIVE -> DONE -> ARCHIVED, plus ARCHIVED -> ACTIVE to restore\n(un-archive) a reversibly archived thought.\n\nExamples:\n    >>> LifecycleStatus.CREATED.allowed_transitions()\n    frozenset({<LifecycleStatus.ACTIVE: 'ACTIVE'>})\n    >>> LifecycleStatus.ACTIVE.can_transition_to(LifecycleStatus.DONE)\n    True\n    >>> LifecycleStatus.ARCHIVED.can_transition_to(LifecycleStatus.ACTIVE)\n    True",
+          "enum": [
+            "CREATED",
+            "ACTIVE",
+            "DONE",
+            "ARCHIVED"
+          ],
+          "title": "LifecycleStatus",
+          "type": "string"
+        },
+        "Priority": {
+          "description": "Thought priority levels with natural ordering (P1 highest, P4 lowest).\n\nExamples:\n    >>> Priority.P1 < Priority.P4\n    True\n    >>> Priority.P2 < Priority.P1\n    False",
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "ThoughtType": {
+          "description": "Classification of thought content.\n\nExamples:\n    >>> ThoughtType.TASK\n    <ThoughtType.TASK: 'TASK'>\n    >>> ThoughtType(\"OBSERVATION\")\n    <ThoughtType.OBSERVATION: 'OBSERVATION'>",
+          "enum": [
+            "TASK",
+            "OBSERVATION",
+            "BELIEF",
+            "REFLECTION",
+            "OUTPUT_DRAFT",
+            "NOTE"
+          ],
+          "title": "ThoughtType",
+          "type": "string"
+        },
+        "ThoughtVisibility": {
+          "description": "Visibility level of a thought for inner/outer speech boundary.\n\nControls whether a thought may be shared externally:\n- PRIVATE: never disclosed to external entities.\n- SELECTIVE: shared with trusted entities on request.\n- PUBLIC: may appear in outer speech.\n\nExamples:\n    >>> ThoughtVisibility.PRIVATE\n    <ThoughtVisibility.PRIVATE: 'private'>\n    >>> ThoughtVisibility.PUBLIC\n    <ThoughtVisibility.PUBLIC: 'public'>",
+          "enum": [
+            "private",
+            "selective",
+            "public"
+          ],
+          "title": "ThoughtVisibility",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "query_text": {
+          "title": "Query Text",
+          "type": "string"
+        },
+        "top_k": {
+          "default": 10,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Top K",
+          "type": "integer"
+        },
+        "include_reflections": {
+          "default": true,
+          "title": "Include Reflections",
+          "type": "boolean"
+        },
+        "thought_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lifecycle_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LifecycleStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "recency_now": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recency Now"
+        },
+        "include_archived": {
+          "default": false,
+          "title": "Include Archived",
+          "type": "boolean"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Read only thoughts in these scopes: a list of scope names, where null names the default scope (thoughts stored without a scope). Omit, or send null, to read every scope. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scopes"
+        },
+        "metadata_equals": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds each of these values: a mapping of field path to the value it must equal. A path names a field or a dotted path into nested metadata, for example source.kind. The path scope is not accepted: use scopes.",
+          "title": "Metadata Equals"
+        },
+        "metadata_in": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds, for each path, one of the listed values: a mapping of field path to the allowed values. An empty list matches nothing. The path scope is not accepted: use scopes.",
+          "title": "Metadata In"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose own visibility field has this value. It filters the thought's visibility field and is not access control."
+        },
+        "collapse_key": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$",
+                "type": "string"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only the best-ranked rows of each unit: one to 8 metadata paths, such as source.session, that together name a thought's unit. A path names a field or a dotted path into nested metadata. The path scope is not accepted: use scopes to choose scopes. Omit, or send null, for no collapse.",
+          "title": "Collapse Key"
+        },
+        "collapse_max_per_unit": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How many rows of each unit to keep, 1 to 1000. Omit, or send null, to keep one. It needs collapse_key and is refused without it.",
+          "title": "Collapse Max Per Unit"
+        }
+      },
+      "required": [
+        "query_text"
+      ],
+      "title": "search_memoryArguments",
+      "type": "object"
+    },
+    "list_memory": {
+      "$defs": {
+        "LifecycleStatus": {
+          "description": "Thought lifecycle states with enforced transitions (state machine).\n\nCREATED -> ACTIVE -> DONE -> ARCHIVED, plus ARCHIVED -> ACTIVE to restore\n(un-archive) a reversibly archived thought.\n\nExamples:\n    >>> LifecycleStatus.CREATED.allowed_transitions()\n    frozenset({<LifecycleStatus.ACTIVE: 'ACTIVE'>})\n    >>> LifecycleStatus.ACTIVE.can_transition_to(LifecycleStatus.DONE)\n    True\n    >>> LifecycleStatus.ARCHIVED.can_transition_to(LifecycleStatus.ACTIVE)\n    True",
+          "enum": [
+            "CREATED",
+            "ACTIVE",
+            "DONE",
+            "ARCHIVED"
+          ],
+          "title": "LifecycleStatus",
+          "type": "string"
+        },
+        "Priority": {
+          "description": "Thought priority levels with natural ordering (P1 highest, P4 lowest).\n\nExamples:\n    >>> Priority.P1 < Priority.P4\n    True\n    >>> Priority.P2 < Priority.P1\n    False",
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "ProvenanceFilter": {
+          "additionalProperties": false,
+          "description": "The ``provenance_filter`` of ``list_memory``: the identity a thought's provenance records.\n\nProvenance is an unverified hint the writer recorded, not an identity this\nserver checks.  The two keys are the scalar identity fields of engrava's\nprovenance record.  Each is text when given; a ``null`` is refused, and at\nleast one key must be given.",
+          "minProperties": 1,
+          "properties": {
+            "session_id": {
+              "default": null,
+              "title": "Session Id",
+              "type": "string"
+            },
+            "actor_id": {
+              "default": null,
+              "title": "Actor Id",
+              "type": "string"
+            }
+          },
+          "title": "ProvenanceFilter",
+          "type": "object"
+        },
+        "ThoughtType": {
+          "description": "Classification of thought content.\n\nExamples:\n    >>> ThoughtType.TASK\n    <ThoughtType.TASK: 'TASK'>\n    >>> ThoughtType(\"OBSERVATION\")\n    <ThoughtType.OBSERVATION: 'OBSERVATION'>",
+          "enum": [
+            "TASK",
+            "OBSERVATION",
+            "BELIEF",
+            "REFLECTION",
+            "OUTPUT_DRAFT",
+            "NOTE"
+          ],
+          "title": "ThoughtType",
+          "type": "string"
+        },
+        "ThoughtVisibility": {
+          "description": "Visibility level of a thought for inner/outer speech boundary.\n\nControls whether a thought may be shared externally:\n- PRIVATE: never disclosed to external entities.\n- SELECTIVE: shared with trusted entities on request.\n- PUBLIC: may appear in outer speech.\n\nExamples:\n    >>> ThoughtVisibility.PRIVATE\n    <ThoughtVisibility.PRIVATE: 'private'>\n    >>> ThoughtVisibility.PUBLIC\n    <ThoughtVisibility.PUBLIC: 'public'>",
+          "enum": [
+            "private",
+            "selective",
+            "public"
+          ],
+          "title": "ThoughtVisibility",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "thought_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lifecycle_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LifecycleStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "min_cycle": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Cycle"
+        },
+        "max_cycle": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Cycle"
+        },
+        "include_expired": {
+          "default": false,
+          "title": "Include Expired",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Read only thoughts in these scopes: a list of scope names, where null names the default scope (thoughts stored without a scope). Omit, or send null, to read every scope. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scopes"
+        },
+        "metadata_equals": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds each of these values: a mapping of field path to the value it must equal. A path names a field or a dotted path into nested metadata, for example source.kind. The path scope is not accepted: use scopes.",
+          "title": "Metadata Equals"
+        },
+        "metadata_in": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              "propertyNames": {
+                "not": {
+                  "pattern": "[^A-Za-z0-9_.]"
+                },
+                "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose metadata holds, for each path, one of the listed values: a mapping of field path to the allowed values. An empty list matches nothing. The path scope is not accepted: use scopes.",
+          "title": "Metadata In"
+        },
+        "visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThoughtVisibility"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose own visibility field has this value. It filters the thought's visibility field and is not access control."
+        },
+        "provenance_filter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProvenanceFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only thoughts whose recorded provenance has these values: session_id, actor_id or both, each equal to the given text. Provenance is an unverified hint the writer recorded, not an identity."
+        }
+      },
+      "title": "list_memoryArguments",
+      "type": "object"
+    },
+    "search_keywords": {
+      "properties": {
+        "query": {
+          "title": "Query",
+          "type": "string"
+        },
+        "top_k": {
+          "default": 10,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Top K",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "search_keywordsArguments",
+      "type": "object"
+    },
+    "query_memory": {
+      "properties": {
+        "query": {
+          "title": "Query",
+          "type": "string"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Limit"
+        },
+        "offset": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Offset"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "query_memoryArguments",
+      "type": "object"
+    },
+    "memory_stats": {
+      "properties": {},
+      "title": "memory_statsArguments",
+      "type": "object"
+    },
+    "get_edges": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        },
+        "direction": {
+          "default": "BOTH",
+          "enum": [
+            "IN",
+            "OUT",
+            "BOTH"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "maximum": 5000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Limit"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "get_edgesArguments",
+      "type": "object"
+    },
+    "list_edges": {
+      "$defs": {
+        "EdgeType": {
+          "description": "Typed relations between thoughts.\n\nExamples:\n    >>> EdgeType.ASSOCIATED\n    <EdgeType.ASSOCIATED: 'ASSOCIATED'>",
+          "enum": [
+            "ASSOCIATED",
+            "DEPENDS_ON",
+            "DERIVED_FROM",
+            "MESSAGE_OF",
+            "BRIDGE",
+            "CONSOLIDATED_FROM",
+            "CONTESTED_BY",
+            "SUPERSEDES"
+          ],
+          "title": "EdgeType",
+          "type": "string"
+        },
+        "KnowledgeSource": {
+          "description": "Origin of a thought or edge in the knowledge graph.\n\nExamples:\n    >>> KnowledgeSource.EXPERIENCE\n    <KnowledgeSource.EXPERIENCE: 'EXPERIENCE'>",
+          "enum": [
+            "EXPERIENCE",
+            "SEEDED_LLM",
+            "DISTILLED_LLM",
+            "DREAMING"
+          ],
+          "title": "KnowledgeSource",
+          "type": "string"
+        }
+      },
+      "properties": {
+        "edge_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EdgeType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "metadata_equals": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metadata Equals"
+        },
+        "metadata_in": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metadata In"
+        },
+        "limit": {
+          "default": 100,
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9_.:-]{0,63}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only edges whose two endpoints both exist and are in these scopes: a list of scope names, where null names the default scope. Omit, or send null, to read every scope. A scope is a label for organising memory, not access control: nothing stops a call from reading another scope.",
+          "title": "Scopes"
+        }
+      },
+      "title": "list_edgesArguments",
+      "type": "object"
+    },
+    "get_actions": {
+      "properties": {
+        "thought_id": {
+          "title": "Thought Id",
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "thought_id"
+      ],
+      "title": "get_actionsArguments",
+      "type": "object"
+    }
+  }
+}

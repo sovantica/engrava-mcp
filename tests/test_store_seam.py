@@ -1,10 +1,10 @@
 """Guards for the store-resolution seam between config and real behaviour.
 
-``config._resolve_from_db_path`` applies four concurrency pragmas to the
-connection it opens, and ``SqliteEngravaCore.from_config`` applies the same set
-on the ``engrava.yaml`` path.  The feature tests build their own store by hand,
-so nothing previously observed those pragmas: each could be deleted with the
-whole suite still green.
+``config._resolve_from_db_path`` opens the store through engrava's ``open_store``,
+which applies four concurrency pragmas to the connection it opens, and
+``SqliteEngravaCore.from_config`` applies the same set on the ``engrava.yaml``
+path.  The feature tests build their own store by hand, so nothing observed
+those pragmas: each could be deleted with the whole suite still green.
 
 These tests close that seam.  They drive :func:`resolve_store` — the function
 the server actually runs — and read each pragma **back from the live
@@ -21,33 +21,31 @@ a value the connection would already hold, so deleting their line is not an
 observable change and no black-box test can fail on it:
 
 * ``busy_timeout`` — Python's ``sqlite3.connect`` defaults to ``timeout=5.0``,
-  which is already ``5000`` ms.  Our explicit pragma pins that value rather than
-  changing it, so these tests act as a **drift guard**: they fail if the
-  intended value and the connection's effective value ever diverge.
+  which is already ``5000`` ms.  The library's explicit pragma pins that value
+  rather than changing it, so these tests act as a **drift guard**: they fail if
+  the documented value and the connection's effective value
+  ever diverge.
 * ``foreign_keys`` — ``SqliteEngravaCore.ensure_schema`` asserts
-  ``PRAGMA foreign_keys=ON`` itself, and store resolution calls it, so our line
-  is defence in depth.  The behavioural test below therefore guards the
+  ``PRAGMA foreign_keys=ON`` itself.  The behavioural test below guards the
   property that matters — enforcement being on at all, including if the
   upstream library ever stops setting it.
 
-``journal_mode`` and ``synchronous`` have no such backstop: deleting either line
+``journal_mode`` and ``synchronous`` have no such backstop: a change in either
 changes the connection and fails these tests directly.
 
 The seam also carries this module's own description of *cleanup*: closing the
 ``ResolvedStore`` on a clean close releases the underlying connection,
-whichever path produced it.  A close that instead hits the connection-close
-bound on a genuinely wedged worker is a different case entirely, covered by
+whichever path produced it.  A close that instead hits the store's close bound
+on a genuinely wedged worker is a different case entirely, covered by
 ``tests/test_shutdown.py`` rather than by anything here, so nothing below
 speaks to it.  ``TestConnectionRelease`` observes the release on the
-connection itself rather than the call that is supposed to perform it —
-closing the store object instead of the connection is a plausible refactor (a
-caller-supplied connection is not owned by the store, so ``store.close()`` is
-a documented no-op) and leaves every "``aclose`` was called" assertion green.
+connection itself rather than the call that is supposed to perform it, so an
+``aclose`` that returns without releasing the connection fails it.
 
 The same seam carries the **search policy** the bare-database launch runs under.
 A store built with no ``SearchConfig`` resolves its recency fusion weight to
 ``0.0``, which silently disables ``search_memory``'s ``recency_now``; the
-resolution path therefore passes engrava's default ``SearchConfig``.  The last
+resolution path gets engrava's default ``SearchConfig`` from ``open_store``.  The last
 class here observes that end to end — that recency reorders on the launch users
 quick-start with, and that a search *not* passing ``recency_now`` is unaffected
 by it.  A parity test alongside them pins that the bare launch ranks the same
@@ -63,15 +61,13 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import aiosqlite
 import pytest
-from engrava import EdgeType, SqliteEngravaCore
+from engrava import EdgeType, SearchConfig, SqliteEngravaCore
 from engrava.domain.exceptions import ReferentialIntegrityError
 
 from engrava_mcp.config import (
-    BUSY_TIMEOUT_MS,
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
     ResolvedStore,
-    _configure_connection,
     resolve_store,
 )
 from engrava_mcp.server import link_thoughts_impl, search_memory_impl, store_thought_impl
@@ -85,6 +81,9 @@ from tests.recency_corpus import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+#: The documented ``busy_timeout`` (milliseconds) of this route.
+EXPECTED_BUSY_TIMEOUT_MS = 5000
 
 #: ``PRAGMA journal_mode`` reports the mode in lower case.
 EXPECTED_JOURNAL_MODE = "wal"
@@ -208,7 +207,9 @@ class TestBareDatabasePragmas:
         # effective timeout drifting away from the documented value.
         captured = await _resolve_capturing_connection(monkeypatch)
         try:
-            assert await _read_pragma(captured.connection, "busy_timeout") == BUSY_TIMEOUT_MS
+            assert (
+                await _read_pragma(captured.connection, "busy_timeout") == EXPECTED_BUSY_TIMEOUT_MS
+            )
         finally:
             await captured.resolved.aclose()
 
@@ -280,15 +281,14 @@ class TestConnectionRelease:
 
 
 class TestBareStoreCloseOrder:
-    """The bare-path closer flushes the store before releasing its connection.
+    """The bare-path close goes through the store, which releases the connection it owns.
 
-    ``store.close()`` flushes any pending access-buffer writes but is a no-op on the
-    connection itself here: the manual constructor the bare path uses never marks a
-    store as owning its connection, so closing the connection afterwards remains the
-    closer's job. This pins the order directly: a regression back to closing only the
-    connection (the pre-fix closer) drops the ``"store"`` entry entirely, and a
-    regression that reorders the two would close the connection while a flush might
-    still want to write through it.
+    ``store.close()`` flushes any pending access-buffer writes and then closes the
+    connection, which the store owns on this route.  This pins the order directly: a
+    regression to closing only the connection drops the ``"store"`` entry entirely, and
+    a regression that reorders the two would close the connection while a flush might
+    still want to write through it.  The connection is closed once, by the store, and
+    by nothing else.
     """
 
     async def test_store_close_runs_before_the_connection_closes(
@@ -385,7 +385,7 @@ class TestEntryPointParity:
         # And the shared values are the intended ones, so the two paths cannot
         # agree on a wrong setting and still pass.
         assert bare_settings == {
-            "busy_timeout": BUSY_TIMEOUT_MS,
+            "busy_timeout": EXPECTED_BUSY_TIMEOUT_MS,
             "journal_mode": EXPECTED_JOURNAL_MODE,
             "foreign_keys": FOREIGN_KEYS_ON,
             "synchronous": SYNCHRONOUS_NORMAL,
@@ -495,17 +495,13 @@ class TestBareDatabaseSearchPolicy:
     async def test_a_search_without_recency_now_is_unaffected_by_the_policy(
         self, bare_db_env: None, tmp_path: Path
     ) -> None:
-        # The collateral bound on the fix: giving the bare launch a default
-        # SearchConfig must not move a search that does not ask for recency.
+        # Giving the bare launch a default SearchConfig must not move a
+        # search that does not ask for recency.
         #
         # For that to mean anything, exactly one thing may differ between the
-        # two arms. The control is therefore built the way the resolution path
-        # builds one — same file-backed database, same connection prepared by
-        # the same _configure_connection the route calls, same schema, same
-        # corpus — and differs only in omitting the search config, which is how
-        # the route constructed its store before the fix. Calling the shared
-        # helper rather than re-listing the pragmas is deliberate: a hand-copied
-        # pragma list would reintroduce the same defect one level down.
+        # two arms. The control is therefore a store with the same kind of
+        # file-backed database, the same pragmas, the same schema and the same
+        # corpus, that differs only in having no search config.
         #
         # The comparison is on the full unrounded scores, not rounded ones, so
         # sub-precision drift cannot hide in it.
@@ -516,11 +512,10 @@ class TestBareDatabaseSearchPolicy:
         finally:
             await resolved.aclose()
 
-        connection = await aiosqlite.connect(str(tmp_path / "without-policy.sqlite"))
+        connection, without_policy_store = await _hand_built_store(
+            tmp_path / "without-policy.sqlite", search_config=None
+        )
         try:
-            await _configure_connection(connection)
-            without_policy_store = SqliteEngravaCore(connection)
-            await without_policy_store.ensure_schema()
             await seed_recency_corpus(without_policy_store)
             without_policy = await search_memory_impl(without_policy_store, RECENCY_QUERY)
         finally:
@@ -529,3 +524,77 @@ class TestBareDatabaseSearchPolicy:
         assert with_policy["results"] == without_policy["results"]
         assert with_policy["backends_used"] == without_policy["backends_used"]
         assert "recency" not in with_policy["backends_used"]
+
+
+async def _hand_built_store(
+    path: Path, *, search_config: SearchConfig | None
+) -> tuple[aiosqlite.Connection, SqliteEngravaCore]:
+    """Build a store on an explicitly configured connection, as the reference settings.
+
+    The connection gets WAL, foreign keys, a 5000 ms ``busy_timeout`` and
+    ``synchronous=NORMAL``, the ``aiosqlite.Row`` row factory, the given search config
+    and the core schema.  These are the settings the bare-database route is asserted
+    to apply.
+
+    Args:
+        path: The database file to create.
+        search_config: The search config to hand the store, or ``None`` for none.
+
+    Returns:
+        The open connection and the store built over it.
+
+    """
+    connection = await aiosqlite.connect(str(path))
+    await connection.execute("PRAGMA journal_mode=WAL")
+    await connection.execute("PRAGMA foreign_keys=ON")
+    await connection.execute(f"PRAGMA busy_timeout={EXPECTED_BUSY_TIMEOUT_MS}")
+    await connection.execute("PRAGMA synchronous=NORMAL")
+    connection.row_factory = aiosqlite.Row
+    store = SqliteEngravaCore(connection, search_config=search_config)
+    await store.ensure_schema()
+    return connection, store
+
+
+class TestOpenerSettingsMatchTheHandBuiltRoute:
+    """The read-write bare route applies the reference settings of ``_hand_built_store``."""
+
+    async def test_connection_settings_and_ranking_match(
+        self, monkeypatch: pytest.MonkeyPatch, bare_db_env: None, tmp_path: Path
+    ) -> None:
+        pragmas = ("busy_timeout", "journal_mode", "foreign_keys", "synchronous")
+        captured = await _resolve_capturing_connection(monkeypatch)
+        try:
+            opened_settings = {
+                name: await _read_pragma(captured.connection, name) for name in pragmas
+            }
+            row_factory = captured.connection.row_factory
+            await seed_recency_corpus(captured.resolved.store)
+            opened_control = await search_memory_impl(captured.resolved.store, RECENCY_QUERY)
+            opened_ranked = await search_memory_impl(
+                captured.resolved.store, RECENCY_QUERY, recency_now=RECENCY_NOW
+            )
+        finally:
+            await captured.resolved.aclose()
+
+        connection, reference = await _hand_built_store(
+            tmp_path / "reference.sqlite", search_config=SearchConfig()
+        )
+        try:
+            reference_settings = {name: await _read_pragma(connection, name) for name in pragmas}
+            await seed_recency_corpus(reference)
+            reference_control = await search_memory_impl(reference, RECENCY_QUERY)
+            reference_ranked = await search_memory_impl(
+                reference, RECENCY_QUERY, recency_now=RECENCY_NOW
+            )
+            reference_row_factory = connection.row_factory
+        finally:
+            await connection.close()
+
+        assert opened_settings == reference_settings
+        assert row_factory is reference_row_factory
+        assert opened_control == reference_control
+        assert opened_ranked == reference_ranked
+        # And the settings are the intended ones, so the two cannot agree on a
+        # wrong setting and still pass.
+        assert opened_settings["journal_mode"] == EXPECTED_JOURNAL_MODE
+        assert "recency" in opened_ranked["backends_used"]

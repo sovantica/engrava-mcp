@@ -10,16 +10,19 @@ permissions:
   contents: read
 
 # ---------------------------------------------------------------------------
-# engrava dependency resolution
+# dependency resolution
 # ---------------------------------------------------------------------------
-# engrava-mcp depends on `engrava>=0.7,<0.8` (and the `engrava[vec]` extra).
-# Every job resolves engrava (and engrava[vec]) as a dependency rather than from
-# a local checkout, so CI installs it the way an installing user's resolver
-# would rather than from a path only this workspace has.
+# engrava-mcp depends on `engrava>=0.8,<0.9` (and the `engrava[vec]` extra),
+# alongside mcp, anyio, aiosqlite, pydantic and httpx, each with a declared
+# floor. Every job resolves them as dependencies rather than from a local
+# checkout, so CI installs them the way an installing user's resolver would
+# rather than from a path only this workspace has.
 #
-# HARDENING (follow-up — not implemented yet): add a job that resolves the
-# LATEST in-range engrava from PyPI side by side with the pinned resolution, so a
-# stability-guarantee violation in an engrava 0.7.x patch is caught early.
+# The lint, typecheck, dependency-audit and test jobs resolve every runtime
+# dependency to the newest version in its declared range; the dev tools follow
+# their own declarations. The test-floor job installs every direct runtime
+# dependency at its declared floor on the lowest supported Python, so a change
+# that relies on something newer than a declared floor fails there.
 # ---------------------------------------------------------------------------
 
 jobs:
@@ -34,9 +37,9 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
       - name: Ruff check
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ scripts/
       - name: Ruff format
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ scripts/
 
   typecheck:
     runs-on: ubuntu-latest
@@ -49,7 +52,7 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
       - name: Mypy
-        run: mypy --strict src/
+        run: mypy --strict src/ scripts/
 
   dependency-audit:
     name: Dependency CVE audit
@@ -173,7 +176,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -182,5 +185,246 @@ jobs:
           cache: "pip"
       - name: Install dependencies
         run: pip install -e ".[dev]"
+      # The JUnit report is requested through PYTEST_ADDOPTS so the command a reader types, and
+      # the documentation checks it against, stays `pytest --cov --cov-fail-under=90 -q`.
+      - name: Run tests
+        env:
+          PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/docs-default.xml
+        run: pytest --cov --cov-fail-under=90 -q
+      - name: Check the documentation cases ran
+        run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-default.xml" default
+
+  # The tests that run the real release-notes generator (Node) skip when its npm
+  # packages are missing, which is right on a developer machine and wrong here: a
+  # skip would let the generator, the type mapping and the CHANGELOG round trip go
+  # unchecked while the job stays green. This job installs the exact pins the notes
+  # script declares (the same pair github-release.yml installs), then fails if any
+  # selected test did not run. It is a separate job so the Node install is paid once
+  # rather than in each of the four Python versions of `test`.
+  release-notes:
+    name: Release notes generator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # the tests read the tags v0.5.0 to v0.7.0
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Install the pinned notes generator
+        run: |
+          mkdir -p "${RUNNER_TEMP}/notes-node"
+          pins="$(python -c 'import sys; sys.path.insert(0, "scripts"); import release_notes; print(" ".join(f"{n}@{v}" for n, v in release_notes.NODE_PINS.items()))')"
+          (cd "${RUNNER_TEMP}/notes-node" && npm install --no-save --no-package-lock $pins)
+      - name: Run the generator tests, none may skip
+        env:
+          ENGRAVA_MCP_NOTES_NODE_DIR: ${{ runner.temp }}/notes-node
+        run: |
+          pytest tests/test_release_notes.py -m integration -q --junitxml="${RUNNER_TEMP}/notes.xml"
+          python scripts/check_no_skips.py "${RUNNER_TEMP}/notes.xml" 8
+      # The documentation examples that need the tags and Node: the compatibility table against
+      # the tags, the example commit subjects against commitlint, and the release command. The
+      # commitlint versions are the ones commitlint.yml installs, read from that workflow.
+      - name: Name the directory of the job's Node
+        run: echo "ENGRAVA_DOCS_NODE_DIR=$(dirname "$(command -v node)")" >> "$GITHUB_ENV"
+      - name: Install commitlint as the commitlint workflow does
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/commitlint-node"
+          pins="$(python -c 'import re, yaml; steps = yaml.safe_load(open(".github/workflows/commitlint.yml"))["jobs"]["commitlint"]["steps"]; run = next(s["run"] for s in steps if s.get("name") == "Install commitlint"); print(" ".join(re.findall(r"@commitlint/[a-z-]+@[0-9]+", run)))')"
+          (cd "${RUNNER_TEMP}/commitlint-node" && npm install --no-save --no-package-lock $pins)
+      - name: Run the release documentation cases
+        env:
+          ENGRAVA_DOCS_COMMITLINT_DIR: ${{ runner.temp }}/commitlint-node
+        run: pytest tests/docs -m docs_release --junitxml="${RUNNER_TEMP}/docs-release.xml"
+      - name: Check the release documentation cases
+        run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-release.xml" docs_release
+
+  # Every install and launch command the documents give, run for real against one local index
+  # that holds the checkout's own build, one build of the paired engrava and a mirror of
+  # everything else, once with the documented floor of uv and once with the pinned newest.
+  # engrava 0.8.0 is read from PyPI, as every job of this workflow resolves it.
+  docs-install:
+    name: Documentation install commands
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Provision the pinned uv versions
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/uv-floor"
+          "${RUNNER_TEMP}/uv-floor/bin/python" -m pip install uv==0.9.19
+          python -m venv "${RUNNER_TEMP}/uv-newest"
+          "${RUNNER_TEMP}/uv-newest/bin/python" -m pip install uv==0.13.9
+      - name: Run the install cases
+        env:
+          ENGRAVA_DOCS_UV_FLOOR: ${{ runner.temp }}/uv-floor/bin/uv
+          ENGRAVA_DOCS_UV_NEWEST: ${{ runner.temp }}/uv-newest/bin/uv
+          ENGRAVA_DOCS_ENGRAVA_SOURCE: engrava==0.8.0
+        run: pytest tests/docs/test_docs_install.py -m external --junitxml="${RUNNER_TEMP}/docs-install.xml"
+      - name: Check the install cases
+        run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-install.xml" external
+
+  # What the README says the installers do: how uv and pip take a newer dependency on upgrade, what
+  # pip does with an unknown extra, and the PyTorch routes. Every documented command runs for real
+  # against a local index whose pages change between steps; the PyTorch routes download from the
+  # PyTorch and PyPI hosts.
+  # engrava 0.8.0 is read from PyPI, as every job of this workflow resolves it.
+  docs-installer:
+    name: Documentation installer behaviour
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Provision the pinned uv versions
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/uv-floor"
+          "${RUNNER_TEMP}/uv-floor/bin/python" -m pip install uv==0.9.19
+          python -m venv "${RUNNER_TEMP}/uv-newest"
+          "${RUNNER_TEMP}/uv-newest/bin/python" -m pip install uv==0.13.9
+      - name: Run the installer cases
+        env:
+          ENGRAVA_DOCS_UV_FLOOR: ${{ runner.temp }}/uv-floor/bin/uv
+          ENGRAVA_DOCS_UV_NEWEST: ${{ runner.temp }}/uv-newest/bin/uv
+          ENGRAVA_DOCS_ENGRAVA_SOURCE: engrava==0.8.0
+        run: pytest tests/docs/test_docs_installer.py -m installer --junitxml="${RUNNER_TEMP}/docs-installer.xml"
+      - name: Check the installer cases
+        run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-installer.xml" installer
+
+  # The PowerShell activation line of the contributor setup, which only Windows can run.
+  docs-windows:
+    name: Documentation Windows activation
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Run the Windows case
+        env:
+          ENGRAVA_DOCS_POWERSHELL: C:\Program Files\PowerShell\7\pwsh.exe
+        run: pytest tests/docs/test_docs_windows.py -m external --junitxml=windows.xml
+      - name: Check the Windows case
+        run: python scripts/check_docs_cases.py windows.xml windows
+
+  test-floor:
+    name: Test at the declared dependency floors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      # The floors are read from pyproject.toml at job time, so moving a floor
+      # there moves this job with it. tomllib is in the standard library: nothing
+      # is installed yet, so no third-party import is possible here. A
+      # requirement the reader does not fully understand fails the step instead
+      # of being skipped, because a skipped one would be tested at its newest.
+      - name: Write the floor constraints
+        run: |
+          python -I - "${RUNNER_TEMP}/floor-constraints.txt" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          def fail(message):
+              print("::error::" + message)
+              sys.exit(1)
+
+          requirements = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"].get("dependencies", [])
+          if not requirements:
+              fail("pyproject.toml declares no runtime dependencies, so there are no floors to test")
+          floors = {}
+          for requirement in requirements:
+              if ";" in requirement or "@" in requirement:
+                  fail("unsupported marker or URL form in requirement '" + requirement + "'")
+              match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)", requirement.strip())
+              if match is None:
+                  fail("cannot read requirement '" + requirement + "'")
+              name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+              lowers = []
+              for spec in (part.strip() for part in match.group(2).split(",") if part.strip()):
+                  if spec.startswith(">="):
+                      lowers.append(spec[2:].strip())
+                  elif not spec.startswith("<") or spec.startswith("<="):
+                      fail("unsupported specifier '" + spec + "' in requirement '" + requirement + "'")
+              if len(lowers) != 1:
+                  fail("requirement '" + requirement + "' needs exactly one >= floor, found " + str(len(lowers)))
+              if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", lowers[0]) is None:
+                  fail("floor '" + lowers[0] + "' in requirement '" + requirement + "' is not a plain release version")
+              parts = [int(part) for part in lowers[0].split(".")]
+              key = list(parts)
+              while key and key[-1] == 0:
+                  key.pop()
+              floor = ".".join(str(part) for part in parts + [0] * (3 - len(parts)))
+              if name in floors and floors[name][0] != key:
+                  fail("requirements '" + floors[name][2] + "' and '" + requirement + "' declare different floors for " + name)
+              floors.setdefault(name, (key, floor, requirement))
+          lines = [name + "==" + floor for name, (_, floor, _) in floors.items()]
+          pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
+          PY
+          cat "${RUNNER_TEMP}/floor-constraints.txt"
+      # Only the runtime dependencies are constrained. The dev tools resolve
+      # under their own declarations, as in the other jobs, because they are not
+      # what an installing user resolves.
+      - name: Install dependencies at their floors
+        run: pip install -c "${RUNNER_TEMP}/floor-constraints.txt" -e ".[dev]"
+      # What makes this job mean what it says: an installer that ignored a
+      # constraint, or a name that did not match, fails here rather than
+      # quietly testing the newest. An empty file fails too, since it would
+      # constrain nothing and pass.
+      - name: Check the floors arrived
+        run: |
+          python -I - "${RUNNER_TEMP}/floor-constraints.txt" <<'PY'
+          import importlib.metadata
+          import pathlib
+          import re
+          import sys
+
+          from packaging.version import Version
+
+          lines = [line.strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+          if not lines:
+              print("::error::the floor constraints file is empty, so nothing would be tested at a floor")
+              sys.exit(1)
+          failed = False
+          for line in lines:
+              name, _, floor = line.partition("==")
+              canonical = re.sub(r"[-_.]+", "-", name).lower()
+              try:
+                  installed = importlib.metadata.version(canonical)
+              except importlib.metadata.PackageNotFoundError:
+                  print("::error::" + name + " has floor " + floor + " but is not installed")
+                  failed = True
+                  continue
+              if Version(installed) != Version(floor):
+                  print("::error::" + name + " has floor " + floor + " but " + installed + " is installed")
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
       - name: Run tests
         run: pytest --cov --cov-fail-under=90 -q

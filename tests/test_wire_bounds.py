@@ -30,7 +30,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 
+import engrava_mcp.prompts as prompts_module
 import engrava_mcp.server as server_module
+import engrava_mcp.tools.query as query_module
 from engrava_mcp.server import (
     MAX_PAGE_LIMIT,
     MAX_TOP_K,
@@ -136,7 +138,7 @@ async def _client_for(store: SqliteEngravaCore) -> AsyncIterator[Client]:
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=store)
+    provider.set(store)
     register_tools(server, provider, read_only=False)
     register_prompts(server, provider)
     async with connect_client(server) as client:
@@ -261,7 +263,9 @@ class TestQueryMemoryOwnLimitIsBounded:
     ) -> None:
         # bulk_store holds more CREATED rows than this lowered cap, so an
         # injected LIMIT is observable without building a 5000+ row store.
-        monkeypatch.setattr(server_module, "MAX_PAGE_LIMIT", 5)
+        # query_memory_impl now reads MAX_PAGE_LIMIT from its own module
+        # (engrava_mcp.tools.query), not from engrava_mcp.server.
+        monkeypatch.setattr(query_module, "MAX_PAGE_LIMIT", 5)
 
         # FIND_ALL carries no LIMIT clause and no `limit` argument is passed:
         # without injection this returns every CREATED row (CREATED_ROWS),
@@ -411,6 +415,23 @@ class TestImplLevelBounds:
         with pytest.raises(OutOfRangeBoundError):
             await list_memory_impl(store, offset=-1)
 
+    async def test_list_edges_negative_offset(self, store: SqliteEngravaCore) -> None:
+        with pytest.raises(OutOfRangeBoundError):
+            await list_edges_impl(store, offset=-1)
+
+    @pytest.mark.parametrize("offset", OUT_OF_RANGE_OFFSETS)
+    async def test_list_edges_offset_above_sqlite_bind_ceiling(
+        self, store: SqliteEngravaCore, offset: int
+    ) -> None:
+        with pytest.raises(OutOfRangeBoundError):
+            await list_edges_impl(store, offset=offset)
+
+    async def test_list_edges_offset_at_the_sqlite_ceiling_is_valid(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        result = await list_edges_impl(store, offset=SQLITE_MAX_BOUND_INT)
+        assert result["offset"] == SQLITE_MAX_BOUND_INT
+
     async def test_list_memory_zero_offset_is_valid(self, store: SqliteEngravaCore) -> None:
         # Zero is a legitimate page start and must not be rejected.
         result = await list_memory_impl(store, offset=0)
@@ -425,6 +446,36 @@ class TestImplLevelBounds:
         # domain error here.
         with pytest.raises(OutOfRangeBoundError):
             await list_memory_impl(store, offset=offset)
+
+    @pytest.mark.parametrize("offset", OUT_OF_RANGE_OFFSETS)
+    @pytest.mark.parametrize("limit", [None, 1])
+    async def test_query_memory_offset_argument(
+        self, store: SqliteEngravaCore, offset: int, limit: int | None
+    ) -> None:
+        # The argument is checked on its own, before the query is built, on both
+        # limit paths, and the error names the argument rather than the query text.
+        with pytest.raises(OutOfRangeBoundError) as exc_info:
+            await query_memory_impl(store, FIND_ACTIVE, limit=limit, offset=offset)
+        assert "offset" in str(exc_info.value)
+        assert "the query's OFFSET clause" not in str(exc_info.value)
+
+    async def test_query_memory_offset_argument_replaces_an_out_of_range_query_offset(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # The query's own OFFSET is not read once the argument replaces it, so an
+        # in-range argument makes a query that would be refused run.
+        result = await query_memory_impl(
+            store, f"{FIND_ACTIVE} OFFSET {OUT_OF_RANGE_QUERY_OFFSET}", offset=1
+        )
+        assert len(result["rows"]) == 1
+        assert result["offset"] == 1
+
+    async def test_query_memory_offset_at_the_sqlite_ceiling_is_valid(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        result = await query_memory_impl(store, FIND_ACTIVE, offset=SQLITE_MAX_BOUND_INT)
+        assert result["rows"] == []
+        assert result["offset"] == SQLITE_MAX_BOUND_INT
 
     async def test_list_memory_offset_at_the_sqlite_ceiling_is_valid(
         self, store: SqliteEngravaCore
@@ -528,7 +579,22 @@ class TestBoundErrorsAreCleanAtTheBoundary:
             ("list_memory", {"offset": -1}),
             ("search_keywords", {"query": "coffee", "top_k": -1}),
             ("search_memory", {"query_text": "coffee", "top_k": -1}),
+            (
+                "search_memory",
+                {"query_text": "coffee", "collapse_key": ["a"], "collapse_max_per_unit": 0},
+            ),
+            (
+                "search_memory",
+                {
+                    "query_text": "coffee",
+                    "collapse_key": ["a"],
+                    "collapse_max_per_unit": MAX_TOP_K + 1,
+                },
+            ),
             ("list_edges", {"limit": -1}),
+            ("list_edges", {"offset": -1}),
+            ("list_edges", {"offset": SQLITE_MAX_BOUND_INT + 1}),
+            ("list_edges", {"offset": 2**63}),
             ("query_memory", {"query": FIND_ALL, "limit": -1}),
             ("list_memory", {"limit": 10**18}),
             ("search_keywords", {"query": "coffee", "top_k": MAX_TOP_K + 1}),
@@ -559,44 +625,43 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         assert result.structured_content is not None
         assert result.structured_content["limit"] == 2
 
-    async def test_negative_prompt_limit_is_rejected_before_the_body_runs(
+    async def test_negative_prompt_limit_is_refused_without_reading_the_store(
         self,
         store: SqliteEngravaCore,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # The prompt's limit crosses the wire too, so it is bounded twice over:
-        # by the advertised annotation, and by the domain guard inside the body
-        # for the paths where the protocol layer does not apply. The claim here
-        # is the first of those — and the error alone cannot carry it, because
-        # the in-body guard also surfaces as an MCPError mentioning "limit".
-        #
-        # What tells them apart is whether the body ran at all. The store call
-        # the body makes is recorded, so with the bound dropped from the
-        # annotation the body proceeds, the call is recorded, and this fails.
-        reached_the_body: list[int] = []
+        # The prompt's limit crosses the wire as text.  A value that is not a whole
+        # number is refused by the argument parsing; a whole number outside the
+        # range is refused by the guard at the top of the body.  Both reach the
+        # client as an MCPError that mentions "limit", so the claim here is made
+        # on the exact text the client receives, which differs between the two
+        # (the parsing answer is pinned in test_schema_refusals), and on the
+        # store not having been read.
+        store_reads: list[int] = []
         real_recent_thoughts = server_module.recent_thoughts_impl
 
         async def _recording_recent_thoughts(
-            store: SqliteEngravaCore, *, limit: int
+            store: SqliteEngravaCore, *, limit: int, scopes: object = None
         ) -> dict[str, object]:
-            reached_the_body.append(limit)
-            return await real_recent_thoughts(store, limit=limit)
+            store_reads.append(limit)
+            return await real_recent_thoughts(store, limit=limit, scopes=scopes)
 
-        monkeypatch.setattr(server_module, "recent_thoughts_impl", _recording_recent_thoughts)
+        # summarize_recent_memory calls recent_thoughts_impl through
+        # engrava_mcp.prompts, which holds its own imported reference.
+        monkeypatch.setattr(prompts_module, "recent_thoughts_impl", _recording_recent_thoughts)
 
         async with _client_for(store) as client:
             with pytest.raises(MCPError) as excinfo:
                 await client.get_prompt("summarize_recent_memory", {"limit": "-1"})
-            # Control: an in-range limit does reach the body through the same
-            # recorder, so the emptiness asserted below is the rejection and not
+            # Control: an in-range limit does reach the store read through the same
+            # recorder, so the absence of the refused limit asserted below is the rejection and not
             # a recorder that never observes anything.
             await client.get_prompt("summarize_recent_memory", {"limit": "2"})
 
-        assert reached_the_body == [2]
-        # The rejection names the offending argument, not our internal symbol.
-        text = str(excinfo.value)
-        assert "limit" in text.lower()
-        assert "OutOfRangeBoundError" not in text
+        assert store_reads == [2]
+        # The guard in the body answered, in the argument's own words, and the
+        # client never sees the internal exception name.
+        assert str(excinfo.value) == "limit must be between 1 and 5000; received -1."
 
     async def test_prompt_body_maps_a_bad_limit_to_a_curated_message(
         self, store: SqliteEngravaCore
@@ -608,7 +673,7 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         # Unguarded, this surfaces a raw OutOfRangeBoundError to the client.
         server: MCPServer = MCPServer(SERVER_NAME)
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         register_prompts(server, provider)
 
         registered = {prompt.name: prompt for prompt in server._prompt_manager.list_prompts()}
@@ -630,7 +695,7 @@ class TestBoundErrorsAreCleanAtTheBoundary:
         # The guard is presentation-only on the happy path.
         server: MCPServer = MCPServer(SERVER_NAME)
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         register_prompts(server, provider)
 
         registered = {prompt.name: prompt for prompt in server._prompt_manager.list_prompts()}
@@ -663,8 +728,26 @@ class TestBoundsAdvertisedInToolSchema:
         assert memory_schema["top_k"]["minimum"] == 1
         assert memory_schema["top_k"]["maximum"] == MAX_TOP_K
 
-        # Both ends of the edge-listing page size, not just the ceiling.
+        from engrava_mcp.constants import MAX_COLLAPSE_PATHS
+
+        # The collapse depth is bounded by the same window, inside its nullable union.
+        depth_branches = memory_schema["collapse_max_per_unit"]["anyOf"]
+        depth = next(branch for branch in depth_branches if branch.get("type") == "integer")
+        assert depth["minimum"] == 1
+        assert depth["maximum"] == MAX_TOP_K
+        # The collapse key lists one to eight paths.
+        key = next(
+            branch
+            for branch in memory_schema["collapse_key"]["anyOf"]
+            if branch.get("type") == "array"
+        )
+        assert key["minItems"] == 1
+        assert key["maxItems"] == MAX_COLLAPSE_PATHS
+
+        # Both ends of the edge-listing page size, not just the ceiling, and its offset.
         edges_schema = tools["list_edges"].input_schema["properties"]
+        assert edges_schema["offset"]["minimum"] == 0
+        assert edges_schema["offset"]["maximum"] == SQLITE_MAX_BOUND_INT
         assert edges_schema["limit"]["minimum"] == 1
         assert edges_schema["limit"]["maximum"] == MAX_PAGE_LIMIT
 

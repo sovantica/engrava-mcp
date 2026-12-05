@@ -14,6 +14,7 @@ from engrava import (
     CoreThoughtRecord,
     LifecycleStatus,
     Priority,
+    ReadOnlyEngrava,
     SqliteEngravaCore,
     ThoughtType,
 )
@@ -21,7 +22,6 @@ from engrava.domain.exceptions import InvalidRecencyArgumentError
 from engrava.mindql.parser import MindQLParseError
 from mcp.server.mcpserver.exceptions import ToolError
 
-from engrava_mcp.read_only import ReadOnlyStore
 from engrava_mcp.server import (
     DEFAULT_TOP_K,
     StoreNotReadyError,
@@ -197,22 +197,49 @@ class TestStoreProvider:
 
     def test_set_then_require(self, store: SqliteEngravaCore) -> None:
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         assert provider.require() is store
 
-    def test_set_then_require_read_can_differ_from_require(self, store: SqliteEngravaCore) -> None:
-        # The read slot and the write slot are recorded independently, which is
-        # what lets read-only mode install a different object (a read-only view)
-        # for reads while ``require()`` keeps returning the full store.
-        read_store = ReadOnlyStore(store)
+    def test_a_read_write_store_serves_reads_and_writes(self, store: SqliteEngravaCore) -> None:
         provider = StoreProvider()
-        provider.set(store, read_store=read_store)
+        provider.set(store)
         assert provider.require() is store
-        assert provider.require_read() is read_store
+        assert provider.require_read() is store
+
+    def test_a_read_only_view_serves_reads_and_there_is_no_write_store(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # In read-only mode the view is the only store: write tools are not
+        # registered there, so asking for the write store is a programming error
+        # and must not hand back anything that could write.
+        view = ReadOnlyEngrava(store)
+        provider = StoreProvider()
+        provider.set_read_only(view)
+        assert provider.require_read() is view
+        with pytest.raises(RuntimeError, match="read-only mode"):
+            provider.require()
+        assert not isinstance(provider.require_read(), SqliteEngravaCore)
+
+    def test_switching_from_read_only_to_read_write_restores_the_write_store(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        provider = StoreProvider()
+        provider.set_read_only(ReadOnlyEngrava(store))
+        provider.set(store)
+        assert provider.require() is store
+
+    def test_clear_forgets_a_read_only_view_too(self, store: SqliteEngravaCore) -> None:
+        provider = StoreProvider()
+        provider.set_read_only(ReadOnlyEngrava(store))
+        provider.clear()
+        with pytest.raises(StoreNotReadyError):
+            provider.require_read()
+        with pytest.raises(StoreNotReadyError):
+            provider.require()
 
     def test_clear_resets(self, store: SqliteEngravaCore) -> None:
         provider = StoreProvider()
-        provider.set(store, read_store=store)
+        provider.set(store)
         provider.clear()
         with pytest.raises(StoreNotReadyError):
             provider.require()
@@ -283,27 +310,21 @@ class TestSearchMemoryFilters:
         )
         assert miss["results"] == []
 
-    async def test_ranking_honesty_reports_dropped_hits(self, store: SqliteEngravaCore) -> None:
-        # Filtering "notes" to P1 drops alpha (P2). The response must say so
-        # truthfully rather than silently returning a short list.
+    async def test_the_filter_is_applied_before_ranking_and_the_block_repeats_it(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # Filtering "notes" to P1 ranks only beta (P2 alpha is excluded inside the search),
+        # so there is nothing to count as dropped: the block carries the criteria only.
         result = await search_memory_impl(store, "notes", priority=Priority.P1)
-        filtered = result["filtered"]
-        assert filtered["criteria"] == {"priority": "P1"}
-        assert filtered["scanned"] == 2
-        assert filtered["matched"] == 1
-        assert filtered["dropped"] == 1
-        # matched must equal the number of returned results — no padding.
-        assert filtered["matched"] == len(result["results"])
+        assert [entry["thought_id"] for entry in result["results"]] == ["thought-beta"]
+        assert result["filtered"] == {"criteria": {"priority": "P1"}}
 
-    async def test_ranking_honesty_when_filter_removes_all(self, store: SqliteEngravaCore) -> None:
-        # A filter that matches nothing returns an empty list, but the
-        # counts make clear hits *were* ranked and then dropped (so an empty
-        # result is not mistaken for "the query ranked nothing").
+    async def test_a_filter_that_matches_nothing_gives_an_empty_list_and_the_criteria(
+        self, store: SqliteEngravaCore
+    ) -> None:
         result = await search_memory_impl(store, "notes", thought_type=ThoughtType.TASK)
         assert result["results"] == []
-        assert result["filtered"]["scanned"] == 2
-        assert result["filtered"]["matched"] == 0
-        assert result["filtered"]["dropped"] == 2
+        assert result["filtered"] == {"criteria": {"thought_type": "TASK"}}
 
     async def test_filtered_results_preserve_score_and_order(
         self, store: SqliteEngravaCore
@@ -345,7 +366,7 @@ class TestSearchMemoryArchivedFilter:
         )
 
         assert [entry["thought_id"] for entry in result["results"]] == ["thought-alpha"]
-        assert result["filtered"]["matched"] == 1
+        assert result["filtered"] == {"criteria": {"lifecycle_status": "ARCHIVED"}}
 
     async def test_unfiltered_search_still_excludes_archived(
         self, store: SqliteEngravaCore
@@ -369,12 +390,7 @@ class TestSearchMemoryArchivedFilter:
     async def test_non_archived_filters_never_rank_an_archived_thought(
         self, store: SqliteEngravaCore, status: LifecycleStatus
     ) -> None:
-        # A non-ARCHIVED filter must exclude the archived thought from the
-        # ranked window itself, not merely drop it after ranking: both would
-        # leave ``results`` empty, but only the former also reports
-        # scanned == matched == dropped == 0. A ``dropped`` count above zero
-        # here would mean the ranked window was wrongly widened for a filter
-        # value that never asked for archived thoughts.
+        # A non-ARCHIVED filter never admits the archived thought into the ranked window.
         await update_thought_impl(
             store,
             "thought-alpha",
@@ -384,12 +400,7 @@ class TestSearchMemoryArchivedFilter:
         result = await search_memory_impl(store, "coffee", lifecycle_status=status)
 
         assert result["results"] == []
-        assert result["filtered"] == {
-            "criteria": {"lifecycle_status": status.value},
-            "scanned": 0,
-            "matched": 0,
-            "dropped": 0,
-        }
+        assert result["filtered"] == {"criteria": {"lifecycle_status": status.value}}
 
 
 @pytest.fixture
@@ -502,10 +513,10 @@ class TestListMemory:
 
 
 class TestQueryMemoryLimit:
-    """Tests that ``query_memory`` paginates by ``limit``.
+    """Tests that ``query_memory`` caps its rows by ``limit``.
 
-    The MindQL grammar itself has an ``OFFSET`` clause; this tool simply
-    exposes no separate ``offset`` argument for it.
+    Its ``offset`` argument and the paging order are covered in
+    ``tests/test_ordering_and_paging.py``.
     """
 
     async def test_limit_argument_caps_rows(self, store: SqliteEngravaCore) -> None:

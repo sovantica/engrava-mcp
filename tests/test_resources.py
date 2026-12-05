@@ -43,9 +43,9 @@ THOUGHT_TEMPLATE_URI = "engrava://thought/{thought_id}"
 async def _seed_two_thoughts(path: Path) -> None:
     """Create a database file with two thoughts updated in a known order.
 
-    The second thought carries the larger ``updated_cycle`` so it is the
-    most recent — ``list_thoughts`` orders by descending ``updated_cycle``,
-    so ``engrava://recent`` must return it first.
+    The second thought carries the later ``updated_at`` (set directly, so no
+    test depends on two writes getting different clock readings), so it is
+    the most recently written and ``engrava://recent`` must return it first.
 
     Args:
         path: Filesystem path for the new database.
@@ -65,6 +65,7 @@ async def _seed_two_thoughts(path: Path) -> None:
             lifecycle_status=LifecycleStatus.ACTIVE,
             created_cycle=1,
             updated_cycle=1,
+            updated_at="2026-01-01T00:00:00+00:00",
             source="test",
         )
     )
@@ -78,6 +79,7 @@ async def _seed_two_thoughts(path: Path) -> None:
             lifecycle_status=LifecycleStatus.ACTIVE,
             created_cycle=2,
             updated_cycle=2,
+            updated_at="2026-01-02T00:00:00+00:00",
             source="test",
         )
     )
@@ -243,8 +245,8 @@ class TestResourceReads:
         thoughts = payload["thoughts"]
         assert isinstance(thoughts, list)
         ids = [thought["thought_id"] for thought in thoughts]
-        # list_thoughts orders by descending updated_cycle, so the newer
-        # thought comes first.
+        # engrava://recent orders by descending updated_at, so the thought
+        # written later comes first.
         assert ids == ["newer-thought", "older-thought"]
         assert payload["limit"] == 10
 
@@ -344,6 +346,7 @@ class TestResourcesInReadOnlyMode:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
+        await _seed_two_thoughts(tmp_path / "ro_list.db")
         monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro_list.db"))
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")

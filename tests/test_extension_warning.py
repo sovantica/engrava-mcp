@@ -648,14 +648,12 @@ class TestDiscoveryFailureIsNotFatal:
 
 
 class TestLoggingFailureIsNotFatal:
-    """A logging stack this process does not own cannot fail the *new* warning.
+    """A logging stack this process does not own cannot fail these warnings.
 
-    Scoped twice over, and both bounds matter.  It covers the two diagnostics
-    this change adds, not the pre-existing no-provider warning, which is
-    deliberately still unguarded and can still fail a launch — the handler below
-    raises only on the extension warning for exactly that reason.  And it is
-    bounded to ``Exception``: a handler raising ``KeyboardInterrupt`` is not
-    something a diagnostic should swallow.
+    Covers all three diagnostics this launch can emit — the two extension
+    diagnostics and the no-provider warning — since all three now go through
+    the same soft emitter.  Bounded to ``Exception``: a handler raising
+    ``KeyboardInterrupt`` is not something a diagnostic should swallow.
     """
 
     async def test_launch_survives_a_handler_that_raises(
@@ -663,19 +661,13 @@ class TestLoggingFailureIsNotFatal:
     ) -> None:
         # Handlers and filters belong to the embedding application, and one that
         # raises would otherwise take down a launch that had already succeeded
-        # over a line of advice. Scoped to the diagnostics this change adds: the
-        # pre-existing no-provider warning keeps whatever behaviour it had.
+        # over a line of advice.
         _install_fake_extensions(monkeypatch, FAKE_EXTENSION_NAME)
 
         emitted: list[str] = []
 
         class _HostileHandler(logging.Handler):
-            """Raises only on the extension warning.
-
-            The no-provider warning is not routed through the soft emitter, so a
-            handler that raised on everything would abort the launch there and
-            never reach the diagnostic under test.
-            """
+            """Raises only on the extension warning."""
 
             def emit(self, record: logging.LogRecord) -> None:
                 message = record.getMessage()
@@ -705,6 +697,43 @@ class TestLoggingFailureIsNotFatal:
         assert len(emitted) == 2, f"expected both startup warnings attempted, got {emitted}"
         assert len([m for m in emitted if NO_PROVIDER_SELECTOR in m]) == 1
         assert len([m for m in emitted if WARNING_SELECTOR in m]) == 1
+
+    async def test_launch_survives_a_handler_that_raises_on_the_no_provider_warning(
+        self, monkeypatch: pytest.MonkeyPatch, bare_db: None
+    ) -> None:
+        # Mirrors the test above, but the hostile handler targets the
+        # no-provider warning itself rather than the extension warning: that
+        # line now goes through the same soft emitter, so a raising handler
+        # must not fail the launch here either.
+        emitted: list[str] = []
+
+        class _HostileHandler(logging.Handler):
+            """Raises only on the no-provider warning."""
+
+            def emit(self, record: logging.LogRecord) -> None:
+                message = record.getMessage()
+                emitted.append(message)
+                if NO_PROVIDER_SELECTOR in message:
+                    msg = "this handler is broken"
+                    raise RuntimeError(msg)
+
+        server_logger = logging.getLogger("engrava_mcp")
+        handler = _HostileHandler()
+        server_logger.addHandler(handler)
+        previous_level = server_logger.level
+        server_logger.setLevel(logging.WARNING)
+        try:
+            resolved = await resolve_store()
+            try:
+                assert await resolved.store.max_cycle() == 0, "the store is not usable"
+            finally:
+                await resolved.aclose()
+        finally:
+            server_logger.removeHandler(handler)
+            server_logger.setLevel(previous_level)
+
+        assert len(emitted) == 1, f"expected the no-provider warning attempted, got {emitted}"
+        assert NO_PROVIDER_SELECTOR in emitted[0]
 
 
 class TestTheExceptionBoundaryIsWhereItSays:
@@ -821,6 +850,133 @@ class TestTheExceptionBoundaryIsWhereItSays:
             # The stand-in close never completes, so this test owns the real one.
             for close in pending:
                 await close()
+
+    async def test_the_soft_emitter_does_not_swallow_cancellation_on_the_no_provider_warning(
+        self, monkeypatch: pytest.MonkeyPatch, bare_db: None
+    ) -> None:
+        # Mirrors test_the_soft_emitter_does_not_swallow_cancellation above, but
+        # the cancellation unwinds through the no-provider warning instead of
+        # the extension warning: that line now shares the same guarded window,
+        # so a cancellation reaching it must not strand the connection either.
+        opened: list[aiosqlite.Connection] = []
+        real_connect = aiosqlite.connect
+
+        def _tracking_connect(*args: object, **kwargs: object) -> aiosqlite.Connection:
+            connection = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+            opened.append(connection)
+            return connection
+
+        monkeypatch.setattr(aiosqlite, "connect", _tracking_connect)
+
+        class _CancellingHandler(logging.Handler):
+            """Cancels only on the no-provider warning."""
+
+            def emit(self, record: logging.LogRecord) -> None:
+                if NO_PROVIDER_SELECTOR in record.getMessage():
+                    raise asyncio.CancelledError
+
+        server_logger = logging.getLogger("engrava_mcp")
+        handler = _CancellingHandler()
+        server_logger.addHandler(handler)
+        previous_level = server_logger.level
+        server_logger.setLevel(logging.WARNING)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await resolve_store()
+        finally:
+            server_logger.removeHandler(handler)
+            server_logger.setLevel(previous_level)
+
+        assert len(opened) == 1, f"expected exactly one connection, saw {len(opened)}"
+        with pytest.raises(ValueError, match="no active connection"):
+            await opened[0].execute("SELECT 1")
+
+    async def test_a_failing_close_does_not_replace_the_cancellation_on_the_no_provider_warning(
+        self, monkeypatch: pytest.MonkeyPatch, bare_db: None
+    ) -> None:
+        # Mirrors test_a_failing_close_does_not_replace_the_cancellation above,
+        # triggered from the no-provider warning instead of the extension
+        # warning.
+        closes: list[str] = []
+        pending: list[Callable[[], Awaitable[None]]] = []
+        real_connect = aiosqlite.connect
+
+        def _connect_with_failing_close(*args: object, **kwargs: object) -> aiosqlite.Connection:
+            connection = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+            pending.append(connection.close)
+
+            async def _close() -> None:
+                closes.append("attempted")
+                msg = "the close itself failed"
+                raise OSError(msg)
+
+            connection.close = _close  # type: ignore[method-assign]
+            return connection
+
+        monkeypatch.setattr(aiosqlite, "connect", _connect_with_failing_close)
+
+        class _CancellingHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if NO_PROVIDER_SELECTOR in record.getMessage():
+                    raise asyncio.CancelledError
+
+        server_logger = logging.getLogger("engrava_mcp")
+        handler = _CancellingHandler()
+        server_logger.addHandler(handler)
+        previous_level = server_logger.level
+        server_logger.setLevel(logging.WARNING)
+        try:
+            # CancelledError, not OSError.
+            with pytest.raises(asyncio.CancelledError):
+                await resolve_store()
+            assert closes == ["attempted"], "cleanup never tried to close the connection"
+        finally:
+            server_logger.removeHandler(handler)
+            server_logger.setLevel(previous_level)
+            # The stand-in close never completes, so this test owns the real one.
+            for close in pending:
+                await close()
+
+
+class TestConfigRouteNoProviderWarningIsBestEffort:
+    """The ``ENGRAVA_MCP_CONFIG`` launch's no-provider warning is best effort too.
+
+    This launch opens no connection until after the warning, so nothing is at
+    risk of being stranded here — but an ordinary failure to emit it must
+    still not fail an otherwise valid configuration, same as the bare-database
+    launch's own no-provider warning above.
+    """
+
+    async def test_launch_survives_a_handler_that_raises(self, config_path: None) -> None:
+        emitted: list[str] = []
+
+        class _HostileHandler(logging.Handler):
+            """Raises only on the no-provider warning."""
+
+            def emit(self, record: logging.LogRecord) -> None:
+                message = record.getMessage()
+                emitted.append(message)
+                if NO_PROVIDER_SELECTOR in message:
+                    msg = "this handler is broken"
+                    raise RuntimeError(msg)
+
+        server_logger = logging.getLogger("engrava_mcp")
+        handler = _HostileHandler()
+        server_logger.addHandler(handler)
+        previous_level = server_logger.level
+        server_logger.setLevel(logging.WARNING)
+        try:
+            resolved = await resolve_store()
+            try:
+                assert await resolved.store.count_thoughts() == 0, "the store is not usable"
+            finally:
+                await resolved.aclose()
+        finally:
+            server_logger.removeHandler(handler)
+            server_logger.setLevel(previous_level)
+
+        assert len(emitted) == 1, f"expected the no-provider warning attempted, got {emitted}"
+        assert NO_PROVIDER_SELECTOR in emitted[0]
 
 
 class TestFakeExtensionsDoNotLeak:

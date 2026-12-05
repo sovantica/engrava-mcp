@@ -134,9 +134,10 @@ class TestUpdateThought:
 
     async def test_missing_thought_raises(self, store: SqliteEngravaCore) -> None:
         # update_thought_impl wraps store.update_thought in the residual write
-        # guard (see _residual_write_guard), which classifies every exception
-        # through _tool_errors's own chain -- including a curated one like
-        # ThoughtNotFoundError -- and re-raises the resulting ToolError, even
+        # guard (see _residual_write_guard). That guard answers an Exception from
+        # it with a read-back of the thought (a CorruptRecordError gets the
+        # damaged-record message with no read). A thought that does not exist
+        # gets the no-such-thought message, raised as a ToolError even when
         # called directly outside a tool's own _tool_errors context.
         with pytest.raises(ToolError, match="No thought exists with id"):
             await update_thought_impl(store, "does-not-exist", essence="x")
@@ -221,6 +222,27 @@ class TestLinkThoughts:
                 "ghost-thought",
                 EdgeType.ASSOCIATED,
             )
+
+    async def test_supersedes_is_refused_and_nothing_is_written(
+        self, store: SqliteEngravaCore
+    ) -> None:
+        # The store writes a SUPERSEDES edge itself when one thought replaces
+        # another, and refuses to replace a thought that already has one, so a
+        # hand-made edge would block that later. The tool refuses before writing.
+        with pytest.raises(ToolError) as excinfo:
+            await link_thoughts_impl(
+                store,
+                "thought-alpha",
+                "thought-beta",
+                EdgeType.SUPERSEDES,
+            )
+
+        text = str(excinfo.value)
+        assert "SUPERSEDES" in text
+        assert "Nothing was written" in text
+        assert "thought-alpha" not in text
+        assert await store.get_edges("thought-alpha", direction="BOTH") == []
+        assert await store.get_edges("thought-beta", direction="BOTH") == []
 
     async def test_duplicate_link_is_rejected_not_idempotent(
         self, store: SqliteEngravaCore

@@ -163,7 +163,7 @@ async def _client_for(store: SqliteEngravaCore) -> AsyncIterator[Client]:
     """
     server: MCPServer = MCPServer(SERVER_NAME)
     provider = StoreProvider()
-    provider.set(store, read_store=store)
+    provider.set(store)
     register_tools(server, provider, read_only=False)
     async with connect_client(server) as client:
         yield client
@@ -326,5 +326,11 @@ class TestFtsNormalizationRegression:
         # D4 lock: the public stats surface exposes exactly these metric groups
         # and never the concrete store's fts_match_failure_count diagnostic.
         stats = await memory_stats_impl(store)
-        assert set(stats["metrics"]) == {"thoughts", "edges", "storage_total_bytes", "measured"}
+        assert set(stats["metrics"]) == {
+            "thoughts",
+            "edges",
+            "storage_total_bytes",
+            "measured",
+            "embeddings",
+        }
         assert "fts_match_failure_count" not in json.dumps(stats)

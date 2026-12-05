@@ -7,6 +7,8 @@ covers store resolution from environment variables.
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -20,12 +22,15 @@ from engrava import (
 )
 from mcp.server.mcpserver.exceptions import ToolError
 
+import engrava_mcp.server as server_module
 from engrava_mcp import build_server
 from engrava_mcp.config import (
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
     ResolvedStore,
     StoreResolutionError,
+    _describe_resolution_failure,
+    _StartupResolutionError,
     resolve_store,
 )
 from engrava_mcp.server import READ_ONLY_ENV_VAR
@@ -44,15 +49,32 @@ READ_TOOL_NAMES = frozenset(
         "memory_stats",
         "get_edges",
         "list_edges",
+        "get_actions",
     }
 )
 WRITE_TOOL_NAMES = frozenset(
-    {"store_thought", "update_thought", "link_thoughts", "delete_thought", "delete_edge"}
+    {
+        "store_thought",
+        "update_thought",
+        "link_thoughts",
+        "delete_thought",
+        "delete_edge",
+        "invalidate_thought",
+        "invalidate_edge",
+        "store_action",
+        "update_action",
+    }
 )
-#: The subset of write tools that remove data and therefore carry
-#: ``destructive_hint=True``.
-DESTRUCTIVE_TOOL_NAMES = frozenset({"delete_thought", "delete_edge"})
-EXPECTED_TOOL_NAMES = READ_TOOL_NAMES | WRITE_TOOL_NAMES
+#: The one tool that only reads but is registered with the write tools, because the
+#: read-only view has no journal check.
+JOURNAL_TOOL_NAMES = frozenset({"verify_journal"})
+#: The subset of write tools that remove or overwrite data a caller cannot restore and
+#: therefore carry ``destructive_hint=True``: the deletes, and the two that close a validity
+#: window.
+DESTRUCTIVE_TOOL_NAMES = frozenset(
+    {"delete_thought", "delete_edge", "invalidate_thought", "invalidate_edge"}
+)
+EXPECTED_TOOL_NAMES = READ_TOOL_NAMES | WRITE_TOOL_NAMES | JOURNAL_TOOL_NAMES
 
 
 async def _seed_database(path: Path) -> None:
@@ -110,7 +132,7 @@ class TestServerEndToEnd:
 
         assert set(read_only_by_name) == EXPECTED_TOOL_NAMES
         # The read tools are read-only and the write tools are not.
-        assert all(read_only_by_name[name] for name in READ_TOOL_NAMES)
+        assert all(read_only_by_name[name] for name in READ_TOOL_NAMES | JOURNAL_TOOL_NAMES)
         assert all(read_only_by_name[name] is False for name in WRITE_TOOL_NAMES)
 
         # Idempotency hints must match the real store semantics a client
@@ -125,8 +147,20 @@ class TestServerEndToEnd:
         assert idempotent_by_name["link_thoughts"] is False
         assert idempotent_by_name["delete_thought"] is True
         assert idempotent_by_name["delete_edge"] is True
+        #   - invalidate_thought converges on the same bound, but a repeat refreshes
+        #     updated_at and the revision -> NOT idempotent; an identical
+        #     invalidate_edge changes nothing and appends no journal entry
+        #     -> idempotent
+        assert idempotent_by_name["invalidate_thought"] is False
+        assert idempotent_by_name["invalidate_edge"] is True
+        #   - store_action creates a fresh record each call, or is refused for a taken
+        #     action_id -> NOT idempotent; an identical repeat of update_action is
+        #     answered by engrava before it writes anything -> idempotent
+        assert idempotent_by_name["store_action"] is False
+        assert idempotent_by_name["update_action"] is True
 
-        # Only the delete tools remove data, so only they are destructive.
+        # The delete tools remove data and the invalidate tools overwrite a bound
+        # that cannot be restored, so only those four are destructive.
         assert all(destructive_by_name[name] is True for name in DESTRUCTIVE_TOOL_NAMES)
         assert all(
             destructive_by_name[name] is False for name in WRITE_TOOL_NAMES - DESTRUCTIVE_TOOL_NAMES
@@ -137,6 +171,7 @@ class TestServerEndToEnd:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
+        await _seed_database(tmp_path / "ro.db")
         monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro.db"))
         monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
         monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
@@ -409,11 +444,8 @@ class TestFilterAndListOverTransport:
         assert filtered.structured_content is not None
         kept = {entry["thought_id"] for entry in filtered.structured_content["results"]}
         assert kept == {"created-note", "active-note"}
-        # Ranking honesty: the dropped TASK hit is accounted for truthfully.
-        block = filtered.structured_content["filtered"]
-        assert block["criteria"] == {"thought_type": "NOTE"}
-        assert block["matched"] == 2
-        assert block["dropped"] == 1
+        # The TASK hit never ranks, and the block repeats the criteria and nothing else.
+        assert filtered.structured_content["filtered"] == {"criteria": {"thought_type": "NOTE"}}
 
     async def test_list_memory_round_trip(
         self,
@@ -528,10 +560,10 @@ class TestReadOnlyDecisionIsCapturedOnce:
 
     ``build_server()`` reads ``ENGRAVA_MCP_READ_ONLY`` once and reuses that value both to
     decide which tools register (synchronously, inside ``build_server()``) and to decide
-    whether the store the lifespan hands out is wrapped (later, when the lifespan actually
+    whether the lifespan opens the database read-only (later, when the lifespan actually
     runs). Reading the flag independently at each site would let an environment change in
     between produce a deployment that advertises itself as read-only while serving reads
-    against the raw, unwrapped store — or the reverse. This flips the flag after
+    from a read-write store, or the reverse. This flips the flag after
     ``build_server()`` has already decided, and asserts both facets still agree with the
     value captured at build time.
     """
@@ -557,7 +589,7 @@ class TestReadOnlyDecisionIsCapturedOnce:
 
         # The environment changes after build_server() has already decided. A
         # second, independent read of the flag at serve time would now see
-        # "not read-only" and hand read tools the raw store.
+        # "not read-only" and open the database read-write.
         monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
 
         async with connect_client(server) as client:
@@ -577,7 +609,7 @@ class TestReadOnlyDecisionIsCapturedOnce:
             )
             row = await cursor.fetchone()
             assert row is not None
-            assert row[0] == 0, "store-wrapping must stay frozen at build time too"
+            assert row[0] == 0, "the read-only open must stay frozen at build time too"
         finally:
             await connection.close()
 
@@ -650,6 +682,262 @@ class TestStoreResolution:
         monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
         with pytest.raises(StoreResolutionError):
             await resolve_store()
+
+
+class TestStartupReadOnlyLogging:
+    """The lifespan logs whether read-only mode is on, once the store is ready.
+
+    Unlike ``resolve_store``'s own two records (``engrava_mcp.config``), this
+    one never carries a path -- read-only mode is a fixed deployment choice,
+    not anything read from the filesystem -- so it needs no redaction and no
+    debug opt-in.
+    """
+
+    async def test_default_mode_logs_read_only_off(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro-log-off.db"))
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
+
+        server = build_server()
+        with caplog.at_level(logging.INFO, logger="engrava_mcp"):
+            async with connect_client(server):
+                pass
+
+        records = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "engrava_mcp" and record.levelno == logging.INFO
+        ]
+        assert "read-only mode: off" in records
+
+    async def test_read_only_mode_logs_read_only_on(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        await _seed_database(tmp_path / "ro-log-on.db")
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ro-log-on.db"))
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.setenv(READ_ONLY_ENV_VAR, "1")
+
+        server = build_server()
+        with caplog.at_level(logging.INFO, logger="engrava_mcp"):
+            async with connect_client(server):
+                pass
+
+        records = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "engrava_mcp" and record.levelno == logging.INFO
+        ]
+        assert "read-only mode: on" in records
+
+
+class TestLifespanMarksResolutionFailure:
+    """``lifespan`` marks only its own call to ``resolve_store``, by provenance.
+
+    Any ``Exception`` raised from that one call becomes
+    ``_StartupResolutionError`` (chained ``from`` the original, carrying the
+    active route, and -- once ``resolve_store`` has read that far -- the
+    database path); the same exception type raised from anywhere else in the
+    lifespan (the shutdown close) is not marked and keeps its own type and
+    detail -- so ``main``'s summary (recognising only the marker) can never
+    mistake a later failure for a misconfigured deployment. A
+    ``BaseException`` that is not an ``Exception`` (cancellation,
+    ``KeyboardInterrupt``) is not caught at all.
+    """
+
+    async def test_a_resolve_store_failure_is_marked_with_its_cause_and_route(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(DB_PATH_ENV_VAR, "/nonexistent/dir/x.db")
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        cause = sqlite3.OperationalError("unable to open database file")
+
+        async def _failing_resolve_store(**_kwargs: object) -> ResolvedStore:
+            raise cause
+
+        monkeypatch.setattr(server_module, "_resolve_route", _failing_resolve_store)
+
+        built = build_server()
+        lifespan = built.settings.lifespan
+        assert lifespan is not None, "the built server must carry a lifespan"
+
+        with pytest.raises(_StartupResolutionError) as excinfo:
+            async with lifespan(built):
+                pass
+
+        assert excinfo.value.__cause__ is cause
+        assert excinfo.value.route is not None
+        assert excinfo.value.route.variable == DB_PATH_ENV_VAR
+        assert excinfo.value.route.value == "/nonexistent/dir/x.db"
+
+    async def test_a_sqlite_error_after_resolution_succeeds_is_not_marked(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        # resolve_store itself succeeds; the failure below comes from the
+        # shutdown close instead, which lifespan's wrapper does not cover.
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "late-failure.db"))
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+
+        real_resolved = await resolve_store()
+
+        async def _failing_closer() -> bool:
+            msg = "unable to open database file"
+            raise sqlite3.OperationalError(msg)
+
+        late_failure = ResolvedStore(store=real_resolved.store, _closer=_failing_closer)
+
+        async def _fake_resolve_store(**_kwargs: object) -> ResolvedStore:
+            return late_failure
+
+        monkeypatch.setattr(server_module, "_resolve_route", _fake_resolve_store)
+
+        built = build_server()
+        lifespan = built.settings.lifespan
+        assert lifespan is not None, "the built server must carry a lifespan"
+
+        try:
+            # pytest.raises narrows to this exact type: had lifespan wrapped
+            # it as _StartupResolutionError, that type would not match and
+            # this would fail with "DID NOT RAISE" instead.
+            with pytest.raises(sqlite3.OperationalError):
+                async with lifespan(built):
+                    pass
+        finally:
+            # The real connection was never closed by late_failure's own
+            # (raising) closer -- close it for real so the test leaves
+            # nothing open.
+            await real_resolved.aclose()
+
+    async def test_a_directory_as_config_path_is_marked_too(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        # A directory as the configuration path raises IsADirectoryError
+        # (an OSError), not one of the other three recognised types, and is
+        # summarised all the same.
+        config_dir = tmp_path / "engrava.yaml"
+        config_dir.mkdir()
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_dir))
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+
+        built = build_server()
+        lifespan = built.settings.lifespan
+        assert lifespan is not None, "the built server must carry a lifespan"
+
+        with pytest.raises(_StartupResolutionError) as excinfo:
+            async with lifespan(built):
+                pass
+
+        assert isinstance(excinfo.value.__cause__, IsADirectoryError)
+        assert excinfo.value.route is not None
+        assert excinfo.value.route.variable == CONFIG_ENV_VAR
+        assert excinfo.value.database_path is None
+
+    async def test_database_path_under_a_missing_directory_is_carried_too(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        # resolve_store reads database.path out of the yaml before
+        # SqliteEngravaCore.from_config fails trying to open it; the marker
+        # must carry that path alongside the config file's own.
+        config_path = tmp_path / "engrava.yaml"
+        db_path = tmp_path / "missing" / "x.db"
+        config_path.write_text(f"database:\n  path: {db_path}\n", encoding="utf-8")
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+
+        built = build_server()
+        lifespan = built.settings.lifespan
+        assert lifespan is not None, "the built server must carry a lifespan"
+
+        with pytest.raises(_StartupResolutionError) as excinfo:
+            async with lifespan(built):
+                pass
+
+        assert isinstance(excinfo.value.__cause__, sqlite3.OperationalError)
+        assert excinfo.value.route is not None
+        assert excinfo.value.route.variable == CONFIG_ENV_VAR
+        assert excinfo.value.route.value == str(config_path)
+        assert excinfo.value.database_path == str(db_path)
+
+    async def test_an_unexpected_exception_type_is_marked_too(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Any ordinary exception from resolution is marked, not only
+        # StoreResolutionError, ConfigError, sqlite3.OperationalError or OSError.
+        monkeypatch.setenv(DB_PATH_ENV_VAR, "/nonexistent/dir/x.db")
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        cause = RuntimeError("an exception type with no specific handling")
+
+        async def _failing_resolve_store(**_kwargs: object) -> ResolvedStore:
+            raise cause
+
+        monkeypatch.setattr(server_module, "_resolve_route", _failing_resolve_store)
+
+        built = build_server()
+        lifespan = built.settings.lifespan
+        assert lifespan is not None, "the built server must carry a lifespan"
+
+        with pytest.raises(_StartupResolutionError) as excinfo:
+            async with lifespan(built):
+                pass
+
+        assert excinfo.value.__cause__ is cause
+
+    async def test_a_concurrent_failure_inside_resolve_store_is_not_summarised(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        # A callee of resolve_store can run its own task group and raise its
+        # own multi-leaf group (SqliteEngravaCore.from_config, here) -- that
+        # must not collapse into a one-line summary naming only
+        # "ExceptionGroup" and nothing about either real failure; the full
+        # exception, with both leaves, must still be what reaches main().
+        config_path = tmp_path / "engrava.yaml"
+        config_path.write_text(
+            f"database:\n  path: {tmp_path / 'store.sqlite'}\n", encoding="utf-8"
+        )
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(config_path))
+        monkeypatch.delenv(DB_PATH_ENV_VAR, raising=False)
+
+        concurrent_failure = ExceptionGroup(
+            "concurrent failures",
+            [RuntimeError("first failure"), RuntimeError("second failure")],
+        )
+
+        async def _failing_from_config(config_path: str) -> ResolvedStore:
+            raise concurrent_failure
+
+        monkeypatch.setattr(SqliteEngravaCore, "from_config", _failing_from_config)
+
+        built = build_server()
+        lifespan = built.settings.lifespan
+        assert lifespan is not None, "the built server must carry a lifespan"
+
+        with pytest.raises(_StartupResolutionError) as excinfo:
+            async with lifespan(built):
+                pass
+
+        assert excinfo.value.__cause__ is concurrent_failure
+        # The marker wraps the concurrent failure, but _describe_resolution_failure
+        # must refuse to summarise it -- main() then re-raises it with its
+        # full detail, both leaves included, instead of printing one line.
+        assert _describe_resolution_failure(excinfo.value) is None
 
 
 class TestSurfaceAfterShutdown:

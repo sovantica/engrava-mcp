@@ -7,7 +7,9 @@ them to the code:
   declared in ``pyproject.toml``. The table is maintained by hand; this test is what notices
   when a range move leaves it a release behind.
 * The example ``engrava.yaml`` loads with Engrava's own configuration loader. The example is
-  read out of the README rather than copied here, so it is the README that gets tested.
+  read out of the README through the documentation census (``tests/docs``), which finds it by
+  its registered key and requires it to equal the approved mapping, so it is the README that gets
+  tested and an edit that moves or changes it is noticed first.
 * The paragraph on which writes get embedded agrees with what loading that same example
   through Engrava's own config loader actually yields for ``embeddings.auto_embed`` -- the
   server's own path, not a value read off a dataclass in isolation -- so a change to
@@ -27,11 +29,25 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 import pytest
-import yaml
 from engrava import ConfigError, load_config
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+
+from tests.docs.registry import (
+    Entry,
+    cell_key_of,
+    current_texts,
+    discover_all,
+    example,
+)
+from tests.docs.support import (
+    compatibility_rows,
+    load_yaml,
+    use_documents,
+    with_row_after,
+    yaml_text,
+)
 
 #: Repository root, located from this test file's path (never hardcoded).
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -41,12 +57,6 @@ ENGRAVA_CANONICAL_NAME = canonicalize_name("engrava")
 
 #: The heading of the README section that holds the compatibility table.
 _COMPATIBILITY_HEADING = re.compile(r"^## Compatibility[ \t]*$", re.MULTILINE)
-
-#: A row of the compatibility table, e.g. ``| `0.7.x` | `>=0.7,<0.8` |``.
-_COMPATIBILITY_ROW = re.compile(
-    r"^\|\s*`(?P<major>\d+)\.(?P<minor>\d+)\.x`\s*\|\s*`(?P<range>[^`]+)`\s*\|\s*$",
-    re.MULTILINE,
-)
 
 #: Any Markdown heading line, used to bound a section.
 _HEADING = re.compile(r"^#{1,6} ", re.MULTILINE)
@@ -64,9 +74,6 @@ _WRITE_EMBEDDING_PARAGRAPH = re.compile(
 #: The heading that introduces the README's example configuration file.
 _EXAMPLE_CONFIG_HEADING = re.compile(r"^### Example `engrava\.yaml`[ \t]*$", re.MULTILINE)
 
-#: A fenced YAML block, capturing its body.
-_YAML_FENCE = re.compile(r"^```yaml[ \t]*\n(?P<body>.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
-
 #: Value the example's ``${OPENAI_API_KEY}`` reference resolves to under test.
 _FAKE_API_KEY = "not-a-real-key"
 
@@ -82,29 +89,24 @@ def _readme_text() -> str:
 
 
 def _compatibility_table_rows(readme: str) -> list[tuple[tuple[int, int], str]]:
-    """Parse the compatibility table out of the README.
+    """Read the compatibility table through the documentation census.
 
     Args:
-        readme: The full README text.
+        readme: The full README text, which the census reads from the file itself; the argument
+            keeps the heading check below meaningful.
 
     Returns:
         One ``((major, minor), engrava_range)`` pair per table row, in README order.
 
     """
-    heading = _COMPATIBILITY_HEADING.search(readme)
-    if heading is None:
+    if _COMPATIBILITY_HEADING.search(readme) is None:
         pytest.fail("README has no '## Compatibility' section")
-    section = readme[heading.end() :]
-    next_section = re.search(r"^## ", section, re.MULTILINE)
-    if next_section is not None:
-        section = section[: next_section.start()]
-
-    rows = [
-        ((int(match["major"]), int(match["minor"])), match["range"])
-        for match in _COMPATIBILITY_ROW.finditer(section)
-    ]
-    if not rows:
-        pytest.fail("README's '## Compatibility' section has no rows like | `X.Y.x` | `range` |")
+    rows = []
+    for version, range_cell in compatibility_rows():
+        found = re.fullmatch(r"(?P<major>\d+)\.(?P<minor>\d+)\.x", version.text)
+        if found is None:
+            pytest.fail(f"README's compatibility table has a row {version.text!r}, not X.Y.x")
+        rows.append(((int(found["major"]), int(found["minor"])), range_cell.text))
     return rows
 
 
@@ -138,24 +140,19 @@ def _declared_engrava_range() -> SpecifierSet:
 def _example_config_yaml(readme: str) -> str:
     """Extract the README's example ``engrava.yaml`` as text.
 
+    The block is found by its registered key in the documentation census and must equal the
+    mapping the registry approves before any test below uses it.
+
     Args:
-        readme: The full README text.
+        readme: The full README text (the census reads the file itself).
 
     Returns:
-        The body of the first fenced YAML block under the example-config heading.
+        The body of the example block.
 
     """
-    heading = _EXAMPLE_CONFIG_HEADING.search(readme)
-    if heading is None:
+    if _EXAMPLE_CONFIG_HEADING.search(readme) is None:
         pytest.fail("README has no '### Example `engrava.yaml`' heading")
-    after = readme[heading.end() :]
-
-    fence = _YAML_FENCE.search(after)
-    if fence is None:
-        pytest.fail("README has no fenced yaml block under '### Example `engrava.yaml`'")
-    if _HEADING.search(after[: fence.start()]):
-        pytest.fail("the first yaml block after the example heading belongs to a later section")
-    body = fence["body"]
+    body = yaml_text(example("R3"), "yaml")
     if not body.strip():
         pytest.fail("README's example `engrava.yaml` block is empty")
     return body
@@ -206,7 +203,9 @@ def test_compatibility_table_newest_row_matches_the_dependency_range() -> None:
     """The table's newest row names the range ``pyproject.toml`` requires of ``engrava``.
 
     The newest row is chosen by version, not by position, so a row added out of order is
-    still the one compared.
+    still the one compared. Both cells are compared: the range, and the version cell, whose
+    minor is the minor of the range's floor (the checkout's own version is still the release
+    before, so the floor is the one thing it can be read from).
     """
     version, table_range = max(_compatibility_table_rows(_readme_text()), key=lambda row: row[0])
     declared = _declared_engrava_range()
@@ -215,6 +214,110 @@ def test_compatibility_table_newest_row_matches_the_dependency_range() -> None:
         f"README compatibility table's newest row is {version[0]}.{version[1]}.x -> "
         f"{table_range!r}, but pyproject.toml requires engrava{declared}"
     )
+    floors = [spec.version for spec in declared if spec.operator == ">="]
+    assert len(floors) == 1, f"expected one >= floor in {declared}"
+    assert tuple(int(part) for part in floors[0].split(".")[:2]) == version, (
+        f"README compatibility table's newest row says {version[0]}.{version[1]}.x, but the "
+        f"declared range starts at {floors[0]}"
+    )
+
+
+def _versions_of_the_table() -> list[tuple[int, int]]:
+    """The (major, minor) of every row of the compatibility table as the documents hold it now."""
+    versions = []
+    for version, _range in compatibility_rows():
+        found = re.fullmatch(r"(\d+)\.(\d+)\.x", version.text)
+        assert found is not None, version.text
+        versions.append((int(found[1]), int(found[2])))
+    return versions
+
+
+def _table_with_one_more_row(
+    monkeypatch: pytest.MonkeyPatch, *, version: tuple[int, int], registered: bool
+) -> None:
+    """Make the documents hold one more compatibility row, claiming a range nobody declared.
+
+    The row is added below the last row of the table as it is discovered now (so it layers on a
+    change already in place), its keys are those that follow from that row's, and its version is
+    given by the caller, so nothing depends on how the table happens to be spelled, how many rows
+    it has, or which version is the newest.
+    """
+    last_version, _last_range = compatibility_rows()[-1]
+    match = re.search(r"/r(\d+)c1/k1$", last_version.item.key)
+    assert match is not None, last_version.item.key
+    row = int(match[1]) + 1
+    cell = cell_key_of(last_version.item.key)
+    assert cell is not None
+    label = f"{version[0]}.{version[1]}.x"
+    range_text = ">=99,<100"
+    changed = with_row_after("README.md", cell, [f"`{label}`", f"`{range_text}`"])
+    texts = {"README.md": changed}
+    added: list[Entry] = []
+    if registered:
+        discoveries = discover_all({**current_texts(), **texts})["README.md"]
+        stem = last_version.item.key.rsplit(f"/r{row - 1}c1/k1", 1)[0]
+        for column, text in ((1, label), (2, range_text)):
+            span = discoveries.by_key()[f"{stem}/r{row}c{column}/k1"]
+            assert span.text == text, span
+            cell_item = discoveries.by_key()[cell_key_of(span.key)]
+            added += [
+                Entry(key=span.key, digest=span.digest, disposition="TESTED", ref=""),
+                Entry(
+                    key=cell_item.key,
+                    digest=cell_item.digest,
+                    disposition="TESTED",
+                    ref="",
+                    approved=cell_item.text,
+                ),
+            ]
+    use_documents(monkeypatch, texts, added)
+
+
+def _successor_of_the_newest_row() -> tuple[int, int]:
+    """The version after the newest row of the table, whatever the table holds."""
+    major, minor = max(_versions_of_the_table())
+    return major, minor + 1
+
+
+def _predecessor_of_the_oldest_row() -> tuple[int, int]:
+    """The version before the oldest row of the table, whatever the table holds."""
+    major, minor = min(_versions_of_the_table())
+    return major, minor - 1
+
+
+def test_a_row_added_to_the_table_is_a_row_the_binding_finds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer row with a range nobody declared is the newest row, and it fails the comparison."""
+    before = len(compatibility_rows())
+    newest = _successor_of_the_newest_row()
+    _table_with_one_more_row(monkeypatch, version=newest, registered=True)
+    assert len(compatibility_rows()) == before + 1
+    with pytest.raises(AssertionError, match=rf"newest row is {newest[0]}\.{newest[1]}\.x"):
+        test_compatibility_table_newest_row_matches_the_dependency_range()
+
+
+def test_a_historical_row_changes_neither_the_binding_nor_what_the_regression_finds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a registered historical row added first, the newest row is still the one compared."""
+    _table_with_one_more_row(monkeypatch, version=_predecessor_of_the_oldest_row(), registered=True)
+    test_compatibility_table_newest_row_matches_the_dependency_range()
+    before = len(compatibility_rows())
+    newest = _successor_of_the_newest_row()
+    _table_with_one_more_row(monkeypatch, version=newest, registered=True)
+    assert len(compatibility_rows()) == before + 1
+    with pytest.raises(AssertionError, match=rf"newest row is {newest[0]}\.{newest[1]}\.x"):
+        test_compatibility_table_newest_row_matches_the_dependency_range()
+
+
+def test_a_row_without_a_registry_entry_is_refused_by_the_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row that no entry approves cannot be read as the newest row."""
+    _table_with_one_more_row(monkeypatch, version=_successor_of_the_newest_row(), registered=False)
+    with pytest.raises(AssertionError, match="not registered"):
+        compatibility_rows()
 
 
 def test_example_engrava_yaml_loads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -258,7 +361,7 @@ def test_readme_says_which_writes_get_embedded(
 
     # Without the check below, an example that set `auto_embed` itself would keep this test
     # green while it stopped testing Engrava's default at all.
-    parsed_example = yaml.safe_load(example_yaml)
+    parsed_example = load_yaml(example_yaml)
     assert isinstance(parsed_example, dict)
     embeddings_section = parsed_example.get("embeddings")
     assert isinstance(embeddings_section, dict)
@@ -282,9 +385,11 @@ def test_readme_says_which_writes_get_embedded(
     assert config.embeddings.auto_embed is False
 
     paragraph = _write_embedding_paragraph(readme)
-    assert "the server embeds the query with the provider this `yaml` declares" in paragraph
+    assert (
+        "The provider this `yaml` declares is also the one that embeds search queries"
+    ) in paragraph
     assert "`embeddings.auto_embed`" in paragraph
-    assert "leaves off by default" in paragraph
+    assert "is off by default" in paragraph
     assert "`store_thought` gets no embedding" in paragraph
     assert "`search_memory`'s vector ranking cannot match it" in paragraph
     assert "keyword ranking still can" in paragraph
@@ -293,7 +398,8 @@ def test_readme_says_which_writes_get_embedded(
         "as it was, not refreshed"
     ) in paragraph
     assert (
-        "creating a thought, or changing its `essence` or `content`, also calls the provider"
+        "With it on and an embedding provider configured, creating a thought, or changing "
+        "its `essence` or `content`, also calls the provider"
     ) in paragraph
 
 
@@ -303,7 +409,7 @@ def test_example_engrava_yaml_uses_an_absolute_database_path() -> None:
     A relative path resolves against the server process's working directory, which the
     MCP client chooses, not against the yaml's folder.
     """
-    parsed_example = yaml.safe_load(_example_config_yaml(_readme_text()))
+    parsed_example = load_yaml(_example_config_yaml(_readme_text()))
     assert isinstance(parsed_example, dict)
     database_section = parsed_example.get("database")
     assert isinstance(database_section, dict)

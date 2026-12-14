@@ -103,7 +103,7 @@ dev = [
     # as dt`, no behaviour change). mypy, pytest, pytest-asyncio and
     # pytest-cov stay floors: an earlier upgrade measured them at their
     # then-latest with zero new failures.
-    "ruff==0.17.6",
+    "ruff==0.17.7",
 ]
 
 [project.scripts]

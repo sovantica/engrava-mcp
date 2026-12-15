@@ -74,7 +74,8 @@ class Pin:
 
 #: The wheels taken from PyPI as they are: two published ``httpx`` versions inside the declared
 #: range of this package, a published ``engrava`` that has no ``mcp`` extra (0.5.0, the release
-#: where the server moved out of the library), and the newest pip.
+#: where the server moved out of the library), the newest 0.7 ``engrava`` (0.7.2, the build a
+#: reader coming from 0.7 has), and the newest pip.
 PINS = {
     "httpx-old": Pin(
         "httpx-0.27.2-py3-none-any.whl",
@@ -87,6 +88,10 @@ PINS = {
     "engrava-0.5.0": Pin(
         "engrava-0.5.0-py3-none-any.whl",
         "d2aaf5bd122d7760d41e35dc19c9b95b1caded5419e353c4fcab763f4bf1f041",
+    ),
+    "engrava-0.7.2": Pin(
+        "engrava-0.7.2-py3-none-any.whl",
+        "ed029b1f56336320913933b0d165df8746169e4a43ff1f27ba69e588261bfce7",
     ),
     "pip-newest": Pin(
         "pip-26.2.1-py3-none-any.whl",
@@ -251,6 +256,7 @@ class Wheelhouse:
         engrava: The paired engrava builds by version.
         httpx: The two ``httpx`` wheels, ``old`` and ``new``.
         engrava_old: A published ``engrava`` (0.5.0) that has no ``mcp`` extra.
+        engrava_0_7: The newest published ``engrava`` 0.7 (0.7.2).
         torch_fixture: The metadata-only ``torch`` 99.0.
         pip_newest: The newest pip wheel, installed by path.
         local_closure: Whether the distributions of ``engrava[embeddings-local]`` are in the mirror.
@@ -264,6 +270,7 @@ class Wheelhouse:
     engrava: Mapping[str, Path]
     httpx: Mapping[str, Path]
     engrava_old: Path
+    engrava_0_7: Path
     torch_fixture: Path
     pip_newest: Path
     local_closure: bool
@@ -433,6 +440,7 @@ def build_wheelhouse(root: Path, uv: Path, *, version: str, local_closure: bool)
         [PINS["httpx-old"].requirement],
         [PINS["httpx-new"].requirement],
         [PINS["engrava-0.5.0"].requirement],
+        [PINS["engrava-0.7.2"].requirement],
     ):
         downloader.download(root / "landing", requirements)
         _place(root / "landing", staged, mirror)
@@ -453,6 +461,7 @@ def build_wheelhouse(root: Path, uv: Path, *, version: str, local_closure: bool)
             "new": staged / PINS["httpx-new"].filename,
         },
         engrava_old=staged / PINS["engrava-0.5.0"].filename,
+        engrava_0_7=staged / PINS["engrava-0.7.2"].filename,
         torch_fixture=torch_fixture,
         pip_newest=staged / PINS["pip-newest"].filename,
         local_closure=local_closure,

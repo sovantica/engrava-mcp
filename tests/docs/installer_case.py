@@ -120,6 +120,11 @@ def sequence_defs(wh: Wheelhouse) -> dict[str, SequenceDef]:
             0,
             {"initial": {**initial, "engrava": (wh.engrava_old.name,)}},
         ),
+        "m1-paired": SequenceDef(0, {"initial": initial}),
+        "m2": SequenceDef(
+            0,
+            {"initial": {**initial, "engrava": (wh.engrava_0_7.name, wh.paired_engrava.name)}},
+        ),
         "x1": SequenceDef(0, {"initial": {**initial, "httpx": (), "torch": ()}}, mirror=False),
         "x2": SequenceDef(0, {"initial": initial, "torch99": listing(wh, torch=fixture)}),
         "x2-control": SequenceDef(0, {"initial": initial}),

@@ -37,7 +37,6 @@ from tests.docs.install_support import (
     build_index,
     bytecode_modules,
     check_provenance,
-    extra_distributions,
     import_probe,
     make_venv,
     normalized,
@@ -48,11 +47,8 @@ from tests.docs.install_support import (
 )
 from tests.docs.registry import commands_of, example, repo_registry
 from tests.docs.support import (
-    ENGRAVA_EXTRA_OF,
-    documented_example,
-    engrava_requirement,
-    import_statement,
-    json_members,
+    adapt_placeholder,
+    json_fence,
     pyproject,
     validate_client_entry,
 )
@@ -195,7 +191,7 @@ def test_recommended_install_compiles_bytecode_and_the_tool_launches(case: Case)
     _answers_initialize(
         [_resolve(launch[0], env, case.tool_bin), *launch[1:]], env, case.root / "launch"
     )
-    import_probe(tool_python, import_statement(example("I4")), env, case.root)
+    import_probe(tool_python, "import engrava", env, case.root)
 
     printed = _run(case, example("I19").argv, env, case.uv.parent).stdout.strip()
     assert Path(printed) == case.tool_bin
@@ -203,6 +199,19 @@ def test_recommended_install_compiles_bytecode_and_the_tool_launches(case: Case)
 
     _run(case, example("I5.tool").argv, env, case.uv.parent)
     _provenance(case, tool_python, env, [PACKAGE, LIBRARY])
+
+
+def _engrava_in_the_declared_range(case: Case, python: Path, env: Mapping[str, str]) -> None:
+    """The installed ``engrava`` satisfies the one plain engrava requirement of the package."""
+    plain = [
+        requirement
+        for requirement in map(Requirement, _project()["dependencies"])
+        if normalized(requirement.name) == LIBRARY and not requirement.extras
+    ]
+    assert len(plain) == 1, plain
+    installed = _probe(python, [LIBRARY], env, case.root).versions[LIBRARY]
+    assert installed is not None, "engrava is not installed"
+    assert plain[0].specifier.contains(installed), f"engrava {installed} is outside {plain[0]}"
 
 
 def _pip_install(case: Case, ref: str) -> tuple[Path, dict[str, str]]:
@@ -214,26 +223,27 @@ def _pip_install(case: Case, ref: str) -> tuple[Path, dict[str, str]]:
     """
     venv_bin = make_venv(case)
     env = case.env(leading=[venv_bin])
-    _run(case, documented_example(ref).argv, env, venv_bin)
+    _run(case, example(ref).argv, env, venv_bin)
     _provenance(case, venv_bin / "python", env, [PACKAGE, LIBRARY])
     return venv_bin, env
 
 
-@pytest.mark.parametrize("ref", ["I2", "I9.pip", "I9.after.pip"])
+@pytest.mark.parametrize("ref", ["I2", "I9.pip"])
 def test_pip_install_gives_a_working_environment(ref: str, case: Case) -> None:
-    """``pip install engrava-mcp`` in a fresh venv installs the staged builds; the server runs."""
+    """``pip install engrava-mcp`` installs the staged builds and ``engrava`` in its range."""
     venv_bin, env = _pip_install(case, ref)
+    assert (
+        "Installing `engrava-mcp` also installs the `engrava` library" in example("I38.after").text
+    )
     _answers_initialize([_resolve(PACKAGE, env, venv_bin)], env, case.root / "launch")
-    import_probe(venv_bin / "python", import_statement(example("I4")), env, case.root)
+    import_probe(venv_bin / "python", "import engrava", env, case.root)
+    _engrava_in_the_declared_range(case, venv_bin / "python", env)
 
 
-def test_pip_check_and_the_upgrade_commands_keep_the_staged_builds(case: Case) -> None:
-    """``pip check`` and both upgrade commands, after the install, leave the staged builds."""
+def test_the_pip_upgrade_command_keeps_the_staged_builds(case: Case) -> None:
+    """The documented pip upgrade command, after the install, leaves the staged builds."""
     venv_bin, env = _pip_install(case, "I2")
     python = venv_bin / "python"
-    _run(case, example("I6.check").argv, env, venv_bin)
-    _run(case, example("I6.upg").argv, env, venv_bin)
-    _provenance(case, python, env, [PACKAGE, LIBRARY])
     _run(case, example("I5.pip").argv, env, venv_bin)
     _provenance(case, python, env, [PACKAGE, LIBRARY])
     _answers_initialize([_resolve(PACKAGE, env, venv_bin)], env, case.root / "launch-upgraded")
@@ -245,7 +255,7 @@ def test_pip_install_of_the_library_installs_no_server(case: Case) -> None:
     env = case.env(leading=[venv_bin])
     _run(case, example("I8").argv, env, venv_bin)
     _provenance(case, venv_bin / "python", env, [LIBRARY])
-    import_probe(venv_bin / "python", import_statement(example("I4")), env, case.root)
+    import_probe(venv_bin / "python", "import engrava", env, case.root)
     assert not (venv_bin / PACKAGE).exists()
     assert _probe(venv_bin / "python", [PACKAGE], env, case.root).versions[PACKAGE] is None
 
@@ -268,12 +278,17 @@ def _uvx_case(
     return python
 
 
-@pytest.mark.parametrize("ref", ["I1", "I9.uvx", "I9.after.uvx"])
-def test_uvx_runs_the_server_from_a_fresh_cache(ref: str, case: Case) -> None:
-    """``uvx engrava-mcp`` answers ``initialize``; its environment holds the staged builds only."""
+def test_uvx_runs_the_server_from_a_fresh_cache(case: Case) -> None:
+    """``uvx engrava-mcp`` answers ``initialize``; its environment holds the staged builds only.
+
+    The default install does not hold the local embedding extra: neither ``huggingface_hub`` nor
+    ``sentence-transformers`` is in it.
+    """
     env = case.env()
-    python = _uvx_case(case, documented_example(ref).argv, env)
-    assert _probe(python, ["huggingface_hub"], env, case.root).versions["huggingface_hub"] is None
+    python = _uvx_case(case, example("I9.uvx").argv, env)
+    absent = ["huggingface_hub", "sentence-transformers"]
+    versions = _probe(python, absent, env, case.root).versions
+    assert [versions[name] for name in absent] == [None, None]
 
 
 def test_uvx_refresh_runs_the_server_from_the_staged_index(case: Case) -> None:
@@ -287,40 +302,26 @@ def test_uvx_refresh_runs_the_server_from_the_staged_index(case: Case) -> None:
     _uvx_case(case, example("I5.uvx").argv, env)
 
 
-@pytest.mark.parametrize("ref", ["I20", "I11.after.json"])
-def test_the_uvx_client_entry_starts_the_server(ref: str, case: Case) -> None:
-    """The documented client entry, launched as a client launches it, answers ``initialize``."""
-    found = documented_example(ref)
-    members = json_members(found)
+def test_the_uvx_client_entry_starts_the_server(case: Case) -> None:
+    """The opening client entry, launched as a client launches it, answers ``initialize``.
+
+    The paragraph above it says the command downloads ``engrava-mcp`` on first use and runs it
+    with no separate install step: the entry's ``uvx`` launch, from a fresh cache, does that.
+    """
+    paragraph = example("I35.uvx").text
+    assert "which downloads `engrava-mcp` on first use and runs it" in paragraph
+    members = json_fence(example("R11"))["mcpServers"]["engrava"]
     entry = validate_client_entry(members, vscode=False)
-    assert [entry.command, *entry.args] == list(found.entry.argv or ())
-    env = {**case.env(), **entry.env}
+    assert [entry.command, *entry.args] == example("I9.uvx").argv
+    placeholder = example("R11.path").text
+    database = case.root / "memory.db"
+    adapted = adapt_placeholder(entry, placeholder, str(database))
+    env = {**case.env(), **adapted.env}
+    assert not case.cache.exists(), "a uvx case starts from a fresh cache"
     _answers_initialize(
         [_resolve(entry.command, env, case.uv.parent), *entry.args], env, case.root / "launch"
     )
     _provenance(case, uvx_environment(case.cache) / "bin" / "python", env, [PACKAGE, LIBRARY])
-
-
-@pytest.mark.parametrize("ref", ["R7.c2", "R7.c3", "R7.c4"])
-def test_each_extra_installs_what_its_engrava_extra_adds(ref: str, case: Case) -> None:
-    """``uvx --from "engrava-mcp[extra]"`` installs every distribution the matching extra adds."""
-    assert ref in commands_of("R7"), f"{ref} is not a command of the R7 block"
-    found = example(ref)
-    argv = found.argv
-    extra = found.entry.approved["extra"]
-    requirement = Requirement(argv[2])
-    assert requirement.extras == {extra}
-    optional = _project()["optional-dependencies"]
-    assert isinstance(optional, dict)
-    assert extra in ENGRAVA_EXTRA_OF, f"no engrava extra is fixed for {extra!r}"
-    engrava_extra = ENGRAVA_EXTRA_OF[extra]
-    assert engrava_requirement(optional[extra]).extras == {engrava_extra}, (
-        f"[{extra}] must add engrava[{engrava_extra}], not {optional[extra]}"
-    )
-    wanted = extra_distributions(case.index.engrava_wheel, engrava_extra)
-    assert wanted, f"the engrava extra {engrava_extra} adds no distribution for this interpreter"
-    env = case.env()
-    _uvx_case(case, argv, env, extra_names=wanted)
 
 
 def _activation_checks(copy: Path, venv: Path) -> str:

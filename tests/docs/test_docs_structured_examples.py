@@ -213,18 +213,11 @@ def test_the_database_sibling_is_added_to_any_form_of_the_documented_root(
         yaml_with_database("database: {path: x}\n", tmp_path / "memory.db")
 
 
-@pytest.mark.parametrize(
-    ("ref", "kept"),
-    [("R2", 'class: "my_package.hooks.MyHooks"'), ("I14", "journal: {enabled: true}")],
-)
-def test_the_documented_fragments_reach_the_server_as_written(
-    ref: str, kept: str, tmp_path: Path
-) -> None:
-    """R2 keeps its quotes and I14 its flow mapping, with the sibling added after them."""
-    found = example(ref)
-    fragment = found.fence_body if found.item.kind == "fence" else found.text
+def test_the_documented_journal_fragment_reaches_the_server_as_written(tmp_path: Path) -> None:
+    """The journal fragment keeps its flow mapping, with the sibling added after it."""
+    fragment = example("I14").text
     text = yaml_with_database(fragment, tmp_path / "memory.db")
-    assert kept in text
+    assert "journal: {enabled: true}" in text
     assert text.startswith(fragment.rstrip("\n"))
 
 

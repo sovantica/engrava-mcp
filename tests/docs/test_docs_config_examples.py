@@ -24,7 +24,6 @@ from engrava_mcp.config import resolve_store
 from tests.docs.harness import McpProcess, hermetic_env, resolve_in_environment
 from tests.docs.registry import example
 from tests.docs.support import (
-    assert_introduces,
     comment_after_value,
     load_yaml,
     replace_scalar,
@@ -32,7 +31,6 @@ from tests.docs.support import (
     thought_count,
     use_documents,
     with_fence_body,
-    with_words,
     yaml_text,
     yaml_with_database,
 )
@@ -51,6 +49,8 @@ PROVIDER_CLASSES = {
     "huggingface": "HuggingFaceProvider",
 }
 
+
+#: A hooks class that records the id of every thought stored to the file ``HOOK_LOG`` names.
 HOOKS_PACKAGE = {
     "my_package/__init__.py": "",
     "my_package/hooks.py": (
@@ -113,47 +113,6 @@ def _example_yaml_for(tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.integration
-def test_hooks_fragment_attaches_the_hook_on_the_config_launch_only(tmp_path: Path) -> None:
-    """The documented ``hooks:`` text, unchanged, wires a hook; the database route does not."""
-    assert_introduces("R2.intro", "R2")
-    fragment = yaml_text(example("R2"))
-    package = tmp_path / "package"
-    for name, source in HOOKS_PACKAGE.items():
-        target = package / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(source, encoding="utf-8")
-    database = tmp_path / "memory.db"
-    config = tmp_path / "engrava.yaml"
-    config.write_text(yaml_with_database(fragment, database), encoding="utf-8")
-
-    log = tmp_path / "hooks.log"
-
-    def run(case: str, variables: dict[str, str]) -> list[str]:
-        """Launch the server once with a write and return what the hook has recorded so far."""
-        env = hermetic_env(
-            tmp_path / f"home-{case}",
-            {"PYTHONPATH": str(package), "HOOK_LOG": str(log), **variables},
-        )
-        with McpProcess(
-            [resolve_in_environment("engrava-mcp", env)], env, tmp_path / f"cwd-{case}"
-        ) as process:
-            assert process.initialize()["serverInfo"]["name"]
-            stored = process.call_tool("store_thought", {"essence": case, "content": case})
-            assert stored.get("isError") is not True, stored
-            assert process.close() == 0
-        return log.read_text(encoding="utf-8").split() if log.exists() else []
-
-    recorded = run("config", {example("I15a.config").text: str(config)})
-    assert thought_count(database) == 1
-    assert len(recorded) == 1
-
-    # The control is the database route to the same file the configuration names: the write
-    # lands in it, and the hook records nothing more.
-    assert run("control", {example("I15a.db").text: str(database)}) == recorded
-    assert thought_count(database) == 2
-
-
 def check_embedding_request(
     request: httpx.Request, *, url: str, key: str, model: str, text: str
 ) -> None:
@@ -180,7 +139,6 @@ async def test_example_config_embedding_call_sends_its_model_to_the_default_endp
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """One embedding call by the example's provider sends its model to the default endpoint."""
-    assert_introduces("R3.intro", "R3")
     approved = example("R3").entry.approved["yaml"]["embeddings"]
     assert (approved["provider"], approved["model"]) == (
         "openai-compatible",
@@ -301,6 +259,9 @@ def test_the_key_reference_reaches_the_provider_through_the_launch_environment(
 ) -> None:
     """With the key only in the launch ``env``, the server's own startup builds the provider."""
     span = example("I17.span")
+    sentence = example("I39.env").text
+    assert "is read from the server's own environment" in sentence
+    assert "add that variable to the client's `env` block" in sentence
     key_name = span.text.removeprefix("${").removesuffix("}")
     monkeypatch.delenv(key_name, raising=False)
     env = hermetic_env(
@@ -320,17 +281,18 @@ def test_the_key_reference_reaches_the_provider_through_the_launch_environment(
     }
 
 
-@pytest.mark.integration
-def test_the_corrected_journal_text_is_valid_yaml_and_turns_the_journal_on(tmp_path: Path) -> None:
-    """``journal: {enabled: true}`` loads unchanged and ``verify_journal`` verifies a write."""
-    found = example("I14")
-    text = yaml_text(found)
-    assert load_yaml(text) == {"journal": {"enabled": True}}
-    database = tmp_path / "memory.db"
-    config = tmp_path / "engrava.yaml"
-    config.write_text(yaml_with_database(text, database), encoding="utf-8")
-    env = hermetic_env(tmp_path / "home", {example("I15a.config").text: str(config)})
-    with McpProcess([resolve_in_environment("engrava-mcp", env)], env, tmp_path / "cwd") as process:
+def _journal_run(tmp_path: Path, name: str, text: str) -> tuple[dict[str, object], int]:
+    """Launch the server on a configuration, store one thought and verify the journal."""
+    database = tmp_path / f"{name}.db"
+    config = tmp_path / f"{name}.yaml"
+    config.write_text(
+        yaml_with_database(text, database) if text else f"database:\n  path: {database}\n",
+        encoding="utf-8",
+    )
+    env = hermetic_env(tmp_path / f"home-{name}", {example("I15a.config").text: str(config)})
+    with McpProcess(
+        [resolve_in_environment("engrava-mcp", env)], env, tmp_path / f"cwd-{name}"
+    ) as process:
         assert process.initialize()["serverInfo"]["name"]
         stored = process.call_tool(
             "store_thought", {"essence": "journaled", "content": "journaled"}
@@ -338,39 +300,119 @@ def test_the_corrected_journal_text_is_valid_yaml_and_turns_the_journal_on(tmp_p
         assert stored.get("isError") is not True, stored
         report = process.call_tool("verify_journal", {})["structuredContent"]
         assert process.close() == 0
+    return report, thought_count(database)
+
+
+@pytest.mark.integration
+def test_the_journal_key_of_the_config_cell_turns_the_journal_on(tmp_path: Path) -> None:
+    """``journal: {enabled: true}`` loads unchanged and ``verify_journal`` verifies a write.
+
+    The cell names the journal among what only the configuration file gives. The same write with
+    the key absent adds no journal entry (``verify_journal`` is offered either way).
+    """
+    cell = example("I15a.config.file.cell")
+    assert "journal of thought and edge changes" in cell.text
+    found = example("I14")
+    text = yaml_text(found)
+    assert load_yaml(text) == {"journal": {"enabled": True}}
+    report, count = _journal_run(tmp_path, "on", text)
     assert report["status"] == "verified"
-    assert report["entries_checked"] > 0
+    assert report["entries_checked"] > 0  # type: ignore[operator]
+    assert count == 1
+    control, control_count = _journal_run(tmp_path, "off", "")
+    assert control_count == 1
+    assert control["status"] == "empty"
+    assert control["entries_checked"] == 0
+
+
+def _expiry_run(tmp_path: Path, name: str, text: str) -> dict[str, object]:
+    """Launch the server on a configuration, store one thought and return the thought."""
+    database = tmp_path / f"{name}.db"
+    config = tmp_path / f"{name}.yaml"
+    config.write_text(
+        yaml_with_database(text, database) if text else f"database:\n  path: {database}\n",
+        encoding="utf-8",
+    )
+    env = hermetic_env(tmp_path / f"home-{name}", {example("I15a.config").text: str(config)})
+    with McpProcess(
+        [resolve_in_environment("engrava-mcp", env)], env, tmp_path / f"cwd-{name}"
+    ) as process:
+        assert process.initialize()["serverInfo"]["name"]
+        stored = process.call_tool("store_thought", {"essence": name, "content": name})
+        assert stored.get("isError") is not True, stored
+        thought = stored["structuredContent"]["thought"]
+        assert process.close() == 0
+    return thought  # type: ignore[no-any-return]
+
+
+@pytest.mark.integration
+def test_the_ttl_section_of_the_config_cell_sets_the_default_expiry_the_server_gives(
+    tmp_path: Path,
+) -> None:
+    """The cell says the configuration file gives expiry settings: the server's store honours it.
+
+    The server is launched on ``ENGRAVA_MCP_CONFIG`` with a ``ttl`` section and a thought stored
+    through it comes back with an expiry; the same write on a configuration without the section
+    comes back with none.
+    """
+    cell = example("I15a.config.file.cell")
+    assert "expiry settings and store-hook extensions" in cell.text
+    ttl = "ttl:\n  default_ttl_seconds: 60\n"
+    thought = _expiry_run(tmp_path, "ttl", ttl)
+    assert thought["expires_at"] is not None
+    assert load_config(tmp_path / "ttl.yaml").ttl.default_ttl_seconds == 60
+    assert _expiry_run(tmp_path, "plain", "")["expires_at"] is None
+
+
+@pytest.mark.integration
+def test_the_hooks_section_of_the_config_cell_attaches_the_hook_on_the_config_launch_only(
+    tmp_path: Path,
+) -> None:
+    """A ``hooks.class`` in the configuration runs on the config route, not on the database one."""
+    cell = example("I15a.config.file.cell")
+    assert "expiry settings and store-hook extensions" in cell.text
+    package = tmp_path / "package"
+    for name, source in HOOKS_PACKAGE.items():
+        target = package / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source, encoding="utf-8")
+    database = tmp_path / "memory.db"
+    config = tmp_path / "engrava.yaml"
+    config.write_text(
+        yaml_with_database("hooks:\n  class: my_package.hooks.MyHooks\n", database),
+        encoding="utf-8",
+    )
+    log = tmp_path / "hooks.log"
+
+    def run(case: str, variables: dict[str, str]) -> list[str]:
+        """Launch the server once with a write and return what the hook has recorded so far."""
+        env = hermetic_env(
+            tmp_path / f"home-{case}",
+            {"PYTHONPATH": str(package), "HOOK_LOG": str(log), **variables},
+        )
+        with McpProcess(
+            [resolve_in_environment("engrava-mcp", env)], env, tmp_path / f"cwd-{case}"
+        ) as process:
+            assert process.initialize()["serverInfo"]["name"]
+            stored = process.call_tool("store_thought", {"essence": case, "content": case})
+            assert stored.get("isError") is not True, stored
+            assert process.close() == 0
+        return log.read_text(encoding="utf-8").split() if log.exists() else []
+
+    recorded = run("config", {example("I15a.config").text: str(config)})
     assert thought_count(database) == 1
+    assert len(recorded) == 1
+
+    # The control is the database route to the same file: the write lands in it and the hook
+    # records nothing more.
+    assert run("control", {example("I15a.db").text: str(database)}) == recorded
+    assert thought_count(database) == 2
 
 
 def test_the_old_journal_text_was_not_valid_yaml() -> None:
     """The text the README used to give is refused by PyYAML, which is why it was corrected."""
     with pytest.raises(yaml.YAMLError, match="mapping values are not allowed here"):
         yaml.safe_load("journal: enabled: true")
-
-
-async def test_a_sentence_that_changes_where_the_hooks_or_the_example_belong_fails_the_label(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """The introductions of R2 and R3 are approved whole: a changed launch or file name fails."""
-    hooks = with_words(
-        "README.md",
-        example("R2.intro").item.key,
-        "launch with `ENGRAVA_MCP_CONFIG`",
-        "launch with `ENGRAVA_DB_PATH`",
-    )
-    use_documents(monkeypatch, {"README.md": hooks})
-    with pytest.raises(AssertionError, match="is not the approved text"):
-        test_hooks_fragment_attaches_the_hook_on_the_config_launch_only(tmp_path)
-    monkeypatch.undo()
-    heading = with_words(
-        "README.md", example("R3.intro").item.key, "`engrava.yaml`", "`engrava.json`"
-    )
-    use_documents(monkeypatch, {"README.md": heading})
-    with pytest.raises(AssertionError, match="is not the approved text"):
-        await test_example_config_embedding_call_sends_its_model_to_the_default_endpoint(
-            monkeypatch, tmp_path
-        )
 
 
 async def test_alternatives_written_after_the_model_on_one_line_are_not_the_providers(

@@ -287,7 +287,7 @@ class TestFindTemporalPredicates:
         assert "plain" not in after
         assert "plain" in earlier
 
-    async def test_the_description_and_the_readme_say_it(
+    async def test_the_description_says_it(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         _use_file_database(monkeypatch, tmp_path / "find.db")
@@ -296,8 +296,6 @@ class TestFindTemporalPredicates:
         description = tool.description or ""
         assert "valid_at" in description
         assert "valid_now" in description
-        readme = README.read_text(encoding="utf-8")
-        assert "`FIND thoughts` and `FIND edges` also take the temporal predicates" in readme
         assert "FIND thoughts and FIND edges also take" in description
         assert "FIND actions refuses them" in description
 
@@ -404,8 +402,8 @@ class TestTheTools:
     async def test_neither_the_descriptions_nor_the_readme_use_the_words_of_erasure(self) -> None:
         tools = await self._tools()
         readme = README.read_text(encoding="utf-8")
-        start = readme.index("`invalidate_thought` and `invalidate_edge` close")
-        paragraph = readme[start : readme.index("\n\n", start)].lower()
+        start = readme.index("- Mark when a fact stopped being true")
+        paragraph = readme[start : readme.index("\n", start)].lower()
         texts = [
             (tools[name].description or "").lower()
             for name in ("invalidate_thought", "invalidate_edge")
@@ -416,8 +414,8 @@ class TestTheTools:
 
     async def test_the_readme_lists_both_tools(self) -> None:
         readme = README.read_text(encoding="utf-8")
-        assert "- **Tools (19):**" in readme
-        assert "`invalidate_thought`, `invalidate_edge` (write" in readme
+        assert "19 tools, by job:" in readme
+        assert "`invalidate_thought`, `invalidate_edge`" in readme
 
 
 #: A value, and what the timestamp check must make of it: accepted, refused as malformed,

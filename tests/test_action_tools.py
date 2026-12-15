@@ -1198,21 +1198,11 @@ class TestTheVocabulary:
 
     def test_the_readme_text_of_the_three_tools(self) -> None:
         text = README.read_text(encoding="utf-8")
-        match = re.search(
-            r"^`store_action`, `get_actions` and `update_action` keep.*?(?=\n\n)",
-            text,
-            re.MULTILINE | re.DOTALL,
-        )
-        assert match is not None
-        surface_line = re.search(
-            r"- \*\*Tools \(19\):\*\*.*?(?=\n- \*\*Resources)", text, re.DOTALL
-        )
+        surface_line = re.search(r"^- Record the actions a memory led to:.*$", text, re.MULTILINE)
         assert surface_line is not None
-        for part in (match.group(0), surface_line.group(0)):
-            assert self._hits(part) == []
+        assert self._hits(surface_line.group(0)) == []
         for name in ACTION_TOOLS:
             assert f"`{name}`" in surface_line.group(0)
-            assert f"`{name}`" in match.group(0)
         assert "`delete_action`" not in text
 
     def test_the_hit_finder_finds_each_reserved_word(self) -> None:

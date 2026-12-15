@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import sqlite3
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -20,7 +21,8 @@ import aiosqlite
 import pytest
 from engrava import open_store
 
-from engrava_mcp.config import DB_PATH_ENV_VAR, resolve_store
+from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR, resolve_store
+from engrava_mcp.provider import DEBUG_ENV_VAR, READ_ONLY_ENV_VAR, READ_ONLY_TRUTHY_VALUES
 from tests.conftest import make_thought
 from tests.docs.harness import (
     McpProcess,
@@ -28,26 +30,21 @@ from tests.docs.harness import (
     resolve_in_environment,
     run_to_exit,
 )
-from tests.docs.registry import commands_of, example
+from tests.docs.registry import REPO_ROOT, example
 from tests.docs.support import (
     READ_TOOLS,
     WRITE_TOOLS,
     adapt_placeholder,
     assert_column,
-    assert_introduces,
     assert_same_cell,
     assert_same_row,
     client_environment,
     console_script,
     create_database,
-    is_just_before,
     json_fence,
     json_members,
-    migration_example,
     thought_count,
-    use_documents,
     validate_client_entry,
-    with_words,
 )
 
 if TYPE_CHECKING:
@@ -67,10 +64,14 @@ SPELLINGS = {
 }
 
 #: For each client block: its root key and whether it is a VS Code ``servers`` object.
-CLIENT_BLOCKS = {
-    "R4": ("mcpServers", False),
-    "R5": ("servers", True),
-    "R11": ("mcpServers", False),
+CLIENT_BLOCKS = {"R11": ("mcpServers", False)}
+
+#: The root key each client table row gives, by reference, and whether it is VS Code's.
+ROOT_KEYS = {
+    "R5.root.cursor": ("mcpServers", False),
+    "R5.root.desktop": ("mcpServers", False),
+    "R5.root.windsurf": ("mcpServers", False),
+    "R5.root.servers": ("servers", True),
 }
 
 
@@ -97,30 +98,35 @@ def _write_one_thought(process: McpProcess) -> None:
     assert result.get("isError") is not True, result
 
 
-@pytest.mark.parametrize("ref", ["R4", "R5"])
-def test_client_block_launches_the_server_and_a_write_lands(ref: str, tmp_path: Path) -> None:
-    """The documented entry, adapted by one placeholder only, starts a server that stores."""
-    entry_json, vscode = _entry_of(ref)
-    assert entry_json["command"] == console_script()
-    config_variable = example("I15a.config").text
-    entry = validate_client_entry(entry_json, vscode=vscode)
-    assert set(entry.env) == {config_variable}, f"{ref}: env must hold only {config_variable}"
-    placeholder = entry.env[config_variable]
-    approved = example(ref).entry.approved[CLIENT_BLOCKS[ref][0]]["engrava"]["env"][config_variable]
-    assert placeholder == approved
-    assert PurePosixPath(placeholder).is_absolute()
+@pytest.mark.parametrize("ref", list(ROOT_KEYS))
+def test_the_entry_under_each_documented_root_key_launches_the_server_and_a_write_lands(
+    ref: str, tmp_path: Path
+) -> None:
+    """The opening entry placed under the key a client reads starts a server that stores.
 
-    config = _config_yaml(tmp_path)
-    adapted = adapt_placeholder(entry, placeholder, str(config))
+    The key is read from its span in the client table. The entry is the one the opening block
+    gives, launched through this package's console script with its one placeholder replaced by a
+    case file; for VS Code's ``servers`` key it also carries the documented ``type`` member.
+    """
+    span = example(ref)
+    root, vscode = ROOT_KEYS[ref]
+    assert span.text == f'"{root}"' == f'"{span.entry.approved}"', f"{ref}: {span.text!r}"
+    opening, _ = _entry_of("R11")
+    entry_json = {**opening, **json_members(example("I18"))} if vscode else dict(opening)
+    parsed = {root: {"engrava": entry_json}}
+    entry = validate_client_entry(parsed[root]["engrava"], vscode=vscode)
+    assert dict(entry.env) == {DB_PATH_ENV_VAR: example("R11.path").text}
+
+    database = tmp_path / "memory.db"
+    adapted = adapt_placeholder(entry, example("R11.path").text, str(database))
     env = client_environment(adapted, tmp_path / "home")
-    assert sorted(key for key in env if key.startswith("ENGRAVA_")) == [config_variable]
-    command = resolve_in_environment(adapted.command, env)
+    command = resolve_in_environment(console_script(), env)
 
-    with McpProcess([command, *adapted.args], env, tmp_path / "cwd") as process:
+    with McpProcess([command, *adapted.args[1:]], env, tmp_path / "cwd") as process:
         _write_one_thought(process)
         assert process.close() == 0
 
-    assert thought_count(tmp_path / "memory.db") == 1
+    assert thought_count(database) == 1
 
 
 def test_the_opening_client_entry_is_the_uvx_launch_on_the_database_variable() -> None:
@@ -173,102 +179,60 @@ def test_the_opening_client_entry_starts_the_server_and_creates_the_database_fil
     assert thought_count(database) == 1
 
 
-def test_file_name_spans_label_the_block_they_stand_before() -> None:
-    """Each file name and root key names the right block, by occurrence and by position.
-
-    The paragraph that introduces each block says which client reads it and how its root object
-    relates to the other block's; its complete text is approved, so a sentence that reverses that
-    relation, or names another client, fails.
-    """
-    assert_introduces("R4.intro", "R4")
-    assert_introduces("R5.intro", "R5")
-    r4_root = next(iter(json_fence(example("R4"))))
-    r5_root = next(iter(json_fence(example("R5"))))
-    # ref: (the text it must have, the block it stands right before). The contrasted root key
-    # stands before the VS Code block but names the other block's key.
-    expected = {
-        "R5.root.mcp": (r4_root, "R4"),
-        "R5.file.mcp": (".mcp.json", "R4"),
-        "R5.file.vscode": (".vscode/mcp.json", "R5"),
-        "R5.file.profile": ("mcp.json", "R5"),
-        "R5.root.servers": (r5_root, "R5"),
-        "R5.root.contrast": (r4_root, "R5"),
-    }
-    for ref, (text, precedes) in expected.items():
-        span = example(ref)
-        assert span.text == span.entry.approved == text, f"{ref}: {span.text!r} is not {text!r}"
-        assert is_just_before(span.item.key, example(precedes).item.key), (
-            f"{ref} must stand before {precedes}"
-        )
-    assert r4_root == "mcpServers"
-    assert r5_root == "servers"
-
-
-def test_a_sentence_that_reverses_the_nesting_or_names_another_client_fails_the_labels(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The introductions are approved whole: reversing a relation or a client is a failure."""
-    mutations = [
-        ("R5.intro", "instead of `mcpServers`", "inside `mcpServers`"),
-        ("R5.intro", "VS Code is different", "VS Code is the same"),
-        ("R4.intro", "Claude Desktop", "VS Code"),
-        ("R4.intro", "workspace `.mcp.json`", "workspace `.vscode/mcp.json`"),
-    ]
-    for ref, old, new in mutations:
-        changed = with_words("README.md", example(ref).item.key, old, new)
-        use_documents(monkeypatch, {"README.md": changed})
-        with pytest.raises(AssertionError, match="is not the approved text"):
-            test_file_name_spans_label_the_block_they_stand_before()
-        monkeypatch.undo()
-    test_file_name_spans_label_the_block_they_stand_before()
-
-
-def test_the_type_member_is_the_one_in_the_vscode_entry() -> None:
-    """The inline ``"type": "stdio"`` equals the member of the VS Code entry."""
+def test_the_type_member_is_the_one_a_vscode_entry_needs() -> None:
+    """The inline ``"type": "stdio"`` is the member without which a VS Code entry is refused."""
     members = json_members(example("I18"))
-    entry, _vscode = _entry_of("R5")
-    assert members == {"type": entry["type"]}
+    assert members == {"type": "stdio"}
+    opening, _ = _entry_of("R11")
+    assert validate_client_entry({**opening, **members}, vscode=True).command == "uvx"
+    with pytest.raises(AssertionError, match="needs type"):
+        validate_client_entry(opening, vscode=True)
 
 
-def test_the_migration_table_pairs_each_cell_with_its_header() -> None:
-    """Before and After are the headers of their columns, and each example sits in its column."""
-    assert example("I11.h1").text == example("I11.h1").entry.approved == "Before"
-    assert example("I11.h2").text == example("I11.h2").entry.approved == "After"
-    columns = {
-        "I11.h1": ("r1c1", "I11.h1"),
-        "I11.before.cmd": ("r3c1", "I11.h1"),
-        "I11.before.file": ("r4c1", "I11.h1"),
-        "I11.before.json": ("r4c1", "I11.h1"),
-        "I11.h2": ("r1c2", "I11.h2"),
-        "I11.after.cmd": ("r3c2", "I11.h2"),
-        "I11.after.file": ("r4c2", "I11.h2"),
-        "I11.after.json": ("r4c2", "I11.h2"),
-    }
-    for ref, (cell, _header) in columns.items():
-        assert f"/{cell}" in example(ref).item.key, f"{ref} must stand in cell {cell}"
-    for file_ref, json_ref in (
-        ("I11.before.file", "I11.before.json"),
-        ("I11.after.file", "I11.after.json"),
-    ):
-        name = example(file_ref)
-        assert name.text == name.entry.approved == "mcp.json", f"the file name {file_ref}"
-        assert_same_cell(file_ref, json_ref)
+def test_the_installed_command_form_starts_the_server(tmp_path: Path) -> None:
+    """``command`` set to the span and no ``args`` starts the console script; so does ``-- <span>``.
 
+    The JSON form is the opening entry with its launch replaced by the documented command. The
+    Claude Code form is the one-liner with everything after ``--`` replaced by the documented
+    tail; its launch is the same console script.
+    """
+    command = example("I11.after.cmd")
+    assert command.argv == [console_script()]
+    instruction = example("I38.after").text
+    assert "set `command` to `engrava-mcp` and remove `args`" in instruction
+    assert "for Claude Code, end the command with `-- engrava-mcp`" in instruction
+    opening, _ = _entry_of("R11")
+    assert opening["args"], "the uvx entry has no args to remove"
+    form = {"command": command.text, "env": opening["env"]}
+    entry = validate_client_entry(form, vscode=False)
+    assert entry.args == ()
+    database = tmp_path / "json" / "memory.db"
+    database.parent.mkdir()
+    adapted = adapt_placeholder(entry, example("R11.path").text, str(database))
+    env = client_environment(adapted, tmp_path / "home-json")
+    with McpProcess(
+        [resolve_in_environment(adapted.command, env)], env, tmp_path / "cwd-json"
+    ) as process:
+        _write_one_thought(process)
+        assert process.close() == 0
+    assert thought_count(database) == 1
 
-def test_the_after_command_is_the_console_script_and_starts_a_server(tmp_path: Path) -> None:
-    """``engrava-mcp`` in the After cell is the console script and R6's first command."""
-    argv = migration_example("I11.after.cmd").argv
-    assert argv == example("R6.c1").argv == [console_script()]
-    _answers_initialize_over_a_created_database(argv, tmp_path, "I11.after.cmd")
-
-
-def test_the_after_json_is_a_valid_client_entry() -> None:
-    """The documented uvx entry validates as a client entry (it runs in the install layer)."""
-    after = migration_example("I11.after.json")
-    members = json_members(after)
-    entry = validate_client_entry(members, vscode=False)
-    assert [entry.command, *entry.args] == list(after.entry.argv or ())
-    assert members == json_members(example("I20"))
+    tail = example("I29.args").text.split()
+    assert tail[0] == "--"
+    argv = example("R10.c1").argv
+    built = [*argv[: argv.index("--")], *tail]
+    assert built[built.index("--") + 1 :] == command.argv
+    assignment = built[built.index("-e") + 1]
+    variable, _, _placeholder = assignment.partition("=")
+    claude_database = tmp_path / "claude" / "memory.db"
+    claude_database.parent.mkdir()
+    env = hermetic_env(tmp_path / "home-claude", {variable: str(claude_database)})
+    with McpProcess(
+        [resolve_in_environment(built[built.index("--") + 1], env)], env, tmp_path / "cwd-claude"
+    ) as process:
+        _write_one_thought(process)
+        assert process.close() == 0
+    assert thought_count(claude_database) == 1
 
 
 def _answers_initialize_over_a_created_database(argv: list[str], case: Path, label: str) -> None:
@@ -283,48 +247,36 @@ def _answers_initialize_over_a_created_database(argv: list[str], case: Path, lab
         assert process.close() == 0, label
 
 
-def test_the_documented_commands_each_answer_initialize(tmp_path: Path) -> None:
-    """The three commands of the module-run block resolve in the environment and start a server.
-
-    The commands are the ones the block holds now, taken from the block, so a command changed or
-    added there is launched, or fails against its approved argv.
-    """
-    refs = commands_of("R6")
-    assert refs == ["R6.c1", "R6.c2", "R6.c3"], refs
-    for ref in refs:
-        _answers_initialize_over_a_created_database(example(ref).argv, tmp_path / ref, ref)
-
-
 def asyncio_run_create(database: Path) -> None:
     """Create a database file ahead of a launch, as a deployment that already has one does."""
     asyncio.run(create_database(database))
 
 
-def test_the_zero_config_adaptation_swaps_the_variable_and_gates_writes(tmp_path: Path) -> None:
-    """Replacing the config variable by the database variable works, and read-only drops writes."""
+def test_the_opening_entry_serves_writes_and_the_read_only_switch_gates_them(
+    tmp_path: Path,
+) -> None:
+    """The database variable alone serves writes; adding the documented switch drops them."""
     new_name = example("I15b.new").text
-    old_name = example("I15b.old").text
-    entry_json, vscode = _entry_of("R4")
+    assert new_name == DB_PATH_ENV_VAR
+    entry_json, vscode = _entry_of("R11")
+    assert example("R5.root.mcp").text == CLIENT_BLOCKS["R11"][0]
     entry = validate_client_entry(entry_json, vscode=vscode)
-    assert old_name in entry.env, f"{old_name} is not in the R4 env {dict(entry.env)}"
     database = tmp_path / "zero-config.db"
-    env_members = {key: value for key, value in entry.env.items() if key != old_name}
-    env_members[new_name] = str(database)
-    adapted = type(entry)(entry.command, entry.args, env_members)
+    env_members = {new_name: str(database)}
+    adapted = type(entry)(console_script(), (), env_members)
 
     env = client_environment(adapted, tmp_path / "home")
     command = resolve_in_environment(adapted.command, env)
-    with McpProcess([command, *adapted.args], env, tmp_path / "cwd") as process:
+    with McpProcess([command], env, tmp_path / "cwd") as process:
         _write_one_thought(process)
         assert set(process.list_tool_names()) >= WRITE_TOOLS
         assert process.close() == 0
     assert thought_count(database) == 1
 
-    read_only = json_members(example("I15.member"))
-    assert read_only == {example("I15a.readonly").text: "1"}
-    gated = type(entry)(entry.command, entry.args, {**env_members, **read_only})
+    read_only = {example("I15a.readonly").text: example("I15.ro.1").text}
+    gated = type(entry)(console_script(), (), {**env_members, **read_only})
     env = client_environment(gated, tmp_path / "home-ro")
-    with McpProcess([command, *gated.args], env, tmp_path / "cwd-ro") as process:
+    with McpProcess([command], env, tmp_path / "cwd-ro") as process:
         assert process.initialize()["serverInfo"]["name"]
         names = set(process.list_tool_names())
         assert process.close() == 0
@@ -333,14 +285,14 @@ def test_the_zero_config_adaptation_swaps_the_variable_and_gates_writes(tmp_path
 
 
 def test_the_read_only_member_gates_writes_on_the_config_file_route(tmp_path: Path) -> None:
-    """R4's entry keeps its config variable, gains the documented member, and serves reads only."""
-    member = json_members(example("I15.member"))
+    """A config-file entry gains the documented switch and serves reads only."""
     read_only_variable = example("I15a.readonly").text
-    assert member == {read_only_variable: "1"}
-    entry_json, vscode = _entry_of("R4")
-    entry = validate_client_entry(entry_json, vscode=vscode)
+    member = {read_only_variable: example("I15.ro.1").text}
     config_variable = example("I15a.config").text
-    placeholder = entry.env[config_variable]
+    placeholder = "/absolute/path/to/engrava.yaml"
+    entry = validate_client_entry(
+        {"command": console_script(), "env": {config_variable: placeholder}}, vscode=False
+    )
 
     config = _config_yaml(tmp_path)
     database = tmp_path / "memory.db"
@@ -467,10 +419,12 @@ def test_each_debug_value_adds_the_path_and_the_traceback_to_a_startup_failure(
     assert database_variable in control
 
 
-async def test_the_mode_value_is_the_uri_query_the_server_opens_read_only(
+async def test_the_read_only_cell_says_the_database_is_opened_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The extracted ``mode=ro`` is exactly the query of the URI a read-only server opens."""
+    """With the documented value a server opens its database through a ``mode=ro`` URI."""
+    cell = example("I15.ro.1.cell")
+    assert "the database is opened read-only" in cell.text
     database = tmp_path / "memory.db"
     await create_database(database)
     opened: list[str] = []
@@ -489,52 +443,46 @@ async def test_the_mode_value_is_the_uri_query_the_server_opens_read_only(
 
     uris = [target for target in opened if target.startswith("file:")]
     assert len(uris) == 1, opened
-    documented = example("I15.mode")
-    assert documented.text == documented.entry.approved == "mode=ro"
-    assert (
-        _query_fields(urlsplit(uris[0]).query) == _query_fields(documented.text) == [("mode", "ro")]
-    )
-
-
-def test_memory_with_read_only_fails_with_the_private_empty_database_message(
-    tmp_path: Path,
-) -> None:
-    """``:memory:`` read-only is refused with the server's message for a private, empty database."""
-    env = hermetic_env(
-        tmp_path / "home",
-        {
-            example("I15a.db").text: example("I15.mem").text,
-            example("I15a.readonly").text: example("I15.ro.1").text,
-        },
-    )
-    result = run_to_exit([resolve_in_environment("engrava-mcp", env)], env, tmp_path / "cwd")
-    assert result.returncode == 1
-    assert ":memory: is a private, empty database" in result.stderr
+    assert _query_fields(urlsplit(uris[0]).query) == [("mode", "ro")]
 
 
 def test_the_configuration_table_labels_its_columns_and_pairs_each_variable_with_its_values() -> (
     None
 ):
-    """Variable and Meaning head their columns, and every value stands in its variable's row."""
+    """Variable and What it does head their columns; every value stands in its variable's row.
+
+    The four names are the constants the server reads and the environment variables ``server.json``
+    declares; the spellings of each switch, as a set, are the ones the server accepts.
+    """
     headers = [example("I15a.h1"), example("I15a.h2")]
-    assert [found.text for found in headers] == ["Variable", "Meaning"]
-    assert [found.entry.approved for found in headers] == ["Variable", "Meaning"]
+    assert [found.text for found in headers] == ["Variable", "What it does"]
+    assert [found.entry.approved for found in headers] == ["Variable", "What it does"]
+    names = {example(ref).text for ref in ("I15a.config", "I15a.db", "I15a.readonly", "I15a.debug")}
+    assert names == {CONFIG_ENV_VAR, DB_PATH_ENV_VAR, READ_ONLY_ENV_VAR, DEBUG_ENV_VAR}
+    declared = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+    server_json = {
+        variable["name"]
+        for package in declared["packages"]
+        for variable in package.get("environmentVariables", [])
+    }
+    assert names == server_json
     for refs in (
         ("I15.ro.1", "I15.ro.true", "I15.ro.yes"),
         ("I15.dbg.1", "I15.dbg.true", "I15.dbg.yes"),
     ):
-        assert [example(ref).text for ref in refs] == ["1", "true", "yes"], refs
+        spellings = [example(ref).text for ref in refs]
+        assert spellings == ["1", "true", "yes"], refs
+        assert set(spellings) == READ_ONLY_TRUTHY_VALUES, refs
     assert_column(1, "I15a.h1", "I15a.config", "I15a.db", "I15a.readonly", "I15a.debug")
-    assert_column(2, "I15a.h2", "I15.ro.1", "I15.ro.true", "I15.ro.yes", "I15.mode", "I15.mem")
-    assert_column(2, "I15.dbg.1", "I15.dbg.true", "I15.dbg.yes", "I14", "I23.get", "I23.search")
-    assert_same_row("I15a.readonly", "I15.ro.1", "I15.ro.true", "I15.ro.yes", "I15.mode", "I15.mem")
-    assert_same_row("I15a.readonly", "I23.get", "I23.search")
+    assert_column(2, "I15a.h2", "I15.ro.1", "I15.ro.true", "I15.ro.yes", "I15.dbg.1", "I14")
+    assert_column(2, "I15.dbg.true", "I15.dbg.yes", "I15a.config.file", "I15b.new")
+    assert_same_row("I15a.readonly", "I15.ro.1", "I15.ro.true", "I15.ro.yes")
     assert_same_row("I15a.debug", "I15.dbg.1", "I15.dbg.true", "I15.dbg.yes")
-    assert_same_row("I15a.config", "I14")
-    assert_same_row("I15a.config", "I15a.config.file")
+    assert_same_row("I15a.config", "I14", "I15a.config.file", "I15b.new")
     config_file = example("I15a.config.file")
     assert config_file.text == config_file.entry.approved == "engrava.yaml"
-    assert_same_cell("I15a.config.file", "I14")
+    assert_same_cell("I15a.config.file", "I14", "I15b.new")
+    assert example("I15b.new").text == DB_PATH_ENV_VAR
 
 
 #: A configuration that turns access tracking on, so a read buffers a count to write at close.
@@ -544,7 +492,7 @@ TRACKED_CONFIG = (
 )
 
 #: The tool each documented read is.
-READ_TOOLS_BY_REF = {"I23.get": "get_thought", "I23.search": "search_memory"}
+READ_TOOLS_BY_REF = {"I23.get": "get_thought", "I24.tool.search": "search_memory"}
 
 
 def _persisted_access_counts(database: Path) -> dict[str, int]:
@@ -571,7 +519,7 @@ def _session(tmp_path: Path, name: str, config: Path, *, read_only: bool) -> Ite
         assert server.close() == 0, server.stderr_text
 
 
-@pytest.mark.parametrize("ref", ["I23.get", "I23.search"])
+@pytest.mark.parametrize("ref", ["I23.get", "I24.tool.search"])
 def test_each_documented_read_raises_the_persisted_access_count_when_the_server_closes(
     ref: str, tmp_path: Path
 ) -> None:
@@ -598,15 +546,3 @@ def test_each_documented_read_raises_the_persisted_access_count_when_the_server_
     with _session(tmp_path, "read-only", config, read_only=True) as server:
         assert server.call_tool(tool.text, arguments).get("isError") is not True
     assert _persisted_access_counts(database) == {target: 1, other: 0}
-
-
-def test_a_command_changed_in_the_block_fails_the_launch_that_takes_its_commands_from_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """The second command of the module-run block replaced by another module must be refused."""
-    changed = with_words(
-        "README.md", example("R6").item.key, "python -m engrava_mcp", "python -m wrong_module"
-    )
-    use_documents(monkeypatch, {"README.md": changed})
-    with pytest.raises(AssertionError, match=r"R6\.c2: the documented command"):
-        test_the_documented_commands_each_answer_initialize(tmp_path)

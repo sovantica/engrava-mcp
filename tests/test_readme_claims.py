@@ -10,7 +10,7 @@ them to the code:
   read out of the README through the documentation census (``tests/docs``), which finds it by
   its registered key and requires it to equal the approved mapping, so it is the README that gets
   tested and an edit that moves or changes it is noticed first.
-* The paragraph on which writes get embedded agrees with what loading that same example
+* The bullet on which writes get embedded agrees with what loading that same example
   through Engrava's own config loader actually yields for ``embeddings.auto_embed`` -- the
   server's own path, not a value read off a dataclass in isolation -- so a change to
   either the loader's default or the example turns this claim red instead of quietly
@@ -56,23 +56,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ENGRAVA_CANONICAL_NAME = canonicalize_name("engrava")
 
 #: The heading of the README section that holds the compatibility table.
-_COMPATIBILITY_HEADING = re.compile(r"^## Compatibility[ \t]*$", re.MULTILINE)
+_COMPATIBILITY_HEADING = re.compile(r"^## Upgrading[ \t]*$", re.MULTILINE)
 
-#: Any Markdown heading line, used to bound a section.
-_HEADING = re.compile(r"^#{1,6} ", re.MULTILINE)
-
-#: The heading of the README section that documents store resolution and setup.
-_CONFIGURATION_HEADING = re.compile(r"^## Configuration[ \t]*$", re.MULTILINE)
-
-#: The paragraph that follows the **Recommended:** paragraph, captured up to the blank
-#: line that ends it. Searched only within the bounded Configuration section, so a
-#: **Recommended:** paragraph appearing in some later section could not be matched instead.
-_WRITE_EMBEDDING_PARAGRAPH = re.compile(
-    r"^\*\*Recommended:\*\*.*?\n\n(?P<paragraph>.*?)\n\n", re.MULTILINE | re.DOTALL
+#: The heading of the README section that holds the example configuration file.
+_EXAMPLE_CONFIG_HEADING = re.compile(
+    r"^## Search by meaning, read-only mode and other settings[ \t]*$", re.MULTILINE
 )
-
-#: The heading that introduces the README's example configuration file.
-_EXAMPLE_CONFIG_HEADING = re.compile(r"^### Example `engrava\.yaml`[ \t]*$", re.MULTILINE)
 
 #: Value the example's ``${OPENAI_API_KEY}`` reference resolves to under test.
 _FAKE_API_KEY = "not-a-real-key"
@@ -100,7 +89,7 @@ def _compatibility_table_rows(readme: str) -> list[tuple[tuple[int, int], str]]:
 
     """
     if _COMPATIBILITY_HEADING.search(readme) is None:
-        pytest.fail("README has no '## Compatibility' section")
+        pytest.fail("README has no '## Upgrading' section")
     rows = []
     for version, range_cell in compatibility_rows():
         found = re.fullmatch(r"(?P<major>\d+)\.(?P<minor>\d+)\.x", version.text)
@@ -151,52 +140,25 @@ def _example_config_yaml(readme: str) -> str:
 
     """
     if _EXAMPLE_CONFIG_HEADING.search(readme) is None:
-        pytest.fail("README has no '### Example `engrava.yaml`' heading")
+        pytest.fail(
+            "README has no '## Search by meaning, read-only mode and other settings' heading"
+        )
     body = yaml_text(example("R3"), "yaml")
     if not body.strip():
         pytest.fail("README's example `engrava.yaml` block is empty")
     return body
 
 
-def _configuration_section(readme: str) -> str:
-    """Extract the README's ``## Configuration`` section.
-
-    Args:
-        readme: The full README text.
+def _write_embedding_bullet() -> str:
+    """Read the README's bullet on which writes get embedded, through the documentation census.
 
     Returns:
-        The section's text, from just after the ``## Configuration`` heading up to (not
-        including) the next heading of any level.
+        The bullet's text, which the registry approves word for word.
 
     """
-    heading = _CONFIGURATION_HEADING.search(readme)
-    if heading is None:
-        pytest.fail("README has no '## Configuration' section")
-    section = readme[heading.end() :]
-    next_heading = _HEADING.search(section)
-    if next_heading is not None:
-        section = section[: next_heading.start()]
-    return section
-
-
-def _write_embedding_paragraph(readme: str) -> str:
-    """Extract the paragraph that follows the Configuration section's **Recommended:** one.
-
-    Args:
-        readme: The full README text.
-
-    Returns:
-        The paragraph's text, with internal newlines collapsed to single spaces so a
-        rewrap that changes nothing but line breaks does not change what a substring
-        check sees.
-
-    """
-    match = _WRITE_EMBEDDING_PARAGRAPH.search(_configuration_section(readme))
-    if match is None:
-        pytest.fail(
-            "README has no paragraph following '**Recommended:**' in its Configuration section"
-        )
-    return " ".join(match["paragraph"].split())
+    found = example("I32.auto")
+    assert found.entry.approved == found.text, f"I32.auto: the bullet changed: {found.text!r}"
+    return found.text
 
 
 def test_compatibility_table_newest_row_matches_the_dependency_range() -> None:
@@ -343,18 +305,17 @@ def test_example_engrava_yaml_loads(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 def test_readme_says_which_writes_get_embedded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The write-embedding paragraph agrees with what the README's own example loads to.
+    """The write-embedding bullet agrees with what the README's own example loads to.
 
     Two things are pinned. First, that loading the README's example ``engrava.yaml`` through
     Engrava's own config loader -- the same path the server itself takes, not a value read
     off a dataclass in isolation -- yields ``auto_embed`` off; the example never sets it, so
     this is the default a reader following the README actually gets. If Engrava's loader
     default (or the example) ever makes that ``True``, this goes red instead of leaving the
-    README's claim quietly wrong. Second, that the paragraph explaining what that setting
-    means still makes every point: which provider embeds the query, that `store_thought`
-    gets no embedding while off, that `search_memory`'s vector ranking (not its keyword
-    ranking) is what can't match it, that `update_thought` leaves an existing embedding
-    unrefreshed, and exactly which writes call the provider once it is on.
+    README's claim quietly wrong. Second, that the bullet explaining what that setting
+    means still makes every point: it is off by default, a thought stored through the server
+    gets no embedding while off, search by meaning cannot find such a thought, and keyword
+    search still can.
     """
     readme = _readme_text()
     example_yaml = _example_config_yaml(readme)
@@ -384,23 +345,11 @@ def test_readme_says_which_writes_get_embedded(
     assert config.embeddings is not None
     assert config.embeddings.auto_embed is False
 
-    paragraph = _write_embedding_paragraph(readme)
-    assert (
-        "The provider this `yaml` declares is also the one that embeds search queries"
-    ) in paragraph
-    assert "`embeddings.auto_embed`" in paragraph
-    assert "is off by default" in paragraph
-    assert "`store_thought` gets no embedding" in paragraph
-    assert "`search_memory`'s vector ranking cannot match it" in paragraph
-    assert "keyword ranking still can" in paragraph
-    assert (
-        "an `update_thought` leaves whatever embedding the thought already had "
-        "as it was, not refreshed"
-    ) in paragraph
-    assert (
-        "With it on and an embedding provider configured, creating a thought, or changing "
-        "its `essence` or `content`, also calls the provider"
-    ) in paragraph
+    bullet = _write_embedding_bullet()
+    assert "`embeddings.auto_embed` is off by default" in bullet
+    assert "a thought stored through the server gets no embedding" in bullet
+    assert "search by meaning cannot find it" in bullet
+    assert "keyword search still can" in bullet
 
 
 def test_example_engrava_yaml_uses_an_absolute_database_path() -> None:

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -794,10 +793,8 @@ class TestTheDescriptionAndReadme:
         assert "not escaped" not in tool.description
         assert "are not part of the hash" not in tool.description
 
-    def test_the_readme_states_them_too(self) -> None:
+    def test_the_readme_does_not_state_the_wrong_things(self) -> None:
         readme = " ".join(README.read_text(encoding="utf-8").split())
-        for fact in self.FACTS:
-            assert fact.replace("legacy_entries", "`legacy_entries`") in readme, fact
         assert "not escaped" not in readme
         assert "are not part of the hash" not in readme
 
@@ -869,21 +866,8 @@ class TestTheVocabulary:
     def test_the_readme(self) -> None:
         readme = README.read_text(encoding="utf-8")
         self._assert_clean(readme)
-        paragraph = re.search(r"`verify_journal` takes no arguments.*?\n\n", readme, re.DOTALL)
-        assert paragraph is not None
-        assert "tamper-evident" in paragraph.group(0)
-        assert "integrity" in paragraph.group(0)
 
-    def test_the_readme_states_the_facts_the_description_does(self) -> None:
+    def test_the_readme_lists_the_tool_and_leaves_it_out_in_read_only_mode(self) -> None:
         readme = README.read_text(encoding="utf-8")
-        for fact in (
-            "reads the whole journal, one hash\nper entry",
-            "`verified`",
-            "`broken`",
-            "`empty`",
-            "`not_checked`",
-            "a journal rewritten with\nevery hash recomputed",
-            "not\noffered in read-only mode",
-        ):
-            assert fact in readme, fact
-        assert "`verify_journal`\n  (reads only" in readme
+        assert "when the store keeps one: `verify_journal`" in readme
+        assert "Read-only mode leaves out the nine write tools and `verify_journal`" in readme

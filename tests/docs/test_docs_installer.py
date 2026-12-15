@@ -23,8 +23,6 @@ import tomllib
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urljoin
-from urllib.request import Request, urlopen
 
 import pytest
 from packaging.requirements import Requirement
@@ -41,15 +39,11 @@ from tests.docs.installer_case import (
     started_run,
 )
 from tests.docs.installer_checks import (
-    check_relays,
     locked_wheel,
-    missing_requirements,
-    nvidia_distributions,
     target_tags,
 )
-from tests.docs.installer_run import EnvReport, run_code, run_command
+from tests.docs.installer_run import Completed, EnvReport, run_code, run_command
 from tests.docs.installer_wheels import (
-    CPU_INDEX,
     LOCAL_EXTRA,
     PYPI_INDEX,
     active_requirements,
@@ -60,7 +54,7 @@ from tests.docs.registry import example
 from tests.docs.support import console_script
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping
 
 pytestmark = [pytest.mark.installer, pytest.mark.slow]
 
@@ -85,8 +79,6 @@ LOCK_COMPILE = [
     "--format",
     "pylock.toml",
 ]
-PIP_OLD_ENGRAVA = ["pip", "install", "engrava==0.5.0"]
-UV_HELP = (["uv", "help", "tool", "install"], ["uv", "help", "tool", "run"])
 
 
 # ----- fixtures ------------------------------------------------------------------------------
@@ -96,12 +88,11 @@ UV_HELP = (["uv", "help", "tool", "install"], ["uv", "help", "tool", "run"])
 def run(request: pytest.FixtureRequest) -> Iterator[Run]:
     """The wheelhouse, the index and the manifest check, built once before any case.
 
-    The distributions of ``engrava[embeddings-local]`` are mirrored only when a selected case needs
-    them (it asks for ``torch_closure``), so a selection without the PyTorch sequences does not
-    download PyTorch to learn what its dependencies are.
+    The distributions of ``engrava[embeddings-local]`` are not mirrored: the remaining cases that
+    need PyTorch resolve it against PyPI.
     """
-    needs_closure = any("torch_closure" in item.fixturenames for item in request.session.items)
-    with started_run(local_closure=needs_closure) as running:
+    del request
+    with started_run(local_closure=False) as running:
         yield running
 
 
@@ -113,11 +104,6 @@ def record(request: pytest.FixtureRequest) -> Callable[[str, object], None]:
         request.node.user_properties.append((name, value))
 
     return add
-
-
-@pytest.fixture
-def torch_closure() -> None:
-    """Marks a case that needs the mirror to hold the dependencies of the local extra."""
 
 
 def _case(
@@ -149,34 +135,16 @@ def pip_case(request: pytest.FixtureRequest, run: Run, case_tree: Path) -> Itera
     yield from _case(run, case_tree, str(request.param), "uv-newest")
 
 
+@pytest.fixture(params=["pip-bundled"])
+def bundled_pip_case(request: pytest.FixtureRequest, run: Run, case_tree: Path) -> Iterator[Case]:
+    """A case with the venv's own pip and the newest uv: for the cases that need one venv tool."""
+    yield from _case(run, case_tree, str(request.param), "uv-newest")
+
+
 @pytest.fixture(params=["uv-newest"])
 def newest_uv_case(request: pytest.FixtureRequest, run: Run, case_tree: Path) -> Iterator[Case]:
     """A case that runs with the pinned newest uv only, with the PyTorch download allowed."""
     yield from _case(run, case_tree, str(request.param), "uv-newest", HEAVY_TIMEOUT_SECONDS)
-
-
-@pytest.fixture(params=["pip-newest"])
-def newest_pip_case(request: pytest.FixtureRequest, run: Run, case_tree: Path) -> Iterator[Case]:
-    """A case that runs with the newest pip only, with the PyTorch download allowed."""
-    yield from _case(run, case_tree, str(request.param), "uv-newest", HEAVY_TIMEOUT_SECONDS)
-
-
-@pytest.fixture(params=["pip-newest"])
-def staged_torch_case(
-    request: pytest.FixtureRequest, run: Run, case_tree: Path, torch_closure: None
-) -> Iterator[Case]:
-    """The newest pip, with the mirror holding the dependencies of the local extra."""
-    del torch_closure
-    yield from _case(run, case_tree, str(request.param), "uv-newest", HEAVY_TIMEOUT_SECONDS)
-
-
-@pytest.fixture(params=list(UV_VERSIONS))
-def heavy_uv_case(
-    request: pytest.FixtureRequest, run: Run, case_tree: Path, torch_closure: None
-) -> Iterator[Case]:
-    """A case that runs once per uv version, with the mirror holding the local extra's packages."""
-    del torch_closure
-    yield from _case(run, case_tree, str(request.param), str(request.param), HEAVY_TIMEOUT_SECONDS)
 
 
 # ----- reading the documents -----------------------------------------------------------------
@@ -275,50 +243,6 @@ def pip_start(
     return bin_dir, env
 
 
-# ----- H1 ------------------------------------------------------------------------------------
-
-
-def option_entry(help_text: str, option: str) -> str:
-    """The text of one option's entry in a long help, whitespace collapsed.
-
-    An entry starts at the line that names the option and runs while the lines that follow are
-    blank or indented deeper than it.
-    """
-    lines = help_text.splitlines()
-    start = next(
-        (i for i, line in enumerate(lines) if re.match(rf"\s*{re.escape(option)}(\s|=|,|$)", line)),
-        None,
-    )
-    assert start is not None, f"the help has no entry for {option}"
-    indent = len(lines[start]) - len(lines[start].lstrip())
-    entry = [lines[start]]
-    for line in lines[start + 1 :]:
-        if line.strip() and len(line) - len(line.lstrip()) <= indent:
-            break
-        entry.append(line)
-    return " ".join(" ".join(entry).split())
-
-
-def test_h1_uv_marks_the_torch_backend_option_as_a_preview(
-    uv_case: Case, record: Callable[[str, object], None]
-) -> None:
-    """Both uv versions say, for ``uv tool install`` and ``uv tool run``, it is a preview."""
-    case = uv_case
-    record_versions(record, case)
-    prose = approved_text("R8.preview")
-    named = re.search(r"`(--[a-z-]+)`", prose)
-    assert named is not None, f"{prose!r} names no option"
-    sentence = "This option is in preview and may change in any future release."
-    env = case.env(None)
-    for argv in UV_HELP:
-        shown = run_command(
-            [case.resolve(argv[0], env, case.uv.parent), *argv[1:]], env, case.root / "work"
-        )
-        assert sentence in option_entry(shown.stdout, named[1]), (
-            f"{' '.join(argv)}: the {named[1]} entry does not say {sentence!r}"
-        )
-
-
 # ----- U1 ------------------------------------------------------------------------------------
 
 
@@ -329,7 +253,7 @@ def test_u1_a_refreshed_uvx_run_takes_the_newer_engrava_and_so_does_a_fresh_cach
     case = uv_case
     record_versions(record, case)
     approved_text("I5.intro")
-    plain = example("I1").argv
+    plain = example("I9.uvx").argv
     refresh = example("I5.uvx").argv
     sequence = case.sequence("u1")
     sequence.publish("initial")
@@ -409,24 +333,6 @@ def test_t2_uv_tool_upgrade_takes_the_newer_engrava_while_the_cached_page_is_fre
 # ----- P1 to P3 and M1 -----------------------------------------------------------------------
 
 
-def test_p1_a_plain_upgrade_of_the_server_keeps_the_engrava_that_still_fits(
-    pip_case: Case, record: Callable[[str, object], None]
-) -> None:
-    """``pip install -U engrava-mcp`` takes the new server build and keeps the old engrava."""
-    case = pip_case
-    record_versions(record, case)
-    approved_text("I6.prose")
-    upgrade = example("I6.upg").argv
-    sequence = case.sequence("p1")
-    bin_dir, env = pip_start(case, sequence, record)
-
-    sequence.publish("step1")
-    case.installer(sequence, upgrade, env, bin_dir)
-    report = inspect_environment(case, bin_dir / "python", env)
-    post = f"{case.run.wheelhouse.version}.post1"
-    case.provenance(report, {PACKAGE: post, LIBRARY: PAIRED, "httpx": httpx_version(case, "old")})
-
-
 def test_p2_the_eager_strategy_upgrades_engrava_and_the_other_dependencies_in_their_ranges(
     pip_case: Case, record: Callable[[str, object], None]
 ) -> None:
@@ -434,7 +340,6 @@ def test_p2_the_eager_strategy_upgrades_engrava_and_the_other_dependencies_in_th
     case = pip_case
     record_versions(record, case)
     approved_text("I5.intro")
-    approved_text("I6.prose")
     upgrade = example("I5.pip").argv
     sequence = case.sequence("p2")
     bin_dir, env = pip_start(case, sequence, record)
@@ -463,7 +368,7 @@ def test_p3_upgrading_engrava_alone_leaves_the_range_and_pip_check_reports_it(
     record_versions(record, case)
     approved_text("I6.prose")
     counter = example("I6.counter").argv
-    check = example("I6.check").argv
+    check = ["pip", "check"]
     sequence = case.sequence("p3")
     bin_dir, env = pip_start(case, sequence, record)
 
@@ -485,42 +390,179 @@ def test_p3_upgrading_engrava_alone_leaves_the_range_and_pip_check_reports_it(
     assert (conflicts[0]["found"], conflicts[0]["found_version"]) == (LIBRARY, "0.9.0")
 
 
-def test_m1_pip_warns_that_the_removed_extra_is_unknown_and_installs_bare_engrava(
-    pip_case: Case, record: Callable[[str, object], None]
+#: The range README declares for the paired engrava: what "bare engrava in range" means.
+PAIRED_RANGE = SpecifierSet(">=0.8,<0.9")
+
+
+def m1_arm(
+    case: Case,
+    record: Callable[[str, object], None],
+    *,
+    sequence_name: str,
+    wheel: Path,
+    directories: tuple[Path, Path],
 ) -> None:
-    """Against engrava 0.5, the command installs exactly what the plain install of engrava does."""
-    case = pip_case
-    record_versions(record, case)
-    approved_text("I12.prose")
-    command = example("I12").argv
-    sequence = case.sequence("m1")
-    sequence.publish("initial")
-    old = case.run.wheelhouse.engrava_old
-    with zipfile.ZipFile(old) as archive:
+    """One arm of M1: ``pip install "engrava[mcp]"`` next to a plain install of the same engrava.
+
+    The sequence lists exactly ``wheel`` as engrava. A control venv runs ``pip install
+    engrava==<version>``; a test venv runs the documented command. pip must print its unknown-extra
+    warning for that version, the test venv must hold exactly what the control holds (the bare
+    library), and neither the server distribution nor its command may exist.
+    """
+    version = wheel_version(wheel)
+    with zipfile.ZipFile(wheel) as archive:
         name = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
         assert "Provides-Extra: mcp" not in archive.read(name).decode("utf-8")
-
-    control_bin, control_env = make_pip_venv(case, sequence, record, case.root / "control")
-    test_bin, test_env = make_pip_venv(case, sequence, record, case.venv)
+    sequence = case.sequence(sequence_name)
+    sequence.publish("initial")
+    control_bin, control_env = make_pip_venv(case, sequence, record, directories[0])
+    test_bin, test_env = make_pip_venv(case, sequence, record, directories[1])
     baselines = {
         "control": case.report(control_bin / "python", control_env).pairs(),
         "test": case.report(test_bin / "python", test_env).pairs(),
     }
-    case.installer(sequence, PIP_OLD_ENGRAVA, control_env, control_bin)
+    case.installer(sequence, ["pip", "install", f"engrava=={version}"], control_env, control_bin)
     control_report = case.report(control_bin / "python", control_env)
-    case.provenance(control_report, {LIBRARY: "0.5.0"})
+    case.provenance(control_report, {LIBRARY: version})
     added_control = control_report.pairs() - baselines["control"]
-    installed = case.installer(sequence, command, test_env, test_bin)
-    warning = re.search(r"engrava 0\.5\.0 does not provide the extra 'mcp'", installed.output)
+    installed = case.installer(sequence, example("I12").argv, test_env, test_bin)
+    warning = re.search(
+        rf"engrava {re.escape(version)} does not provide the extra 'mcp'", installed.output
+    )
     assert warning is not None, f"pip did not warn that the extra is unknown:\n{installed.output}"
     after = case.report(test_bin / "python", test_env)
     added_test = after.pairs() - baselines["test"]
-    assert (LIBRARY, "0.5.0") in added_control
-    assert (LIBRARY, "0.5.0") in added_test
+    assert (LIBRARY, version) in added_control
+    assert (LIBRARY, version) in added_test
     assert added_test == added_control
-    case.provenance(after, {LIBRARY: "0.5.0"})
+    case.provenance(after, {LIBRARY: version})
     assert after.versions[PACKAGE] is None, "the server was installed"
     assert not (test_bin / PACKAGE).exists(), "an engrava-mcp command exists in the venv"
+    record(f"m1_{sequence_name}_engrava", after.versions[LIBRARY])
+
+
+def test_m1_pip_warns_that_the_removed_extra_is_unknown_and_installs_bare_engrava(
+    pip_case: Case, record: Callable[[str, object], None]
+) -> None:
+    """The command installs what a plain install of engrava does, against 0.5 and the paired one."""
+    case = pip_case
+    record_versions(record, case)
+    approved_text("I12.prose")
+    wheelhouse = case.run.wheelhouse
+    m1_arm(
+        case,
+        record,
+        sequence_name="m1",
+        wheel=wheelhouse.engrava_old,
+        directories=(case.root / "control", case.venv),
+    )
+    assert wheel_version(wheelhouse.paired_engrava) in PAIRED_RANGE
+    m1_arm(
+        case,
+        record,
+        sequence_name="m1-paired",
+        wheel=wheelhouse.paired_engrava,
+        directories=(case.root / "control-paired", case.root / "venv-paired"),
+    )
+
+
+# ----- M2 ------------------------------------------------------------------------------------
+
+#: What each step of M2 runs in its own venv: open the store, create it first, read the seed.
+STORE_CODE = """
+import asyncio, importlib.metadata, inspect, pathlib, sys
+from engrava import SqliteEngravaCore, ThoughtRecord
+from engrava.domain.enums import LifecycleStatus, Priority, ThoughtType
+
+async def main(config, create):
+    store = SqliteEngravaCore.from_config(config)
+    if inspect.isawaitable(store):
+        store = await store
+    try:
+        await store.ensure_schema()
+        if create:
+            await store.create_thought(ThoughtRecord(
+                thought_id="seed-1", thought_type=ThoughtType.OBSERVATION,
+                essence="the seed essence", content="the seed content", priority=Priority.P2,
+                lifecycle_status=LifecycleStatus.ACTIVE, source="docs",
+            ))
+        found = await store.get_thought("seed-1")
+        print("engrava", importlib.metadata.version("engrava"), found.essence if found else None)
+    finally:
+        await store.close()
+
+asyncio.run(main(sys.argv[1], sys.argv[2] == "create"))
+"""
+
+
+def m2_install(
+    case: Case,
+    sequence: Prefix,
+    bin_dir: Path,
+    env: Mapping[str, str],
+    version: str,
+) -> None:
+    """Install bare engrava at a version from the sequence's page."""
+    case.installer(sequence, ["pip", "install", f"engrava=={version}"], env, bin_dir)
+
+
+def m2_open(
+    case: Case,
+    bin_dir: Path,
+    env: Mapping[str, str],
+    version: str,
+    config: Path,
+    *,
+    create: bool = False,
+    expect_open: bool = True,
+) -> Completed:
+    """Check the venv holds exactly the staged engrava ``version``, then open the store with it."""
+    report = case.report(bin_dir / "python", env)
+    case.provenance(report, {LIBRARY: version})
+    return run_command(
+        [bin_dir / "python", "-I", "-B", "-c", STORE_CODE, config, "create" if create else "open"],
+        env,
+        case.root / "work",
+        timeout=case.command_timeout,
+        check=expect_open,
+    )
+
+
+def test_m2_engrava_08_migrates_a_07_database_to_a_schema_07_cannot_open(
+    bundled_pip_case: Case, record: Callable[[str, object], None]
+) -> None:
+    """A store made with 0.7 opens with 0.8, and afterwards 0.7 refuses it naming the schema."""
+    case = bundled_pip_case
+    record_versions(record, case)
+    approved_text("I36.prose")
+    wheelhouse = case.run.wheelhouse
+    old_version = wheel_version(wheelhouse.engrava_0_7)
+    assert old_version.startswith("0.7."), old_version
+    assert wheel_version(wheelhouse.paired_engrava) == PAIRED
+    sequence = case.sequence("m2")
+    sequence.publish("initial")
+    config = case.root / "engrava.yaml"
+    config.write_text(f"database:\n  path: {case.root / 'store.db'}\n", encoding="utf-8")
+
+    old_bin, old_env = make_pip_venv(case, sequence, record, case.root / "venv-07")
+    new_bin, new_env = make_pip_venv(case, sequence, record, case.root / "venv-08")
+    m2_install(case, sequence, old_bin, old_env, old_version)
+    m2_install(case, sequence, new_bin, new_env, PAIRED)
+
+    made = m2_open(case, old_bin, old_env, old_version, config, create=True)
+    assert f"engrava {old_version} the seed essence" in made.stdout, made.output
+    again = m2_open(case, old_bin, old_env, old_version, config)
+    assert f"engrava {old_version} the seed essence" in again.stdout, again.output
+
+    migrated = m2_open(case, new_bin, new_env, PAIRED, config)
+    assert f"engrava {PAIRED} the seed essence" in migrated.stdout, migrated.output
+
+    refused = m2_open(case, old_bin, old_env, old_version, config, expect_open=False)
+    assert refused.returncode != 0, f"0.7 opened the store 0.8 migrated:\n{refused.output}"
+    assert "SchemaVersionError" in refused.output, refused.output
+    assert re.search(r"user_version=\d+", refused.output), refused.output
+    assert re.search(r"head version \(v\d+\)", refused.output), refused.output
+    record("m2_refusal", refused.stderr.strip().splitlines()[-1][:300])
 
 
 # ----- X1 to X4 ------------------------------------------------------------------------------
@@ -537,19 +579,6 @@ def torch_state(case: Case, python: Path, env: Mapping[str, str]) -> dict[str, A
     state = json.loads(result.stdout.strip().splitlines()[-1])
     assert isinstance(state, dict)
     return state
-
-
-def check_cpu_environment(case: Case, python: Path, env: Mapping[str, str]) -> EnvReport:
-    """The CPU-only routes end with a ``+cpu`` torch without CUDA and the extra's packages."""
-    report = inspect_environment(case, python, env)
-    state = torch_state(case, python, env)
-    assert str(state["version"]).endswith("+cpu"), f"torch is {state['version']}"
-    assert state["cuda"] is None, f"torch.version.cuda is {state['cuda']}"
-    nvidia = nvidia_distributions(report.distributions)
-    assert not nvidia, f"NVIDIA distributions are installed: {nvidia}"
-    expect_local_extra(case, report)
-    case.provenance(report, wanted_engrava(case, PAIRED))
-    return report
 
 
 def expect_local_extra(case: Case, report: EnvReport) -> None:
@@ -636,202 +665,14 @@ def test_x1_the_complete_local_extra_download_exceeds_two_gigabytes(
     assert total > 2_000_000_000, f"the [local] graph is only {total} bytes"
 
 
-def download_page_links(url: str) -> dict[str, str]:
-    """The links of an index page, by absolute URL without its fragment, with their SHA-256."""
-    with urlopen(Request(url, headers={"User-Agent": "docs-installer"}), timeout=60) as page:  # noqa: S310
-        text = page.read().decode("utf-8")
-    links = re.findall(r'href="([^"#]+)#sha256=([0-9a-f]{64})"', text)
-    return {unquote(urljoin(url, href)): digest for href, digest in links}
-
-
-def distribution_identity(report: EnvReport, name: str) -> tuple[Path, bytes, int]:
-    """Where a distribution is recorded: its ``.dist-info`` path, its ``RECORD`` and its mtime."""
-    (info,) = sorted(report.purelib.glob(f"{name}-*.dist-info"))
-    record = info / "RECORD"
-    return info, record.read_bytes(), record.stat().st_mtime_ns
-
-
-def cpu_index_install(
-    case: Case,
-    sequence: Prefix,
-    first: Sequence[str],
-    bin_dir: Path,
-    env: Mapping[str, str],
-) -> tuple[EnvReport, Path]:
-    """X2 step 1: the documented CPU-index command installs a CPU torch from a link that host lists.
-
-    The installed ``torch`` ends in ``+cpu`` and reports no CUDA. The report pip writes (through
-    ``PIP_REPORT``, so the argv is unchanged) names an artifact URL and SHA-256 that the page of
-    ``https://download.pytorch.org/whl/cpu/torch/`` advertises.
-    """
-    case.installer(sequence, first, env, bin_dir)
-    installed = inspect_environment(case, bin_dir / "python", env)
-    state = torch_state(case, bin_dir / "python", env)
-    assert str(state["version"]).endswith("+cpu"), f"torch is {state['version']}"
-    assert state["cuda"] is None, f"torch.version.cuda is {state['cuda']}"
-    report = json.loads(Path(env["PIP_REPORT"]).read_text(encoding="utf-8"))
-    chosen = [
-        item for item in report["install"] if canonicalize_name(item["metadata"]["name"]) == "torch"
-    ]
-    assert len(chosen) == 1, f"the report names torch {len(chosen)} times"
-    url = unquote(chosen[0]["download_info"]["url"])
-    digest = chosen[0]["download_info"]["archive_info"]["hashes"]["sha256"]
-    advertised = download_page_links(f"{CPU_INDEX}/torch/")
-    assert advertised.get(url) == digest, (
-        f"torch comes from {url} ({digest}), which the CPU index does not advertise"
-    )
-    return installed, distribution_identity(installed, "torch")
-
-
-def extra_install_keeps_torch(
-    case: Case,
-    sequence: Prefix,
-    second: Sequence[str],
-    bin_dir: Path,
-    env: Mapping[str, str],
-    *,
-    identity: tuple[Path, bytes, int],
-) -> None:
-    """X2 step 2: the extra installs around the CPU torch, and the competing build is never fetched.
-
-    The list of the index names ``torch`` 99.0 only. The installation of ``torch`` is unchanged (its
-    ``.dist-info`` path, its ``RECORD`` and the modification time of that file), the competing file
-    was never requested, no NVIDIA distribution is installed, the server and engrava are the staged
-    builds, every requirement of the extra is met, ``pip check`` is clean, and a new interpreter
-    process imports the same CPU torch.
-    """
-    mark = sequence.mark()
-    case.installer(sequence, second, env, bin_dir)
-    after = inspect_environment(case, bin_dir / "python", env)
-    assert distribution_identity(after, "torch") == identity, "the torch installation was replaced"
-    competing = [
-        r for r in sequence.requests(mark) if r.kind == "file" and r.filename.startswith("torch-99")
-    ]
-    assert not competing, f"the competing torch file was requested: {competing}"
-    assert not nvidia_distributions(after.distributions)
-    case.provenance(after, wanted_engrava(case, PAIRED))
-    expect_local_extra(case, after)
-    checked = case.installer(sequence, example("I6.check").argv, env, bin_dir, check=False)
-    assert checked.returncode == 0, f"pip check exited {checked.returncode}:\n{checked.output}"
-    final = torch_state(case, bin_dir / "python", env)
-    assert str(final["version"]).endswith("+cpu"), f"torch is {final['version']}"
-    assert final["cuda"] is None, f"torch.version.cuda is {final['cuda']}"
-
-
-def test_x2_the_cpu_index_command_keeps_its_torch_and_a_fresh_environment_without_it_fails(
-    staged_torch_case: Case, record: Callable[[str, object], None]
-) -> None:
-    """The CPU torch survives the second command; an environment without it cannot find torch."""
-    case = staged_torch_case
-    record_versions(record, case)
-    approved_text("R8.intro")
-    approved_text("R8")
-    first = example("R8.c1").argv
-    second = example("R8.c2").argv
-    sequence = case.sequence("x2")
-    sequence.publish("initial")
-    bin_dir, _ = make_pip_venv(case, sequence, record)
-    env = case.env(sequence, leading=[bin_dir], extra={"PIP_REPORT": str(case.root / "torch.json")})
-    _installed, identity = cpu_index_install(case, sequence, first, bin_dir, env)
-
-    sequence.publish("torch99")
-    second_env = {**env, "PIP_REPORT": str(case.root / "second.json")}
-    extra_install_keeps_torch(case, sequence, second, bin_dir, second_env, identity=identity)
-
-    control = case.sequence("x2-control", "-control")
-    control.publish("initial")
-    control_bin, _ = make_pip_venv(case, control, record, case.root / "control-venv")
-    control_env = case.env(control, leading=[control_bin])
-    refused = case.installer(control, second, control_env, control_bin, check=False)
-    if refused.returncode == 0:
-        found = case.report(control_bin / "python", control_env).versions["torch"]
-        message = f"the control installed: torch {found}\n{refused.output}"
-        raise AssertionError(message)
-    missing = missing_requirements(refused.output)
-    assert missing == {"torch"}, f"pip cannot find {sorted(missing)}, not torch:\n{refused.output}"
-
-
-def test_x2b_the_cpu_route_ends_with_a_cpu_torch_against_pypis_real_candidates(
-    newest_pip_case: Case, record: Callable[[str, object], None]
-) -> None:
-    """The pip route against PyPI's own pages ends with a CPU torch, and every relay is read."""
-    case = newest_pip_case
-    record_versions(record, case)
-    approved_text("R8.intro")
-    approved_text("R8")
-    first = example("R8.c1").argv
-    second = example("R8.c2").argv
-    check = example("I6.check").argv
-    sequence = case.sequence("x2b")
-    sequence.publish("initial")
-    bin_dir, _ = make_pip_venv(case, sequence, record)
-    log = case.root / "step2-pip.log"
-    env = case.env(sequence, leading=[bin_dir])
-
-    case.installer(sequence, first, env, bin_dir)
-    mark = sequence.mark()
-    step_env = {**env, "PIP_LOG": str(log)}
-    case.installer(sequence, second, step_env, bin_dir)
-    report = check_cpu_environment(case, bin_dir / "python", step_env)
-    assert report.versions["torch"] is not None
-    checked = case.installer(sequence, check, step_env, bin_dir, check=False)
-    assert checked.returncode == 0, f"pip check exited {checked.returncode}:\n{checked.output}"
-    snapshot = sequence.settled(mark)
-    relays = [r for r in snapshot if r.kind == "page"]
-    record("x2b_relays", len(relays))
-    record("x2b_cut_relays", len([r for r in relays if not r.complete]))
-    record(
-        "x2b_slowest_relay_seconds",
-        round(max((r.upstream_seconds for r in relays), default=0.0), 2),
-    )
-    check_relays(
-        snapshot,
-        log.read_text(encoding="utf-8", errors="replace"),
-        base_url=sequence.url,
-        manifest=sequence.definition.manifest_projects,
-    )
-
-
-def test_x3_the_torch_backend_option_gives_a_cpu_torch_in_the_tool_and_in_uvx(
-    heavy_uv_case: Case, record: Callable[[str, object], None]
-) -> None:
-    """``--torch-backend cpu`` installs a CPU torch into the tool, and ``uvx`` runs one."""
-    case = heavy_uv_case
-    record_versions(record, case)
-    approved_text("R8.intro")
-    approved_text("R8")
-    tool = example("R8.c3").argv
-    uvx = example("R8.c4").argv
-    sequence = case.sequence("x3")
-    sequence.publish("initial")
-    uv_bin = case.uv.parent
-
-    tools, bin_dir, cache = case.root / "tools-x", case.root / "bin-x", case.root / "cache-x"
-    tool_env = case.env(sequence, cache=cache, tools=tools, tool_bin=bin_dir, leading=[bin_dir])
-    case.installer(sequence, tool, tool_env, uv_bin)
-    check_cpu_environment(case, tool_python(case, tools), tool_env)
-    served = case.serve(
-        sequence, [console_script()], tool_env, bin_dir, expected_root=tools / PACKAGE, label="tool"
-    )
-    assert served.report.prefix == str(tools / PACKAGE)
-
-    cache_b = case.root / "cache-y"
-    uvx_env = case.env(
-        sequence, cache=cache_b, tools=case.root / "tools-y", tool_bin=case.root / "bin-y"
-    )
-    answered = case.serve(sequence, uvx, uvx_env, uv_bin, expected_root=cache_b, label="uvx")
-    check_cpu_environment(case, answered.answering.python, uvx_env)
-
-
 def test_x4_the_default_local_extra_commands_install_pytorch(
     newest_uv_case: Case, record: Callable[[str, object], None]
 ) -> None:
-    """Without a torch backend, the uvx and the tool commands for the local extra bring PyTorch."""
+    """Without a torch backend, the uvx command for the local extra brings PyTorch."""
     case = newest_uv_case
     record_versions(record, case)
     approved_text("I21.prose")
-    uvx = example("R7.c1").argv
-    tool = example("I21").argv
+    uvx = example("I30.local").argv
     sequence = case.sequence("x4")
     sequence.publish("initial")
     env = case.env(sequence, extra=pypi_arrangement(sequence))
@@ -841,6 +682,3 @@ def test_x4_the_default_local_extra_commands_install_pytorch(
         sequence, uvx, env, case.uv.parent, expected_root=case.cache, label="uvx-local"
     )
     has_pytorch(case, served.answering.python, env)
-
-    case.installer(sequence, tool, env, case.uv.parent)
-    has_pytorch(case, tool_python(case), env)

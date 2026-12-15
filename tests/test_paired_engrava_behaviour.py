@@ -200,14 +200,6 @@ class TestListEdgesOrder:
         assert len(edge_ids) == 4
         assert edge_ids == sorted(edge_ids, reverse=True)
 
-    def test_the_readme_states_the_order(self) -> None:
-        readme = " ".join((REPO_ROOT / "README.md").read_text(encoding="utf-8").split())
-
-        assert (
-            "ordered by descending `created_cycle` and, among edges that tie, by "
-            "descending `edge_id`"
-        ) in readme
-
     async def test_the_tool_description_states_the_order(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

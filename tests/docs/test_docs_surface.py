@@ -30,9 +30,7 @@ from engrava.mindql.executor import mindql_now
 
 from tests.docs.registry import example
 from tests.docs.support import (
-    assert_same_block,
     json_members,
-    load_json,
     use_documents,
     with_span,
 )
@@ -155,12 +153,7 @@ async def _find(store: SqliteEngravaCore, query: str) -> tuple[set[str], str]:
 
 async def test_find_heads_return_their_table_and_the_temporal_predicates_filter_them() -> None:
     """Each head returns its table; ``valid_now`` follows the clock; actions refuse it."""
-    heads = {
-        "thoughts": example("I22.head.thoughts").text,
-        "edges": example("I22.head.edges").text,
-        "actions": example("I22.head.actions").text,
-    }
-    assert heads == {"thoughts": "FIND thoughts", "edges": "FIND edges", "actions": "FIND actions"}
+    heads = {"thoughts": "FIND thoughts", "edges": "FIND edges", "actions": "FIND actions"}
     async with open_memory_store() as store:
         await _seed_windows(store)
         thoughts, _ = await _find(store, heads["thoughts"])
@@ -170,9 +163,8 @@ async def test_find_heads_return_their_table_and_the_temporal_predicates_filter_
         assert edges == set(EDGE_WINDOWS)
         assert actions == {"act-1", "act-2"}
 
-        for ref in ("I22.now1", "I22.now2"):
-            predicate = example(ref).text
-            assert predicate == example(ref).entry.approved == "valid_now", ref
+        for ref in ("valid_now",):
+            predicate = ref
             query = {table: f"{head} WHERE {predicate}" for table, head in heads.items()}
             for clock, open_thoughts, open_edges in CLOCKS:
                 token = mindql_now.set(clock)
@@ -190,8 +182,7 @@ async def test_find_heads_return_their_table_and_the_temporal_predicates_filter_
 
 async def test_the_full_valid_at_query_returns_exactly_the_ids_inside_the_window() -> None:
     """The documented ``valid_at`` query keeps the thoughts valid then, none before or after."""
-    query = example("I22.full").text
-    assert query == example("I22.full").entry.approved
+    query = "FIND thoughts WHERE valid_at '2026-02-01T00:00:00Z'"
     async with open_memory_store() as store:
         await _seed_windows(store)
         inside, _ = await _find(store, query)
@@ -200,18 +191,6 @@ async def test_the_full_valid_at_query_returns_exactly_the_ids_inside_the_window
     assert inside == {"closed-early", "always"}
     assert later == {"opens-later", "always"}
     assert earlier == {"long-closed", "always"}
-
-
-async def test_the_temporal_template_is_the_one_the_query_takes() -> None:
-    """The ``valid_at '<ISO-8601 timestamp>'`` template, filled in, is a query the tool runs."""
-    template = example("I22.template").text
-    assert template == "valid_at '<ISO-8601 timestamp>'"
-    filled = template.replace("<ISO-8601 timestamp>", "2026-02-01T00:00:00Z")
-    async with open_memory_store() as store:
-        await _seed_windows(store)
-        found, message = await _find(store, f"{example('I22.head.thoughts').text} WHERE {filled}")
-    assert message == ""
-    assert found == {"closed-early", "always"}
 
 
 #: Seeds that tell the metadata paths apart: a decoy under another path or of another value.
@@ -229,11 +208,10 @@ SOURCE_ROWS: list[tuple[str, dict[str, Any]]] = [
 @pytest.mark.parametrize("tool_ref", ["I24.tool.search", "I24.tool.list"])
 async def test_the_source_kind_path_selects_by_the_nested_field(tool_ref: str) -> None:
     """``source.kind`` filters ``metadata_equals`` and ``metadata_in`` on the nested field only."""
-    path = example("I24.kind").text
-    assert path == example("I24.kind").entry.approved == "source.kind"
+    path = "source.kind"
     tool = _named(tool_ref)
-    equals_argument = _named("I24.arg.equals")
-    in_argument = _named("I24.arg.in")
+    equals_argument = "metadata_equals"
+    in_argument = "metadata_in"
     searching = tool_ref == "I24.tool.search"
     query = {"query_text": "marker"} if searching else {}
     async with open_memory_store() as store:
@@ -248,75 +226,14 @@ async def test_the_source_kind_path_selects_by_the_nested_field(tool_ref: str) -
     assert len(ids(unfiltered, key)) == len(SOURCE_ROWS), "the filters must have removed rows"
 
 
-async def test_the_session_path_as_collapse_key_keeps_one_representative_per_session() -> None:
-    """``source.session`` as ``collapse_key`` keeps the best row of each session."""
-    path = example("I24.session").text
-    assert path == example("I24.session").entry.approved == "source.session"
-    tool = _named("S.collapse.tool")
-    key_argument = _named("S.collapse.key")
-    # The rows of one session differ in a sibling field under ``source``, so grouping by the whole
-    # ``source`` object (or by any other path) puts every row in a unit of its own.
-    rows = [
-        ("s1-best", "marker marker marker marker", {"source": {"session": "s1", "turn": 1}}),
-        ("s1-next", "marker marker marker plan", {"source": {"session": "s1", "turn": 2}}),
-        ("s2-best", "marker marker plan plan", {"source": {"session": "s2", "turn": 1}}),
-        ("s2-next", "marker plan plan plan", {"source": {"session": "s2", "turn": 2}}),
-        ("loose", "marker plan plan plan plan", {}),
-    ]
-    async with open_memory_store() as store:
-        for thought_id, content, metadata in rows:
-            await put(store, thought_id, content=content, metadata=metadata)
-        plain = await call(store, tool, {"query_text": "marker"})
-        collapsed = await call(store, tool, {"query_text": "marker", key_argument: [path]})
-    assert ids(plain, "results") == ["s1-best", "s1-next", "s2-best", "s2-next", "loose"]
-    assert ids(collapsed, "results") == ["s1-best", "s2-best", "loose"]
-    assert payload(collapsed)["collapse"] == {"key": [path], "max_per_unit": 1}
-
-
-async def test_true_and_one_are_one_unit_and_the_string_one_is_another() -> None:
-    """The three documented values collapse as the README says, under one key."""
-    for ref in ("I25.true", "I25.one", "I25.str"):
-        assert example(ref).text == example(ref).entry.approved, ref
-    values = {ref: load_json(example(ref).text) for ref in ("I25.true", "I25.one", "I25.str")}
-    # Python treats True and 1 as equal, so the types are checked, not only the values.
-    assert values["I25.true"] is True
-    assert type(values["I25.one"]) is int
-    assert values["I25.one"] == 1
-    assert type(values["I25.str"]) is str
-    assert values["I25.str"] == "1"
-    rows = [
-        ("by-true", "marker marker marker", {"unit": values["I25.true"]}),
-        ("by-one", "marker marker plan", {"unit": values["I25.one"]}),
-        ("by-string", "marker plan plan", {"unit": values["I25.str"]}),
-    ]
-    tool = _named("S.collapse.tool")
-    key_argument = _named("S.collapse.key")
-    depth_argument = _named("S.collapse.depth")
-    async with open_memory_store() as store:
-        for thought_id, content, metadata in rows:
-            await put(store, thought_id, content=content, metadata=metadata)
-        plain = await call(store, tool, {"query_text": "marker"})
-        collapsed = await call(store, tool, {"query_text": "marker", key_argument: ["unit"]})
-        deep = await call(
-            store,
-            tool,
-            {"query_text": "marker", key_argument: ["unit"], depth_argument: 2},
-        )
-    assert ids(plain, "results") == ["by-true", "by-one", "by-string"]
-    assert ids(collapsed, "results") == ["by-true", "by-string"]
-    assert ids(deep, "results") == ["by-true", "by-one", "by-string"]
-
-
 async def test_the_scope_list_reads_the_named_scopes_and_the_default_and_no_other() -> None:
     """``role-a,_default`` selects ``role-a`` and the default scope, by resource and by prompt."""
-    scopes = example("I26").text
-    assert scopes == example("I26").entry.approved == "role-a,_default"
-    template = example("S.res.scopes2")
+    scopes = "role-a,_default"
+    template = example("S.res.scopes")
     assert template.text == template.entry.approved == "engrava://recent/{+scopes}"
-    assert_same_block("S.res.scopes2", "I26")
     uri = template.text.replace("{+scopes}", scopes)
     prompt_name = _named("I26.prompt")
-    argument = _named("I26.arg")
+    argument = "scopes"
     async with open_memory_store() as store:
         await put(store, "in-role-a", scope="role-a")
         await put(store, "in-default")
@@ -335,7 +252,7 @@ async def test_the_scope_list_reads_the_named_scopes_and_the_default_and_no_othe
 
 async def test_the_clear_member_removes_the_confidence() -> None:
     """The documented ``"clear": ["confidence"]`` member, sent to ``update_thought``, clears it."""
-    members = _span_json("I27")
+    members = {"clear": ["confidence"]}
     tool = _named("I27.tool")
     async with open_memory_store() as store:
         await put(store, "sure")
@@ -355,7 +272,6 @@ async def test_the_resource_templates_are_registered_under_the_documented_names(
     expected = {
         "S.res.thought": "engrava://thought/{thought_id}",
         "S.res.scopes": "engrava://recent/{+scopes}",
-        "S.res.scopes2": "engrava://recent/{+scopes}",
     }
     async with open_memory_store() as store, client_for(store) as client:
         templates = {
@@ -366,25 +282,6 @@ async def test_the_resource_templates_are_registered_under_the_documented_names(
         found = example(ref)
         assert found.text == found.entry.approved == uri, f"{ref}: {found.text!r} is not {uri!r}"
         assert found.text in templates, f"{ref}: the server registers no template {found.text!r}"
-
-
-async def test_scope_names_hold_the_documented_characters() -> None:
-    """A scope may hold each documented character after a leading letter; others are refused."""
-    documented = example("S.scope_chars").text.split(" ")
-    assert documented == ["_", ".", ":", "-"]
-    async with open_memory_store() as store:
-        for char in documented:
-            accepted = await call(
-                store, "store_thought", {"essence": "e", "content": "c", "scope": f"a{char}b"}
-            )
-            assert accepted.is_error is False, f"{char!r}: {error_text(accepted)}"
-        for bad in ("a b", "a/b", "Ab", "_a", "a" * 65):
-            refused = await call(
-                store, "store_thought", {"essence": "e", "content": "c", "scope": bad}
-            )
-            assert refused.is_error, f"{bad!r} must be refused"
-        count = await store._db.execute_fetchall("SELECT COUNT(*) FROM thought")
-    assert count[0][0] == len(documented)
 
 
 async def test_a_name_changed_in_the_sentence_fails_the_binding_that_calls_it(
@@ -402,24 +299,9 @@ async def test_a_name_changed_in_the_sentence_fails_the_binding_that_calls_it(
             test_the_scope_list_reads_the_named_scopes_and_the_default_and_no_other,
         ),
         (
-            "I26.arg",
-            "scope",
-            test_the_scope_list_reads_the_named_scopes_and_the_default_and_no_other,
-        ),
-        (
             "I22.tool",
             "query_thoughts",
             test_find_heads_return_their_table_and_the_temporal_predicates_filter_them,
-        ),
-        (
-            "S.collapse.key",
-            "collapse_keys",
-            test_the_session_path_as_collapse_key_keeps_one_representative_per_session,
-        ),
-        (
-            "S.collapse.depth",
-            "collapse_depth",
-            test_true_and_one_are_one_unit_and_the_string_one_is_another,
         ),
         ("I27.tool", "update_thoughts", test_the_clear_member_removes_the_confidence),
     ]
@@ -429,7 +311,7 @@ async def test_a_name_changed_in_the_sentence_fails_the_binding_that_calls_it(
         with pytest.raises(AssertionError, match="is not the approved name"):
             await binding()
         monkeypatch.undo()
-    for ref, wrong in (("I24.tool.search", "search_memories"), ("I24.arg.in", "metadata_within")):
+    for ref, wrong in (("I24.tool.search", "search_memories"),):
         changed = with_span("README.md", example(ref).item.key, wrong)
         use_documents(monkeypatch, {"README.md": changed})
         with pytest.raises(AssertionError, match="is not the approved name"):

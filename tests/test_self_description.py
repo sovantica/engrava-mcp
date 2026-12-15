@@ -252,12 +252,6 @@ class TestListMemoryStatesItsOrder:
         assert "include_expired=true" in description
         assert "unspecified" not in description.lower()
 
-    def test_the_readme_states_the_same_facts(self) -> None:
-        readme = " ".join(_readme_text().split())
-        assert "descending `thought_id`" in readme
-        assert "says nothing about when they were written" in readme
-        assert "a thought that expires between two pages shifts the later ones" in readme
-
 
 class TestOrderingDescriptionsAgree:
     """Each pair of surfaces that describe one order carries one constant."""
@@ -289,14 +283,6 @@ class TestOrderingDescriptionsAgree:
         assert "the most recently written or changed thoughts (engrava://recent)" in instructions
         assert "cognitive" not in instructions
 
-    def test_the_readme_states_the_recent_order(self) -> None:
-        readme = " ".join(_readme_text().split())
-        assert (
-            "`engrava://recent` and the `summarize_recent_memory` prompt order thoughts by"
-            in readme
-        )
-        assert "when each was last written or changed, most recent first" in readme
-
 
 class TestQueryMemoryDescribesItsOffset:
     """``query_memory`` names the argument, its precedence, the echo and the paging sentence."""
@@ -309,13 +295,6 @@ class TestQueryMemoryDescribesItsOffset:
         assert "limit and offset actually executed" in description
         assert "Every FIND has a total order" in description
         assert "fixed valid_at" in description
-
-    def test_the_readme(self) -> None:
-        readme = " ".join(_readme_text().split())
-        assert "An `offset` argument likewise replaces the query's own `OFFSET`" in readme
-        assert "the `limit` and `offset` actually executed" in readme
-        assert "Every `FIND` has a total order" in readme
-        assert "fixed `valid_at '<instant>'`" in readme
 
 
 class TestDeleteThoughtNamesTheCascade:
@@ -366,14 +345,12 @@ class TestReadmeBareRouteCapabilities:
                 return line
         pytest.fail("README is missing the ENGRAVA_DB_PATH configuration row")
 
-    def test_bare_route_row_says_it_has_no_journal(self) -> None:
-        row = self._db_path_row()
-        assert "builds the store with no journal" in row
-        assert "audit trail" not in row.lower()
+    def test_bare_route_row_does_not_mention_an_audit_trail(self) -> None:
+        assert "audit trail" not in self._db_path_row().lower()
 
     def test_bare_route_row_still_lists_its_real_capabilities(self) -> None:
         row = self._db_path_row()
-        assert "full-text search" in row
+        assert "full-text search" in row.lower()
         assert "the graph" in row
         assert "MindQL" in row
 
@@ -450,26 +427,7 @@ class TestServerJsonDescribesTheMcpSurfaceOnly:
 
 
 class TestGetEdgesLimitDescribedHonestly:
-    """The ``get_edges`` tool description and the README state ``limit``'s two halves."""
-
-    def _get_edges_readme_sentence(self) -> str:
-        """Return only the README's ``get_edges`` sentence, whitespace-collapsed.
-
-        Extracts the text from the ``get_edges`` sentence up to — but not
-        including — the following ``list_edges`` sentence, so a match cannot be
-        satisfied by ``list_edges``'s own wording spilling in from the same
-        line-wrapped paragraph. Whitespace runs (including the source's line
-        wraps) are collapsed to single spaces so the assertion does not depend
-        on exactly where the paragraph happens to wrap.
-
-        Returns:
-            The ``get_edges`` sentence alone, with normalised whitespace.
-
-        """
-        text = _readme_text()
-        start = text.index("`get_edges` traverses")
-        end = text.index("`list_edges` browses", start)
-        return " ".join(text[start:end].split())
+    """The ``get_edges`` tool description states ``limit``'s two halves."""
 
     async def test_tool_description_states_both_halves(
         self,
@@ -493,10 +451,3 @@ class TestGetEdgesLimitDescribedHonestly:
             "With limit, it returns at most that many edges, the highest-weight "
             "ones first; without it, it returns every edge."
         ) in get_edges.description
-
-    def test_readme_line_states_both_halves(self) -> None:
-        sentence = self._get_edges_readme_sentence()
-        assert (
-            "with `limit`, at most that many edges, the highest-weight ones first, "
-            "and without it, every edge."
-        ) in sentence

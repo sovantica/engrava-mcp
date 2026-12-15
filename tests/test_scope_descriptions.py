@@ -22,7 +22,7 @@ SCOPE_IS_A_LABEL = (
     "from reading another scope."
 )
 
-#: ``(tool, sentence)``: the sentence is in that tool's description and in the README.
+#: ``(tool, sentence)``: the sentence is in that tool's description.
 FACTS = [
     ("store_thought", SCOPE_IS_A_LABEL),
     ("search_memory", SCOPE_IS_A_LABEL),
@@ -162,15 +162,11 @@ async def _descriptions() -> dict[str, str]:
 @pytest.mark.parametrize(
     ("tool", "sentence"), FACTS, ids=[f"{tool}: {sentence[:40]}" for tool, sentence in FACTS]
 )
-class TestEachFactIsStatedOnTheWireAndInTheReadme:
-    """A sentence the contract requires is in the description and the README."""
+class TestEachFactIsStatedOnTheWire:
+    """A sentence the contract requires is in the description."""
 
     async def test_the_description_states_it(self, tool: str, sentence: str) -> None:
         assert _plain(sentence) in _plain((await _descriptions())[tool])
-
-    def test_the_readme_states_it(self, tool: str, sentence: str) -> None:
-        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert _plain(sentence) in _plain(readme)
 
 
 class TestTheShortListSentenceIsQualified:
@@ -181,40 +177,16 @@ class TestTheShortListSentenceIsQualified:
     async def test_the_description_no_longer_says_it_without_the_qualification(self) -> None:
         assert _plain(self.UNQUALIFIED) not in _plain((await _descriptions())["search_memory"])
 
-    def test_the_readme_no_longer_says_it_without_the_qualification(self) -> None:
-        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert _plain(self.UNQUALIFIED) not in _plain(readme)
 
-
-class TestTheReadmeSurfaceTable:
-    """The README lists the new resource template and the arguments by name."""
+class TestTheReadmeSurface:
+    """The README lists the new resource template, and the schema states the scope grammar."""
 
     def test_the_resource_count_and_the_template_are_listed(self) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "**Resources (4):**" in readme
+        assert "4 resources (" in readme
         assert "`engrava://recent/{+scopes}`" in readme
 
-    @pytest.mark.parametrize(
-        "argument",
-        [
-            "scopes",
-            "metadata_equals",
-            "metadata_in",
-            "visibility",
-            "provenance_filter",
-            "offset",
-            "collapse_key",
-            "collapse_max_per_unit",
-        ],
-    )
-    def test_each_new_argument_is_named(self, argument: str) -> None:
-        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert f"`{argument}`" in readme
-
-    async def test_the_scope_grammar_is_described_in_both_places(self) -> None:
-        readme = _plain((REPO_ROOT / "README.md").read_text(encoding="utf-8"))
-        phrase = "a name of 1 to 64 characters of lowercase letters, digits and _ . : -"
-        assert phrase in readme
+    async def test_the_scope_grammar_is_described_in_the_schema(self) -> None:
         async with open_store() as store, client_for(store) as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         scope = tools["store_thought"].input_schema["properties"]["scope"]

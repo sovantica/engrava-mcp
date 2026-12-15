@@ -153,12 +153,6 @@ def require_library_import(text: str) -> str:
     return text
 
 
-def import_statement(found: Example) -> str:
-    """Return the documented import after checking it is the approved ``import engrava``."""
-    assert found.text == found.entry.approved, f"{found.entry.ref}: {found.text!r} is not approved"
-    return require_library_import(found.text)
-
-
 def use_documents(
     monkeypatch: pytest.MonkeyPatch,
     texts: Mapping[str, str],
@@ -199,47 +193,6 @@ def with_fence_body(name: str, fence_key: str, body: str) -> str:
         end += 1
     lines[start:end] = body.rstrip("\n").split("\n")
     return "\n".join(lines)
-
-
-def with_words(name: str, item_key: str, old: str, new: str) -> str:
-    """The text of a document with some words of one paragraph or heading replaced.
-
-    The item is located by its key, and the words are matched whatever the paragraph's line
-    breaks, so the change does not depend on how the paragraph is wrapped.
-
-    Raises:
-        ValueError: When the words are not in the item.
-
-    """
-    item = repo_discoveries()[name].by_key()[item_key]
-    lines = current_texts()[name].split("\n")
-    start = item.line - 1
-    end = start
-    while end < len(lines) and lines[end].strip():
-        end += 1
-    pattern = re.compile(r"\s+".join(re.escape(word) for word in old.split()))
-    segment, count = pattern.subn(lambda _match: new, "\n".join(lines[start:end]), count=1)
-    if count != 1:
-        message = f"{old!r} is not in {item_key}"
-        raise ValueError(message)
-    lines[start:end] = segment.split("\n")
-    return "\n".join(lines)
-
-
-def assert_introduces(intro_ref: str, fence_ref: str) -> None:
-    """Require the approved introduction of a block to be what the document says, right before it.
-
-    The introduction is a paragraph or a heading that says which client, file or launch the block
-    belongs to; its complete text is approved, so a sentence that reverses the relation fails, and
-    it must be the block right before the fence, in the same section.
-    """
-    intro = example(intro_ref)
-    assert intro.text == intro.entry.approved, (
-        f"{intro_ref}: {intro.text!r} is not the approved text {intro.entry.approved!r}"
-    )
-    assert is_just_before(intro.item.key, example(fence_ref).item.key), (
-        f"{intro_ref} must be the block right before {fence_ref}"
-    )
 
 
 def is_just_before(label_key: str, fence_key: str) -> bool:
@@ -298,39 +251,38 @@ def with_row_after(name: str, cell_key: str, contents: Sequence[str]) -> str:
 def compatibility_rows() -> list[tuple[Example, Example]]:
     """The body rows of the README's compatibility table as the document is now.
 
-    The rows are found by walking the census items of the section headed ``Compatibility``, not
-    from a list of references, so a row added to the table is one of them. Each row gives the code
-    span of its first cell (the version) and of its second (the engrava range), resolved through
-    their registry entries.
+    The table is found by its header row (``engrava-mcp`` and ``Works with engrava``), not by the
+    section it stands in or from a list of references, so a row added to the table is one of
+    them. Each row gives the code span of its first cell (the version) and of its second (the
+    engrava range), resolved through their registry entries.
 
     Raises:
-        AssertionError: When the section or its one table is missing, a cell holds no code span,
-            or a row's span has no registry entry.
+        AssertionError: When there is not exactly one such table, a cell holds no code span, or a
+            row's span has no registry entry.
 
     """
     discovery = repo_discoveries()["README.md"]
-    headings = [
-        item
-        for item in discovery.of_kind("prose")
-        if item.key.endswith("|heading") and item.text == "Compatibility"
-    ]
-    assert len(headings) == 1, f"README has {len(headings)} sections headed 'Compatibility'"
-    section = re.escape(headings[0].key.split("|")[2])
     cell = re.compile(
-        rf"^prose\|README\.md\|{section}\|(?P<where>body/b\d+/r(?P<row>\d+)c(?P<col>\d+))$"
+        r"^prose\|README\.md\|(?P<section>[^|]+)\|(?P<where>body/b\d+)/r(?P<row>\d+)c(?P<col>\d+)$"
     )
-    tables: dict[str, dict[int, dict[int, str]]] = {}
+    tables: dict[tuple[str, str], dict[int, dict[int, str]]] = {}
+    texts: dict[str, str] = {}
     for item in discovery.of_kind("prose"):
         found = cell.match(item.key)
         if found is not None:
-            block = found["where"].split("/r", 1)[0]
-            tables.setdefault(block, {}).setdefault(int(found["row"]), {})[int(found["col"])] = (
-                item.key
-            )
-    assert len(tables) == 1, f"the Compatibility section holds {len(tables)} tables, not one"
+            table = tables.setdefault((found["section"], found["where"]), {})
+            table.setdefault(int(found["row"]), {})[int(found["col"])] = item.key
+            texts[item.key] = item.text
+    header = ("engrava-mcp", "Works with engrava")
+    matching = [
+        rows
+        for rows in tables.values()
+        if tuple(texts[rows[1][column]] for column in (1, 2) if column in rows.get(1, {})) == header
+    ]
+    assert len(matching) == 1, f"the README holds {len(matching)} tables headed {header}, not one"
     by_key = {entry.key: entry for entry in repo_registry().entries}
     rows = []
-    for number, cells in sorted(next(iter(tables.values())).items()):
+    for number, cells in sorted(matching[0].items()):
         if number == 1:
             continue
         pair = []
@@ -367,64 +319,10 @@ def assert_same_row(*refs: str) -> None:
     assert len(rows) == 1, f"{refs} do not stand in one table row: {rows}"
 
 
-def migration_example(ref: str) -> Example:
-    """Read an example of the migration table, after the ordered header pair has been validated.
-
-    The table's first row must be the approved ``Before`` then ``After``, in its first two columns
-    of one table, and the example must stand in that table, below the header, in one of the two
-    columns. Every read of an example of the table goes through here, so a table whose headers are
-    swapped, repeated or moved fails every case that uses an example, not only the one that checks
-    the headers.
-
-    Raises:
-        AssertionError: When the headers are not that pair or the example is not in that table.
-
-    """
-    for header_ref, column, text in (("I11.h1", 1, "Before"), ("I11.h2", 2, "After")):
-        header = example(header_ref)
-        assert header.text == header.entry.approved == text, (
-            f"the {header_ref} header is {header.text!r}, not {text!r}"
-        )
-        assert_column(column, header_ref)
-    assert_same_row("I11.h1", "I11.h2")
-    found = example(ref)
-    name, section, block, row, column = table_cell(ref)
-    assert (name, section, block) == table_cell("I11.h1")[:3], (
-        f"{ref} is not in the migration table"
-    )
-    assert row > table_cell("I11.h1")[3], f"{ref} does not stand below the headers"
-    assert column in {1, 2}, f"{ref} stands in column {column}, not Before or After"
-    return found
-
-
-def in_migration_table(ref: str) -> bool:
-    """Whether an item is an example of the migration table: in its body, below the headers."""
-    try:
-        header = table_cell("I11.h1", incidental=True)
-        name, section, block, row, _column = table_cell(ref, incidental=True)
-    except AssertionError:
-        return False
-    return (name, section, block) == header[:3] and row > header[3]
-
-
-def documented_example(ref: str) -> Example:
-    """Read an example, through the header-validated accessor if it is in the migration table."""
-    return migration_example(ref) if in_migration_table(ref) else example(ref)
-
-
 def assert_same_cell(*refs: str) -> None:
     """Require every item to stand in one cell of one table."""
     cells = {table_cell(ref)[:5] for ref in refs}
     assert len(cells) == 1, f"{refs} do not stand in one table cell: {cells}"
-
-
-def assert_same_block(*refs: str) -> None:
-    """Require every item to stand in one block (one paragraph or list item) of one section."""
-    blocks = set()
-    for ref in refs:
-        _kind, name, section, where = example(ref).item.key.split("|")
-        blocks.add((name, section, "/".join(where.split("/")[:2])))
-    assert len(blocks) == 1, f"{refs} do not stand in one block: {blocks}"
 
 
 def assert_column(column: int, *refs: str) -> None:

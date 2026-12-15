@@ -220,12 +220,12 @@ def _builds_a_fixture(ref):
 
 
 def test_reads_in_the_body_and_through_a_helper():
-    example("I1")
+    example("R10.c1")
     _through_a_helper("I2")
 
 
 def test_reads_only_to_build_a_fixture():
-    _builds_a_fixture("I3")
+    _builds_a_fixture("I17.span")
 
 
 def test_reads_nothing():
@@ -270,9 +270,9 @@ def test_the_recorder_reports_what_a_case_reads_through_helpers_and_apart_what_i
     report = _run_reader(tmp_path)
     credited = load_checker().read_report(report).refs
     keys = {entry.ref: entry.key for entry in repo_registry().entries if entry.ref}
-    token = {ref: f"{ref}={keys[ref]}" for ref in ("I1", "I2", "I3")}
+    token = {ref: f"{ref}={keys[ref]}" for ref in ("R10.c1", "I2", "I17.span")}
     assert credited["test_reader::test_reads_in_the_body_and_through_a_helper"] == [
-        frozenset({token["I1"], token["I2"]})
+        frozenset({token["R10.c1"], token["I2"]})
     ]
     assert credited["test_reader::test_reads_only_to_build_a_fixture"] == [frozenset()]
     assert credited["test_reader::test_reads_nothing"] == [frozenset()]
@@ -280,16 +280,18 @@ def test_the_recorder_reports_what_a_case_reads_through_helpers_and_apart_what_i
         case.get("name"): {p.get("name"): p.get("value") for p in case.iter("property")}
         for case in ET.fromstring(report.read_text(encoding="utf-8")).iter("testcase")  # noqa: S314
     }
-    assert properties["test_reads_only_to_build_a_fixture"] == {"docs_incidental": token["I3"]}
+    assert properties["test_reads_only_to_build_a_fixture"] == {
+        "docs_incidental": token["I17.span"]
+    }
 
 
 def test_two_entries_with_one_reference_are_refused(tmp_path: Path) -> None:
     """A reference that names two entries would credit one occurrence with testing the other."""
     registry = repo_registry()
-    original = next(entry for entry in registry.entries if entry.ref == "I1")
+    original = next(entry for entry in registry.entries if entry.ref == "R10.c1")
     copy = replace(original, key="span|README.md|1|body/b5/k5")
     doubled = replace(registry, entries=[copy, *registry.entries])
-    assert doubled.duplicate_refs() == {"I1": [copy.key, original.key]}
+    assert doubled.duplicate_refs() == {"R10.c1": [copy.key, original.key]}
     with pytest.raises(AssertionError, match="names more than one entry"):
         doubled.by_ref()
     assert not [f for f in check_census({}, registry) if f.code == "duplicate ref"]

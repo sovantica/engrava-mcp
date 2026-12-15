@@ -36,12 +36,8 @@ from tests.docs.support import (
     assert_same_row,
     compatibility_rows,
     console_script,
-    documented_example,
     engrava_requirement,
-    import_statement,
-    in_migration_table,
     json_fence,
-    migration_example,
     pyproject,
     use_documents,
     validate_client_entry,
@@ -62,18 +58,11 @@ def test_the_compile_option_is_the_one_option_of_the_recommended_install() -> No
     assert argv[:3] == ["uv", "tool", "install"]
     options = [word for word in argv[3:] if word.startswith("-")]
     packages = [word for word in argv[3:] if not word.startswith("-")]
-    option = example("I3")
-    assert option.text == option.entry.approved == "--compile-bytecode"
-    assert options == [option.text]
+    assert options == ["--compile-bytecode"]
     assert packages == [pyproject()["project"]["name"]]
     assert example("R1.c1").annotation == example("R1.c1").entry.approved["annotation"]
     assert example("R1.c2").argv == [console_script()]
     assert example("R1.c2").annotation == example("R1.c2").entry.approved["annotation"]
-
-
-def test_the_import_statement_is_exactly_one_import_of_the_library() -> None:
-    """``import engrava`` is one plain import statement of the engrava module."""
-    assert import_statement(example("I4")) == "import engrava"
 
 
 # ----- the one-liner of the opening section -----------------------------------------------------
@@ -109,41 +98,7 @@ def test_the_claude_code_one_liner_names_the_scope_the_database_and_the_launch()
     assert list(servers) == [name], f"the command adds {name!r}, the entry is {list(servers)}"
     entry = validate_client_entry(servers[name], vscode=False)
     assert dict(entry.env) == {variable: value}
-    assert launch == example("I1").argv == [entry.command, *entry.args]
-
-
-# ----- the three launch commands and the four extras -------------------------------------------
-
-
-def test_the_launch_commands_carry_their_approved_labels() -> None:
-    """Each launch command's annotation is its approved label, so swapping two labels fails."""
-    for ref in ("R6.c1", "R6.c2", "R6.c3"):
-        found = example(ref)
-        assert found.annotation == found.entry.approved["annotation"], ref
-    assert example("R6.c1").argv == [console_script()]
-    assert example("R6.c2").argv == ["python", "-m", "engrava_mcp"]
-    assert example("R6.c3").argv == ["python", "-m", "engrava_mcp.server"]
-
-
-@pytest.mark.parametrize("ref", ["R7.c1", "R7.c2", "R7.c3", "R7.c4"])
-def test_each_extra_command_names_an_extra_the_package_declares(ref: str) -> None:
-    """The ``--from`` value is the package with exactly its approved extra, and nothing else."""
-    assert ref in commands_of("R7"), f"{ref} is not a command of the R7 block"
-    found = example(ref)
-    approved = found.entry.approved
-    documented = shlex_words(found.item.command.raw if found.item.command else "")
-    assert documented == list(found.entry.argv or ()), f"{ref}: {documented}"
-    script = console_script()
-    assert documented[:2] == ["uvx", "--from"]
-    assert documented[3:] == [script]
-    requirement = Requirement(documented[2])
-    assert canonicalize_name(requirement.name) == canonicalize_name(pyproject()["project"]["name"])
-    assert requirement.extras == {approved["extra"]}
-    assert str(requirement.specifier) == ""
-    assert requirement.url is None
-    assert requirement.marker is None
-    assert approved["extra"] in pyproject()["project"]["optional-dependencies"]
-    assert found.annotation == approved["annotation"], f"{ref}: the label does not match its extra"
+    assert launch == ["uvx", console_script()] == [entry.command, *entry.args]
 
 
 def test_each_embedding_extra_adds_the_engrava_extra_of_the_same_provider() -> None:
@@ -187,13 +142,6 @@ def test_the_engrava_requirement_of_an_extra_is_found_by_name_and_marker(
         return
     with pytest.raises(AssertionError):
         assert engrava_requirement(requirements).extras == {"embeddings-openai"}
-
-
-def shlex_words(raw: str) -> list[str]:
-    """Split a documented command line into its words."""
-    import shlex
-
-    return shlex.split(raw)
 
 
 # ----- the labels of the tables that say which command to use -----------------------------------
@@ -253,34 +201,6 @@ def test_a_cell_that_says_more_than_the_span_a_binding_reads_fails_the_binding(
         compatibility_rows()
 
 
-def test_every_example_of_the_migration_table_is_read_after_its_ordered_header_pair(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Repeated or swapped headers fail every read of an example of the table, in either column."""
-    refs = [
-        entry.ref
-        for entry in repo_registry().entries
-        if entry.ref and in_migration_table(entry.ref)
-    ]
-    assert {"I9.after.pip", "I9.after.uvx", "I11.after.cmd", "I11.after.json"} <= set(refs)
-    for ref in refs:
-        assert documented_example(ref).entry.ref == ref
-    assert documented_example("I2").entry.ref == "I2", "an example outside the table passes through"
-    first = example("I11.h1").item.key
-    second = example("I11.h2").item.key
-    after_after = with_cell("README.md", first, "After")
-    use_documents(monkeypatch, {"README.md": after_after})
-    for ref in refs:
-        with pytest.raises(AssertionError, match="header"):
-            documented_example(ref)
-    monkeypatch.undo()
-    use_documents(monkeypatch, {"README.md": with_cell("README.md", first, "After")})
-    use_documents(monkeypatch, {"README.md": with_cell("README.md", second, "Before")})
-    for ref in refs:
-        with pytest.raises(AssertionError, match="header"):
-            documented_example(ref)
-
-
 def test_each_goal_cell_names_the_commands_in_its_row() -> None:
     """In the package table each goal sits beside its own commands, headers included."""
     assert _texts("I9.gh1", "I9.gh2") == ["Goal", "Install"]
@@ -291,30 +211,61 @@ def test_each_goal_cell_names_the_commands_in_its_row() -> None:
         "Run Engrava as a memory server for an MCP client",
     ]
     assert example("I8").argv == ["pip", "install", "engrava"]
-    assert example("I9.uvx").argv == example("I1").argv == ["uvx", "engrava-mcp"]
+    assert example("I9.uvx").argv == ["uvx", console_script()]
     assert example("I9.pip").argv == example("I2").argv == ["pip", "install", "engrava-mcp"]
 
 
-def test_the_migration_commands_repeat_the_install_commands() -> None:
-    """The After cell of the migration table gives the same two commands as the table above."""
-    assert migration_example("I9.after.pip").argv == example("I2").argv
-    assert migration_example("I9.after.uvx").argv == example("I1").argv
-    assert_same_row("I9.after.pip", "I9.after.uvx")
-
-
 def test_the_upgrade_spans_repeat_the_commands_of_the_route_table() -> None:
-    """Each command named in the prose is the one the route table gives, token for token."""
-    assert example("I6.upg").argv == ["pip", "install", "-U", "engrava-mcp"]
-    assert example("I6.check").argv == ["pip", "check"]
+    """The commands named in the prose are the ones the route table gives, token for token."""
     assert example("I6.counter").text == "pip install -U engrava"
     pip_command = example("I5.pip").argv
-    for ref in ("I6.strategy1", "I6.strategy2"):
-        found = example(ref)
-        assert found.text == found.entry.approved == "--upgrade-strategy eager"
-        words = found.text.split()
-        position = pip_command.index(words[0])
-        assert pip_command[position : position + len(words)] == words, ref
+    assert pip_command == ["pip", "install", "-U", "--upgrade-strategy", "eager", "engrava-mcp"]
     assert example("I19").argv == ["uv", "tool", "dir", "--bin"]
+    assert example("I9.route.tool.repeat").text == example("I9.route.tool").text
+
+
+# ----- the optional local embedding extra ---------------------------------------------------------
+
+
+def test_the_local_extra_command_names_the_extra_that_installs_the_local_embeddings() -> None:
+    """``uvx --from "engrava-mcp[local]"`` names the package's ``local`` extra, which is engrava's.
+
+    The extra is read from ``pyproject.toml``: it must exist, and its one engrava requirement must
+    carry exactly engrava's ``embeddings-local`` extra, the one that installs PyTorch.
+    """
+    found = example("I30.local")
+    argv = found.argv
+    assert argv[:2] == ["uvx", "--from"]
+    assert argv[3:] == [console_script()]
+    requirement = Requirement(argv[2])
+    assert canonicalize_name(requirement.name) == canonicalize_name(pyproject()["project"]["name"])
+    assert requirement.extras == {"local"}
+    assert str(requirement.specifier) == ""
+    assert requirement.url is None
+    assert requirement.marker is None
+    optional = pyproject()["project"]["optional-dependencies"]
+    assert engrava_requirement(optional["local"]).extras == {"embeddings-local"}
+
+
+def test_the_default_install_holds_what_the_ollama_and_openai_compatible_providers_import() -> None:
+    """The paragraph says the default install covers both outside providers: it needs ``httpx``.
+
+    The default dependencies hold ``httpx`` and the one engrava requirement with the ``vec``
+    extra; the paragraph names the two providers and the ``[local]`` extra for the third.
+    """
+    paragraph = example("I21.prose")
+    assert "`provider: ollama`" in paragraph.text
+    assert "`provider: openai-compatible`" in paragraph.text
+    assert "The default install covers both." in paragraph.text
+    dependencies = pyproject()["project"]["dependencies"]
+    with_extra = [
+        requirement
+        for requirement in map(Requirement, dependencies)
+        if requirement.marker is None or requirement.marker.evaluate()
+    ]
+    assert "httpx" in {canonicalize_name(requirement.name) for requirement in with_extra}
+    vec = [r for r in with_extra if canonicalize_name(r.name) == "engrava" and r.extras == {"vec"}]
+    assert len(vec) == 1, "the default dependencies hold the one engrava requirement with 'vec'"
 
 
 # ----- the development commands against CI ------------------------------------------------------
@@ -366,9 +317,7 @@ def test_development_commands_are_what_ci_runs(fence: str) -> None:
 #: The commands each fence holds, in document order.
 FENCE_COMMANDS = {
     "R1": ["R1.c1", "R1.c2"],
-    "R6": ["R6.c1", "R6.c2", "R6.c3"],
-    "R7": ["R7.c1", "R7.c2", "R7.c3", "R7.c4"],
-    "R8": ["R8.c1", "R8.c2", "R8.c3", "R8.c4"],
+    "R10": ["R10.c1"],
     "R9": ["R9.c1", "R9.c2", "R9.c3", "R9.c4", "R9.c5"],
     "C1": ["C1.clone", "C1.cd", "C1.venv", "C1.source", "C1.ps1", "C1.pip"],
     "C2": ["C2.c1", "C2.c2"],

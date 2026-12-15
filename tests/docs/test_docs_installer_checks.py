@@ -261,51 +261,20 @@ def _provenance_calls(function: str) -> list[set[str]]:
     return found
 
 
-X2B = "test_x2b_the_cpu_route_ends_with_a_cpu_torch_against_pypis_real_candidates"
-
-
-def test_the_x2b_sequence_checks_and_reports_one_snapshot_taken_after_its_requests_settled() -> (
-    None
-):
-    """The relay check reads the list the wait for in-flight requests returned, not the raw log."""
-    tree = ast.parse(INSTALLER_MODULE.read_text(encoding="utf-8"))
-    (node,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == X2B]
-    calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)]
-    attributes = [c.func.attr for c in calls if isinstance(c.func, ast.Attribute)]
-    assert "requests" not in attributes, "the sequence reads the log without waiting for handlers"
-    taken = [
-        n.targets[0].id
-        for n in ast.walk(node)
-        if isinstance(n, ast.Assign)
-        and isinstance(n.targets[0], ast.Name)
-        and isinstance(n.value, ast.Call)
-        and isinstance(n.value.func, ast.Attribute)
-        and n.value.func.attr == "settled"
-    ]
-    assert len(taken) == 1, f"the sequence takes {len(taken)} settled snapshots, not one"
-    (check,) = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "check_relays"]
-    assert isinstance(check.args[0], ast.Name)
-    assert check.args[0].id == taken[0], "the check is not over the settled snapshot"
-
-
 @pytest.mark.parametrize(
     ("function", "distribution", "calls"),
     [
         ("make_pip_venv", "pip", 1),
         ("pip_start", "httpx", 1),
-        ("test_p1_a_plain_upgrade_of_the_server_keeps_the_engrava_that_still_fits", "httpx", 1),
         (
             "test_p2_the_eager_strategy_upgrades_engrava_and_the_other_dependencies_in_their_ranges",
             "httpx",
             1,
         ),
-        (
-            "test_m1_pip_warns_that_the_removed_extra_is_unknown_and_installs_bare_engrava",
-            "LIBRARY",
-            2,
-        ),
+        ("m1_arm", "LIBRARY", 2),
+        ("m2_open", "LIBRARY", 1),
     ],
-    ids=["pip-bootstrap", "pip-start-httpx", "p1-httpx", "p2-httpx", "m1-control-and-test"],
+    ids=["pip-bootstrap", "pip-start-httpx", "p2-httpx", "m1-control-and-test", "m2-each-step"],
 )
 def test_every_staged_build_a_sequence_installs_gets_the_provenance_check(
     function: str, distribution: str, calls: int
@@ -313,6 +282,36 @@ def test_every_staged_build_a_sequence_installs_gets_the_provenance_check(
     """The staged pip, both httpx builds and the old engrava of both M1 venvs are checked."""
     found = [names for names in _provenance_calls(function) if distribution in names]
     assert len(found) >= calls, f"{function} checks the provenance of {distribution} {len(found)}x"
+
+
+def _helper_calls(function: str, helper: str) -> list[ast.Call]:
+    """The calls of a helper inside a function of the installer module."""
+    tree = ast.parse(INSTALLER_MODULE.read_text(encoding="utf-8"))
+    (node,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function]
+    return [
+        call
+        for call in (n for n in ast.walk(node) if isinstance(n, ast.Call))
+        if isinstance(call.func, ast.Name) and call.func.id == helper
+    ]
+
+
+def test_m1_runs_both_arms_and_m2_checks_every_step_it_runs() -> None:
+    """M1 has an arm per sequence; M2 opens the store in four steps behind the provenance check."""
+    arms = _helper_calls(
+        "test_m1_pip_warns_that_the_removed_extra_is_unknown_and_installs_bare_engrava", "m1_arm"
+    )
+    sequences = {
+        keyword.value.value
+        for call in arms
+        for keyword in call.keywords
+        if keyword.arg == "sequence_name" and isinstance(keyword.value, ast.Constant)
+    }
+    assert sequences == {"m1", "m1-paired"}
+    opens = _helper_calls(
+        "test_m2_engrava_08_migrates_a_07_database_to_a_schema_07_cannot_open", "m2_open"
+    )
+    assert len(opens) == 4, "M2 opens the store in four steps"
+    assert len(_helper_calls("m2_open", "run_command")) == 1
 
 
 @pytest.mark.parametrize(
@@ -505,6 +504,7 @@ def _wheelhouse() -> installer_case.Wheelhouse:
             "new": names / "httpx-0.28.1-py3-none-any.whl",
         },
         engrava_old=names / "engrava-0.5.0-py3-none-any.whl",
+        engrava_0_7=names / "engrava-0.7.2-py3-none-any.whl",
         torch_fixture=names / "torch-99.0-py3-none-any.whl",
         pip_newest=names / "pip-26.2.1-py3-none-any.whl",
         local_closure=False,

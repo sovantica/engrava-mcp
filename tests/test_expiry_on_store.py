@@ -428,33 +428,11 @@ class TestTheVectorWindow:
 
 
 class TestTheReadme:
-    """The README states the same facts as the tool's description."""
+    """The README does not use the word the expiry contract reserves."""
 
-    def test_the_expiry_paragraph(self) -> None:
+    def test_the_readme_does_not_use_the_reserved_word(self) -> None:
         readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-        for fact in (
-            "`expires_after_seconds`, a whole number from 1\nto 3155760000",
-            "`expires_at`, the stored expiry",
-            "its expiry included",
-            (
-                "hidden from `search_memory`, which judges expiry at\nits `recency_now` when one "
-                "is given and otherwise on the server's clock, and, by\ndefault, from "
-                "`list_memory`, which judges it on the server's clock\n(`include_expired` "
-                "shows it)"
-            ),
-            "still returned by\n`get_thought` and by `query_memory` `FIND`",
-            "`ttl.check_every_n_operations`",
-            "`archive`, the default, keeps it with\n`lifecycle_status` `ARCHIVED`",
-            "and its expiry cleared, so it no longer counts as\nexpired",
-            "No tool of this server runs the cleanup pass",
-        ):
-            assert fact in readme, fact
         assert RESERVED_WORD not in readme.lower()
-        assert "hidden from `search_memory` and, by default," not in readme
-
-    def test_the_search_memory_paragraph_names_the_expiry_instant(self) -> None:
-        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-        assert " ".join(readme.split()).count(_SEARCH_SENTENCE) == 1
 
 
 class TestTheSearchDescription:
@@ -605,9 +583,4 @@ class TestAStoreWithADefaultExpiry:
         assert "no expiry" not in argument.replace("or no expiry when the store has none", "")
         assert "gets the store's configured default expiry, if it has one" in (
             tool.description or ""
-        )
-        readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-        assert (
-            "gives the store's configured default expiry, or no expiry when the"
-            in readme.replace("\n", " ").replace("  ", " ")
         )

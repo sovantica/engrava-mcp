@@ -262,5 +262,4 @@ jobs:
     with:
       tag: ${{ github.ref_name }}
     secrets:
-      ENGRAVA_RELEASE_APP_ID: ${{ secrets.ENGRAVA_RELEASE_APP_ID }}
       ENGRAVA_RELEASE_APP_PRIVATE_KEY: ${{ secrets.ENGRAVA_RELEASE_APP_PRIVATE_KEY }}

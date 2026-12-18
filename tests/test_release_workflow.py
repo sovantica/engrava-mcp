@@ -42,10 +42,7 @@ def test_release_workflow_has_the_two_triggers_with_a_tag_input() -> None:
         tag = triggers[trigger]["inputs"]["tag"]
         assert tag["required"] is True
         assert tag["type"] == "string"
-    assert set(triggers["workflow_call"]["secrets"]) == {
-        "ENGRAVA_RELEASE_APP_ID",
-        "ENGRAVA_RELEASE_APP_PRIVATE_KEY",
-    }
+    assert set(triggers["workflow_call"]["secrets"]) == {"ENGRAVA_RELEASE_APP_PRIVATE_KEY"}
 
 
 def test_release_workflow_cannot_write_without_the_app_token() -> None:
@@ -58,7 +55,8 @@ def test_release_workflow_cannot_write_without_the_app_token() -> None:
         if "create-github-app-token" in step.get("uses", "")
     ]
     assert len(token_steps) == 1
-    assert token_steps[0]["with"]["app-id"] == "${{ secrets.ENGRAVA_RELEASE_APP_ID }}"
+    assert "app-id" not in token_steps[0]["with"]
+    assert token_steps[0]["with"]["client-id"] == "${{ vars.ENGRAVA_RELEASE_APP_CLIENT_ID }}"
     assert token_steps[0]["with"]["private-key"] == "${{ secrets.ENGRAVA_RELEASE_APP_PRIVATE_KEY }}"
 
 
@@ -92,7 +90,7 @@ def test_release_yml_calls_the_workflow_after_verify_only() -> None:
     assert job["needs"] == ["verify"]
     assert job["uses"] == "./.github/workflows/github-release.yml"
     assert job["with"] == {"tag": "${{ github.ref_name }}"}
-    assert set(job["secrets"]) == {"ENGRAVA_RELEASE_APP_ID", "ENGRAVA_RELEASE_APP_PRIVATE_KEY"}
+    assert set(job["secrets"]) == {"ENGRAVA_RELEASE_APP_PRIVATE_KEY"}
     for secret, value in job["secrets"].items():
         assert value == f"${{{{ secrets.{secret} }}}}"
 

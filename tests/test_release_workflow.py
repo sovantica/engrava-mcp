@@ -42,7 +42,10 @@ def test_release_workflow_has_the_two_triggers_with_a_tag_input() -> None:
         tag = triggers[trigger]["inputs"]["tag"]
         assert tag["required"] is True
         assert tag["type"] == "string"
-    assert set(triggers["workflow_call"]["secrets"]) == {"ENGRAVA_RELEASE_APP_PRIVATE_KEY"}
+    assert set(triggers["workflow_call"]["secrets"]) == {
+        "ENGRAVA_RELEASE_APP_PRIVATE_KEY",
+        "PUBLISH_DENYLIST",
+    }
 
 
 def test_release_workflow_cannot_write_without_the_app_token() -> None:
@@ -79,9 +82,15 @@ def test_no_run_step_interpolates_an_expression_into_its_script() -> None:
 
 
 def test_the_history_is_fully_fetched_so_every_tag_and_main_can_be_seen() -> None:
-    checkout = _steps("github-release.yml")[0]
-    assert checkout["uses"].startswith("actions/checkout@")
+    # The tag is checked against its pattern first, so the checkout is the second step.
+    steps = _steps("github-release.yml")
+    checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkouts) == 1
+    checkout = checkouts[0]
+    assert steps.index(checkout) == 1
     assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["ref"] == "refs/tags/${{ inputs.tag }}"
+    assert checkout["with"]["persist-credentials"] is False
 
 
 def test_release_yml_calls_the_workflow_after_verify_only() -> None:
@@ -90,7 +99,7 @@ def test_release_yml_calls_the_workflow_after_verify_only() -> None:
     assert job["needs"] == ["verify"]
     assert job["uses"] == "./.github/workflows/github-release.yml"
     assert job["with"] == {"tag": "${{ github.ref_name }}"}
-    assert set(job["secrets"]) == {"ENGRAVA_RELEASE_APP_PRIVATE_KEY"}
+    assert set(job["secrets"]) == {"ENGRAVA_RELEASE_APP_PRIVATE_KEY", "PUBLISH_DENYLIST"}
     for secret, value in job["secrets"].items():
         assert value == f"${{{{ secrets.{secret} }}}}"
 

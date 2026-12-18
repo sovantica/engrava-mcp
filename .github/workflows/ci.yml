@@ -194,6 +194,26 @@ jobs:
       - name: Check the documentation cases ran
         run: python scripts/check_docs_cases.py "${RUNNER_TEMP}/docs-default.xml" default
 
+  # The tracked tree against the maintainer-held denylist, so a private name
+  # is caught on the branch and not first at release time. The terms come from
+  # the PUBLISH_DENYLIST repository secret. Pull requests from forks get no
+  # secrets: the step then says so and succeeds. The release workflows do not
+  # skip; they fail closed when the secret is missing.
+  private-name-scan:
+    name: Private-name scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Scan the tracked tree for private names
+        env:
+          PUBLISH_DENYLIST: ${{ secrets.PUBLISH_DENYLIST }}
+        run: |
+          if [ -z "$PUBLISH_DENYLIST" ]; then
+            echo "::notice::PUBLISH_DENYLIST is not available to this run; the private-name scan is skipped."
+            exit 0
+          fi
+          python3 scripts/check_publish_denylist.py --tree
+
   # The tests that run the real release-notes generator (Node) skip when its npm
   # packages are missing, which is right on a developer machine and wrong here: a
   # skip would let the generator, the type mapping and the CHANGELOG round trip go

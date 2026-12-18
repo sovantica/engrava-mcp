@@ -146,6 +146,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004", "D", "SLF001", "PT011", "B017", "FBT", "PLC0415", "ARG001", "ARG002"]
+# A standalone command line tool, run as `python scripts/check_publish_denylist.py`, not part of an
+# importable package (INP001), whose sanitized output is written with print (T201).
+"scripts/check_publish_denylist.py" = ["INP001", "T201"]
 
 [tool.mypy]
 strict = true

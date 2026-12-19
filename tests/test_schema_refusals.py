@@ -793,3 +793,50 @@ class TestTheSeam:
         server = CuratedMCPServer("seam")
         with pytest.raises(ValueError, match="Unknown prompt: absent"):
             await server.get_prompt("absent", {})
+
+
+class TestThePromptSignature:
+    """The prompt override takes whatever keyword the installed SDK's ``prompt`` takes."""
+
+    async def test_a_prompt_registered_without_an_extra_keyword_is_listed_as_before(self) -> None:
+        server = CuratedMCPServer("seam")
+
+        @server.prompt("plain", "A title", "A description")
+        def plain(topic: str) -> str:
+            return topic
+
+        async with connect_client(server) as client:
+            listed = (await client.list_prompts()).prompts
+        assert [(p.name, p.title, p.description) for p in listed] == [
+            ("plain", "A title", "A description")
+        ]
+        assert listed[0].meta is None
+        assert set(server._prompt_checks) == {"plain"}
+
+    @pytest.mark.skipif(
+        "meta" not in inspect.signature(MCPServer.prompt).parameters,
+        reason="the installed MCP SDK's prompt() has no meta keyword (added in mcp 2.4)",
+    )
+    async def test_the_sdks_meta_keyword_reaches_the_listed_prompt(self) -> None:
+        server = CuratedMCPServer("seam")
+
+        @server.prompt("tagged", meta={"origin": "test"})
+        def tagged(topic: str) -> str:
+            return topic
+
+        @server.prompt("by_position", None, None, None, {"origin": "position"})
+        def by_position(topic: str) -> str:
+            return topic
+
+        async with connect_client(server) as client:
+            listed = (await client.list_prompts()).prompts
+        assert {p.name: p.model_dump(by_alias=True)["_meta"] for p in listed} == {
+            "tagged": {"origin": "test"},
+            "by_position": {"origin": "position"},
+        }
+        assert set(server._prompt_checks) == {"tagged", "by_position"}
+
+    def test_a_keyword_the_sdk_does_not_know_is_refused_by_the_sdk(self) -> None:
+        server = CuratedMCPServer("seam")
+        with pytest.raises(TypeError, match="not_a_keyword"):
+            server.prompt("odd", not_a_keyword=1)

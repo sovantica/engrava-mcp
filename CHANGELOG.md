@@ -9,6 +9,14 @@ and this project follows a one-way version mirror of [Engrava](https://github.co
 Sections from 0.8.0 on are generated from the commit messages by `scripts/release_notes.py`
 at release prep; earlier sections were written by hand.
 
+## [0.8.1](https://github.com/sovantica/engrava-mcp/compare/v0.8.0...v0.8.1) (2026-12-19)
+
+### Fixed
+
+* **server:** accept the meta argument that mcp 2.4.0 added to prompt registration ([a874049](https://github.com/sovantica/engrava-mcp/commit/a8740492aa589c5eb8be0c22f9abfa4aed7b09a0))
+* **server:** start with python -m engrava_mcp.server without Python's runpy warning ([8f5e7d6](https://github.com/sovantica/engrava-mcp/commit/8f5e7d6923c7d7564b436ca9dfe2ded9b20159be))
+* **tools:** treat stored metadata too deep to check or encode as a failure, not a crash ([439baa3](https://github.com/sovantica/engrava-mcp/commit/439baa3e008ad80456bf3b2d6042232f38227002))
+
 ## [0.8.0](https://github.com/sovantica/engrava-mcp/compare/v0.7.0...v0.8.0) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES

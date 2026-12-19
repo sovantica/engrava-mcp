@@ -274,7 +274,7 @@ def _provenance_calls(function: str) -> list[set[str]]:
         ("m1_arm", "LIBRARY", 2),
         ("m2_open", "LIBRARY", 1),
     ],
-    ids=["pip-bootstrap", "pip-start-httpx", "p2-httpx", "m1-control-and-test", "m2-each-step"],
+    ids=["pip-bootstrap", "pip-start-httpx", "p2-httpx", "m1_control_and_test", "m2_each_step"],
 )
 def test_every_staged_build_a_sequence_installs_gets_the_provenance_check(
     function: str, distribution: str, calls: int
@@ -306,7 +306,7 @@ def test_m1_runs_both_arms_and_m2_checks_every_step_it_runs() -> None:
         for keyword in call.keywords
         if keyword.arg == "sequence_name" and isinstance(keyword.value, ast.Constant)
     }
-    assert sequences == {"m1", "m1-paired"}
+    assert sequences == {"m1", "m1_paired"}
     opens = _helper_calls(
         "test_m2_engrava_08_migrates_a_07_database_to_a_schema_07_cannot_open", "m2_open"
     )

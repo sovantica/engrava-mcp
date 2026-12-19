@@ -460,7 +460,7 @@ def test_m1_pip_warns_that_the_removed_extra_is_unknown_and_installs_bare_engrav
     m1_arm(
         case,
         record,
-        sequence_name="m1-paired",
+        sequence_name="m1_paired",
         wheel=wheelhouse.paired_engrava,
         directories=(case.root / "control-paired", case.root / "venv-paired"),
     )

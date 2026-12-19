@@ -50,12 +50,13 @@ class EngravaVersionWarning(UserWarning):
 def incompatible_engrava_message(exc: BaseException) -> str:
     """Build the actionable message for an import failure in ``engrava_mcp``'s ``__init__``.
 
-    ``__init__`` imports the whole of :mod:`engrava_mcp.server` in one
-    statement, which transitively imports every package this server depends
-    on (``engrava``, the ``mcp`` SDK, ``aiosqlite``, ``pydantic``, ...), so
-    an ``ImportError`` raised anywhere in that chain is not necessarily
-    ``engrava``'s fault -- the actually-missing or -incompatible package can
-    be a different one (most commonly the ``mcp`` SDK). This reads the
+    ``__init__`` imports :mod:`engrava_mcp._preflight`, which repeats the
+    import block of :mod:`engrava_mcp.server` and so transitively imports
+    every package this server depends on (``engrava``, the ``mcp`` SDK,
+    ``aiosqlite``, ``pydantic``, ...), so an ``ImportError`` raised anywhere
+    in that chain is not necessarily ``engrava``'s fault -- the
+    actually-missing or -incompatible package can be a different one (most
+    commonly the ``mcp`` SDK). This reads the
     standard library's own ``ImportError.name`` -- the dotted name of the
     module Python was importing from when the failure occurred -- and names
     that package:

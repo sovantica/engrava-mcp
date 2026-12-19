@@ -12,9 +12,8 @@ refused.
   and before anything is opened, and a given ``read_only`` never reads the variable;
 * the **command** cases run the three launch commands and ``main`` itself: by default the server
   writes one line to standard error, and with ``ENGRAVA_MCP_DEBUG`` on the traceback after that
-  line (``python -m engrava_mcp.server`` is preceded by Python's own runpy ``RuntimeWarning``,
-  which those cases remove before they compare); status 1, nothing on standard output, nothing
-  created, and the line comes before the engrava compatibility warning.
+  line (the standard error text is compared as the command wrote it); status 1, nothing on
+  standard output, nothing created, and the line comes before the engrava compatibility warning.
 """
 
 from __future__ import annotations
@@ -36,7 +35,6 @@ from tests.test_command_line import (
     LAUNCH_ENTRIES,
     launch_command,
     run_with_open_stdin,
-    without_module_run_warning,
 )
 from tests.test_gating import JOURNAL_TOOL_NAMES, READ_TOOL_NAMES, WRITE_TOOL_NAMES
 
@@ -358,10 +356,7 @@ def test_every_launch_command_stops_with_the_refusal_and_creates_nothing(
 
     assert list(store_directory.iterdir()) == [], "the command created a file for the store"
     assert list(working_directory.iterdir()) == []
-    stderr = finished.stderr
-    if entry == "python-m-engrava_mcp.server":
-        stderr = without_module_run_warning(stderr)
-    first, newline, rest = stderr.partition(os.linesep)
+    first, newline, rest = finished.stderr.partition(os.linesep)
     assert finished.stdout == ""
     assert (first, newline) == (COMMAND_LINE, os.linesep)
     if debug:

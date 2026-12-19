@@ -16,9 +16,7 @@ from __future__ import annotations
 import contextlib
 import importlib.metadata
 import json
-import linecache
 import os
-import re
 import signal
 import sqlite3
 import subprocess
@@ -244,17 +242,6 @@ def test_the_help_lists_the_variables_the_manifest_declares_in_the_same_order(
 #: on standard input, and only this ends it.
 TIMEOUT_SECONDS = 60
 
-#: What Python writes before ``main`` runs when ``python -m engrava_mcp.server`` is the command:
-#: the package imports the module the run then executes.
-RUNPY_WARNING = (
-    "RuntimeWarning: 'engrava_mcp.server' found in sys.modules after import of package "
-    "'engrava_mcp'"
-)
-
-
-#: How the warning's first line starts: the file and the line it is reported at.
-RUNPY_WARNING_LOCATION = re.compile(r"(?P<filename>.+):(?P<lineno>\d+): RuntimeWarning: ")
-
 
 @dataclass(frozen=True)
 class Finished:
@@ -336,68 +323,6 @@ def expected_for(argument: str) -> Finished:
     return Finished(2, "", message.replace("\n", os.linesep))
 
 
-def without_module_run_warning(stderr: str) -> str:
-    """Remove Python's own warning from the start of what ``python -m engrava_mcp.server`` wrote.
-
-    ``warnings`` writes ``<file>:<line>: RuntimeWarning: <message>`` and, only when ``linecache``
-    has that source line, one more line: two spaces and the line stripped. That line goes with the
-    warning; any other line that follows stays, so the comparison that comes next sees it. The
-    text is as the child wrote it, each line ending in :data:`os.linesep`.
-    """
-    first, _, rest = stderr.partition(os.linesep)
-    located = RUNPY_WARNING_LOCATION.match(first)
-    assert located is not None, f"standard error does not begin with a warning: {stderr!r}"
-    assert RUNPY_WARNING in first, f"standard error does not begin with the warning: {stderr!r}"
-    source = linecache.getline(located["filename"], int(located["lineno"])).strip()
-    source_line = f"  {source}{os.linesep}"
-    if source and rest.startswith(source_line):
-        rest = rest[len(source_line) :]
-    return rest
-
-
-def runpy_warning_line(location: str) -> str:
-    """The first line of Python's module-run warning, reported at ``location`` (``file:line``)."""
-    return (
-        f"{location}: {RUNPY_WARNING}, but prior to execution of 'engrava_mcp.server'; "
-        f"this may result in unpredictable behaviour{os.linesep}"
-    )
-
-
-class TestWithoutModuleRunWarning:
-    """The helper drops the warning and the one source line that belongs to it, nothing else."""
-
-    DIAGNOSTIC = f"  unexpected application diagnostic{os.linesep}"
-    REFUSAL = refusal("unrecognized arguments: --bogus").replace("\n", os.linesep)
-
-    @pytest.fixture
-    def source_location(self, tmp_path: Path) -> str:
-        """A location with a real source line, ``x = 1``, which ``linecache`` can read."""
-        source_file = tmp_path / "warns.py"
-        source_file.write_text("x = 1\n", encoding="utf-8")
-        assert linecache.getline(str(source_file), 1) == "x = 1\n"
-        return f"{source_file}:1"
-
-    def test_the_source_line_that_belongs_to_the_warning_is_dropped(
-        self, source_location: str
-    ) -> None:
-        source_line = f"  x = 1{os.linesep}"
-        stderr = runpy_warning_line(source_location) + source_line + self.REFUSAL
-
-        assert without_module_run_warning(stderr) == self.REFUSAL
-
-    def test_an_indented_line_that_is_not_the_source_line_stays(self, source_location: str) -> None:
-        stderr = runpy_warning_line(source_location) + self.DIAGNOSTIC + self.REFUSAL
-
-        stripped = without_module_run_warning(stderr)
-
-        assert stripped == self.DIAGNOSTIC + self.REFUSAL
-
-    def test_nothing_but_the_warning_goes_when_it_has_no_source_line(self) -> None:
-        stderr = runpy_warning_line("<frozen runpy>:128") + self.DIAGNOSTIC + self.REFUSAL
-
-        assert without_module_run_warning(stderr) == self.DIAGNOSTIC + self.REFUSAL
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("argument", ["--help", "--version", "--bogus"])
 @pytest.mark.parametrize("entry", LAUNCH_ENTRIES)
@@ -419,11 +344,8 @@ def test_every_launch_command_answers_without_starting_the_server(
 
     assert list(store_directory.iterdir()) == [], "the command created a file for the store"
     expected = expected_for(argument)
-    stderr = finished.stderr
-    if entry == "python-m-engrava_mcp.server":
-        stderr = without_module_run_warning(stderr)
     assert finished.stdout == expected.stdout
-    assert stderr == expected.stderr
+    assert finished.stderr == expected.stderr
     assert finished.status == expected.status
 
 

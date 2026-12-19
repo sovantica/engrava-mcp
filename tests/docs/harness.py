@@ -40,6 +40,10 @@ CLIENT_PROTOCOL_VERSION = "2025-06-18"
 ANSWER_TIMEOUT_SECONDS = 60.0
 EXIT_TIMEOUT_SECONDS = 30.0
 
+#: How long the reader of a server's stdout may take to stop once the server has ended. It stops
+#: at end of file, which a descendant that kept the pipe's write end postpones.
+PUMP_STOP_SECONDS = 30.0
+
 
 @contextlib.contextmanager
 def temporary_tree(prefix: str = "docs-case-") -> Iterator[Path]:
@@ -251,6 +255,7 @@ class McpProcess:
     _lines: queue.Queue[bytes | None] = field(default_factory=queue.Queue, init=False, repr=False)
     _next_id: int = field(default=1, init=False, repr=False)
     _stderr: IO[bytes] | None = field(default=None, init=False, repr=False)
+    _pump_thread: threading.Thread | None = field(default=None, init=False, repr=False)
 
     def __enter__(self) -> Self:
         """Start the process."""
@@ -266,23 +271,36 @@ class McpProcess:
             env=dict(self.env),
             cwd=self.cwd,
         )
-        threading.Thread(target=self._pump, daemon=True).start()
+        self._pump_thread = threading.Thread(target=self._pump, daemon=True)
+        self._pump_thread.start()
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
-        """End the process (stdin EOF, then kill after a bounded wait)."""
-        with contextlib.suppress(Exception):
+    def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
+        """End the process (stdin EOF, then kill after a bounded wait).
+
+        A failure to end it is not hidden: it is raised, and chained to the error that was
+        already in flight, if one was.
+        """
+        try:
             self.close()
-        if self._stderr is not None:
-            self._stderr.close()
+        except Exception as error:
+            if exc is not None:
+                raise error from exc
+            raise
+        finally:
+            if self._stderr is not None:
+                self._stderr.close()
 
     def _pump(self) -> None:
         process = self._process
         assert process is not None
         assert process.stdout is not None
-        for line in process.stdout:
-            self._lines.put(line)
-        self._lines.put(None)
+        try:
+            for line in process.stdout:
+                self._lines.put(line)
+            self._lines.put(None)
+        finally:
+            process.stdout.close()
 
     @property
     def stderr_text(self) -> str:
@@ -361,7 +379,20 @@ class McpProcess:
         return result
 
     def close(self) -> int | None:
-        """Close stdin and wait a bounded time for the server to exit; kill it otherwise."""
+        """Close stdin and wait a bounded time for the server to exit; kill it otherwise.
+
+        The reader of the server's stdout closes the pipe itself when it stops, so a reader
+        that has not stopped within :data:`PUMP_STOP_SECONDS` of the exit, because a
+        descendant of the server still holds the pipe's write end, is a failure of the
+        teardown and is raised.
+
+        Returns:
+            The exit status, or ``None`` when the process had to be killed.
+
+        Raises:
+            RuntimeError: When the reader of the server's stdout is still running.
+
+        """
         process = self._process
         if process is None:
             return None
@@ -369,11 +400,18 @@ class McpProcess:
             with contextlib.suppress(OSError):
                 process.stdin.close()
         try:
-            return process.wait(timeout=EXIT_TIMEOUT_SECONDS)
+            status = process.wait(timeout=EXIT_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-            return None
+            status = None
+        pump = self._pump_thread
+        if pump is not None:
+            pump.join(PUMP_STOP_SECONDS)
+            if pump.is_alive():
+                message = f"{list(self.argv)}: the reader of its stdout did not stop"
+                raise RuntimeError(message)
+        return status
 
 
 def run_to_exit(

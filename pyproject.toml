@@ -196,3 +196,11 @@ markers = [
     "docs_release: needs the release tags and Node; runs in the release-notes job",
     "installer: runs installers against a local index and the PyTorch and PyPI hosts",
 ]
+# A resource a test leaves open is a failed run, not a line in the warnings summary. The
+# interpreter finalises an unclosed object from its destructor, where an exception cannot
+# propagate, so pytest reports a ResourceWarning raised there as an unraisable-exception
+# warning and not as the original; both are turned into errors.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]

@@ -357,6 +357,8 @@ class ServerProcess:
             pump.join(max(deadline - time.monotonic(), 0.1))
             if pump.is_alive():
                 problems.append("the pump thread did not stop")
+        if process.stdout is not None and (pump is None or not pump.is_alive()):
+            process.stdout.close()
         self._status = status
         if problems:
             message = f"{list(self.argv)}: {'; '.join(problems)}"

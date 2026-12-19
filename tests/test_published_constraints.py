@@ -258,10 +258,11 @@ class TestTheSchemaPublishesTheConstraints:
             branch = next(b for b in prop.get("anyOf", [prop]) if b.get("type") == "string")
             assert branch["pattern"] == pattern, (tool, name)
         for tool, name in LOOKUP_ID_ARGUMENTS:
-            assert tools[tool][name] == {"title": tools[tool][name]["title"], "type": "string"}, (
-                tool,
-                name,
-            )
+            prop = tools[tool][name]
+            # A plain string schema; the title is the SDK's to publish or not, so it may be present.
+            assert prop["type"] == "string", (tool, name)
+            assert "pattern" not in prop, (tool, name)
+            assert set(prop) <= {"type", "title"}, (tool, name)
 
     def test_the_whitespace_class_is_explicit_and_exactly_what_python_strips(self) -> None:
         pattern = TypeAdapter(SuppliedId).json_schema()["pattern"]

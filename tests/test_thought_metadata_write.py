@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import pytest
 from engrava import Priority, ThoughtRecord
@@ -30,6 +30,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from engrava_mcp import errors
 from engrava_mcp.errors import _clear_and_value_message, _damaged_record_message
+from engrava_mcp.tools import filters
 from engrava_mcp.tools.thoughts import list_memory_impl, store_thought_impl
 from tests.scope_support import (
     Hooks,
@@ -987,3 +988,127 @@ class TestAMetadataNestedTooDeeplyToDecode:
             f"Error executing tool update_thought: {_damaged_record_message('thought')}"
         )
         assert row[0][0] == DECODER_PROBE
+
+
+#: The stored ``metadata_json`` the cases below plant for the encoder failure, and the decoded
+#: value :class:`_EncoderProbe` refuses to encode.  Healthy to engrava, and valid JSON.
+ENCODER_PROBE = '{"encoder_probe":1}'
+
+
+class _EncoderProbe:
+    """Stands in for the JSON module bound in ``engrava_mcp.errors``.
+
+    ``dumps`` injects a ``RecursionError`` for the value decoded from :data:`ENCODER_PROBE`
+    only.  Every other ``dumps`` call, and every ``loads`` call, goes to the real module that
+    was bound before the replacement.  Each ``dumps`` call is recorded.
+
+    Args:
+        real: The JSON module the replaced binding held.
+
+    """
+
+    def __init__(self, real: ModuleType) -> None:
+        self.real = real
+        self.real_dumps = real.dumps
+        self.dumped: list[object] = []
+
+    def loads(self, s: object, **options: Any) -> Any:  # noqa: ANN401 -- decoded JSON
+        """Decode with the real module."""
+        return self.real.loads(s, **options)
+
+    def dumps(self, obj: object, **options: Any) -> str:  # noqa: ANN401 -- dumps' own options
+        """Record the call, inject the failure for the marked value, and encode any other."""
+        self.dumped.append(obj)
+        if obj == {"encoder_probe": 1}:
+            msg = "maximum recursion depth exceeded while encoding a JSON object"
+            raise RecursionError(msg)
+        return self.real.dumps(obj, **options)
+
+
+class TestAMetadataNestedTooDeeplyToEncode:
+    """A stored metadata_json that decodes but cannot be encoded again is a read failure.
+
+    CPython 3.14 decodes a document nested deeper than it encodes, so the comparison of the
+    stored value with the requested one can overflow after a successful decode.  The failure is
+    injected, not provoked, for the reason the decoder cases above give: the depth at which
+    encoding overflows depends on the interpreter build and on the stack.  The case plants
+    :data:`ENCODER_PROBE` and replaces the JSON module bound in ``engrava_mcp.errors`` with
+    one whose ``dumps`` injects a ``RecursionError`` for the value decoded from it.
+    """
+
+    async def test_the_read_back_after_a_commit_says_the_confirming_read_failed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        probe = _EncoderProbe(errors.json)
+        monkeypatch.setattr(errors, "json", probe)
+        async with open_store() as store:
+            await _seed_pair(store)
+
+            async def _plant_the_marked_text() -> None:
+                await set_metadata_json(store, TARGET, ENCODER_PROBE)
+
+            fail_after_commit(store, monkeypatch, before=_plant_the_marked_text)
+            result = await _update(store, metadata={"y": 2})
+            row = await store._db.execute_fetchall(
+                "SELECT metadata_json FROM thought WHERE thought_id = ?", (TARGET,)
+            )
+        assert errors.json is probe
+        assert json.dumps is probe.real_dumps, "the shared json module was patched"
+        assert {"encoder_probe": 1} in probe.dumped, (
+            f"dumps was never called with the decoded marked text; its calls were {probe.dumped!r}"
+        )
+        assert row[0][0] == ENCODER_PROBE
+        assert result.is_error is True
+        assert error_text(result) == (
+            "Error executing tool update_thought: Whether the change to 'target' is in place "
+            "could not be confirmed, because the confirming read failed too. Read the thought "
+            "back with get_thought before retrying."
+        )
+
+
+#: What a metadata nested too deeply to check is refused with, after the tool prefix.
+TOO_DEEP_SENTENCE = "metadata is nested too deeply to be checked. Nothing was changed."
+
+
+def _overflow_on_walk(*_arguments: object) -> NoReturn:
+    """Stand in for the level-by-level check of a metadata, and overflow as a deep one does."""
+    msg = "maximum recursion depth exceeded"
+    raise RecursionError(msg)
+
+
+class TestAMetadataNestedTooDeeplyToCheck:
+    """A metadata the level-by-level check cannot walk is refused, and nothing is written.
+
+    A JSON string argument is parsed by the SDK before the schema applies, so it can nest
+    deeper than a request body can.  The failure is injected, not provoked: the depth at
+    which the walk overflows depends on the interpreter, and the depth at which the parser
+    itself gives up differs from it, so no fixed depth reaches the walk on every Python.  The
+    case replaces the walk with one that raises ``RecursionError``.  The store and the tools'
+    own error handling are the real ones.
+    """
+
+    async def test_store_thought_refuses_and_stores_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(filters, "_checked_level", _overflow_on_walk)
+        async with open_store() as store:
+            await put(store, "bystander")
+            result = await call(
+                store, "store_thought", {"essence": "e", "content": "c", "metadata": {"a": 1}}
+            )
+            count = await count_thoughts(store)
+        assert count == 1
+        assert result.is_error is True
+        assert error_text(result) == f"Error executing tool store_thought: {TOO_DEEP_SENTENCE}"
+
+    async def test_update_thought_refuses_and_changes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(filters, "_checked_level", _overflow_on_walk)
+        async with open_store() as store:
+            await _seed_pair(store)
+            result = await _update(store, metadata={"y": 2})
+            target = await stored(store, TARGET)
+        assert target["metadata"] == {"x": 1, "scope": "role-a"}
+        assert result.is_error is True
+        assert error_text(result) == f"Error executing tool update_thought: {TOO_DEEP_SENTENCE}"

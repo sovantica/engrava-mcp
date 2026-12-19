@@ -39,6 +39,11 @@ _SCOPE_PATH = f"$.{SCOPE_METADATA_KEY}"
 #: argument, which arrive as text and never pass the tool schema.
 _SCOPE_NAME = re.compile(SCOPE_NAME_PATTERN)
 
+#: What a metadata nested too deeply to check is refused with.  The check walks one level at a
+#: time, so a mapping deeper than the interpreter's recursion limit cannot be walked at all, and
+#: no path names the level where it stopped.
+_METADATA_TOO_DEEP = "metadata is nested too deeply to be checked. Nothing was changed."
+
 
 def _metadata_error(path: str, rule: str) -> ToolError:
     """Build the refusal for one value or key of a thought's ``metadata``.
@@ -72,7 +77,8 @@ def validated_thought_metadata(metadata: Mapping[str, object]) -> dict[str, Meta
 
     Raises:
         ToolError: Naming the dotted path of the first key or value that breaks a
-            rule; nothing is written.
+            rule, or saying that the metadata is nested too deeply to be checked;
+            nothing is written.
 
     """
     if SCOPE_METADATA_KEY in metadata:
@@ -82,7 +88,12 @@ def validated_thought_metadata(metadata: Mapping[str, object]) -> dict[str, Meta
             "Nothing was changed."
         )
         raise ToolError(msg)
-    return _checked_level(metadata, "")
+    try:
+        return _checked_level(metadata, "")
+    except RecursionError:
+        # A JSON string argument is parsed by the SDK before the schema applies, so it can
+        # nest deeper than a request body can, and deeper than the walk below can follow.
+        raise ToolError(_METADATA_TOO_DEEP) from None
 
 
 def _checked_level(level: Mapping[str, object], prefix: str) -> dict[str, MetadataValue]:

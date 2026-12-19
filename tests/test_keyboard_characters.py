@@ -1,9 +1,9 @@
-"""Keep ``README.md`` and ``CONTRIBUTING.md`` to characters a person types on a keyboard.
+"""Keep ``README.md``, ``CONTRIBUTING.md`` and ``SECURITY.md`` to keyboard characters.
 
-These two files are the Markdown the repository writes for its users. They are read on GitHub
+These three files are the Markdown the repository writes for its users. They are read on GitHub
 and PyPI, and a dash, a curly quote or an invisible space that an editor or an assistant slips in
 there is copied into terminals and search boxes where it does not belong. The tests below scan
-exactly these two files, at the repository root and nowhere else, for the characters that a
+exactly these three files, at the repository root and nowhere else, for the characters that a
 keyboard has a plain replacement for:
 
 * the dashes (figure, en, em, horizontal bar), replaced by ``-`` or by rewriting the sentence;
@@ -47,7 +47,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: The files the check covers, relative to the repository root. Nothing else is scanned.
-KEYBOARD_FILES = ("README.md", "CONTRIBUTING.md")
+KEYBOARD_FILES = ("README.md", "CONTRIBUTING.md", "SECURITY.md")
 
 
 class _Span(NamedTuple):
@@ -172,15 +172,15 @@ def scan(root: Path) -> list[Finding]:
     return found
 
 
-def test_the_check_covers_the_readme_and_contributing_and_nothing_else() -> None:
-    """The scanned set is exactly the two root files, and both exist."""
-    assert KEYBOARD_FILES == ("README.md", "CONTRIBUTING.md")
+def test_the_check_covers_the_readme_contributing_and_security_and_nothing_else() -> None:
+    """The scanned set is exactly the three root files, and all exist."""
+    assert KEYBOARD_FILES == ("README.md", "CONTRIBUTING.md", "SECURITY.md")
     for name in KEYBOARD_FILES:
         assert (REPO_ROOT / name).is_file(), f"{name} is not at the repository root"
 
 
-def test_readme_and_contributing_hold_only_keyboard_characters() -> None:
-    """Neither file holds a dash, curly quote, ellipsis, arrow, bullet, middot or hidden space."""
+def test_the_three_files_hold_only_keyboard_characters() -> None:
+    """No file holds a dash, curly quote, ellipsis, arrow, bullet, middot or hidden space."""
     found = scan(REPO_ROOT)
     assert not found, "characters a keyboard does not type:\n" + "\n".join(map(str, found))
 
@@ -278,10 +278,28 @@ def test_a_character_planted_in_a_copy_of_the_files_fails_the_scan(tmp_path: Pat
     assert "EM DASH" in str(found[0])
 
 
+def test_a_character_planted_in_the_security_policy_fails_the_scan(tmp_path: Path) -> None:
+    """The security policy is scanned like the other two: its file, line and character are named."""
+    for name in KEYBOARD_FILES:
+        (tmp_path / name).write_text((REPO_ROOT / name).read_text(encoding="utf-8"), "utf-8")
+    assert scan(tmp_path) == []
+
+    policy = tmp_path / "SECURITY.md"
+    lines = policy.read_text(encoding="utf-8").split("\n")
+    lines[2] = lines[2] + " \u2014 planted"
+    policy.write_text("\n".join(lines), encoding="utf-8")
+
+    found = scan(tmp_path)
+    assert [(item.path, item.line, item.char) for item in found] == [("SECURITY.md", 3, "\u2014")]
+    assert "SECURITY.md:3:" in str(found[0])
+    assert "EM DASH" in str(found[0])
+
+
 def test_a_byte_order_mark_at_the_start_of_a_file_is_reported(tmp_path: Path) -> None:
     """A BOM is read as a character, not swallowed by the decoder."""
     (tmp_path / "README.md").write_bytes(b"\xef\xbb\xbf# Title\n")
     (tmp_path / "CONTRIBUTING.md").write_text("# Contributing\n", encoding="utf-8")
+    (tmp_path / "SECURITY.md").write_text("# Security Policy\n", encoding="utf-8")
     found = scan(tmp_path)
     assert [(item.path, item.line, item.column) for item in found] == [("README.md", 1, 1)]
 

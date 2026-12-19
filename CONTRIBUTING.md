@@ -75,6 +75,10 @@ pytest --cov --cov-fail-under=90
 - Use `async def test_*` directly, because `asyncio_mode = "auto"` is configured.
 - Prefer real implementations over mocks.
 - New features require corresponding tests.
+- The release-workflow tests run the workflows' own shell steps, so they need `jq`,
+  `iconv` and `git` on the PATH. They fail, not skip, when one is missing, by design: on
+  a machine without one of them, a large group of those tests errors for that reason and
+  not because of your change.
 
 ## Pull Request Guidelines
 
@@ -128,7 +132,17 @@ the change in plain English and avoid leaking any private workflow detail.
 
 - Use [GitHub Issues](https://github.com/sovantica/engrava-mcp/issues).
 - Include Python version, OS, MCP client, and a minimal reproduction.
-- For security vulnerabilities, email directly instead of filing a public issue.
+- For security vulnerabilities, do not file a public issue: follow
+  [SECURITY.md](SECURITY.md).
+
+## Releases
+
+Before a release is published, the tracked tree, the commit messages, the built wheel and
+sdist and the generated changelog are checked against a maintainer-held denylist, with
+`scripts/check_publish_denylist.py`. The check reads its terms from the `PUBLISH_DENYLIST`
+repository secret (one term per line), so a maintainer sets that secret before the first
+release from a repository. The release workflow fails when the secret is missing; CI on a pull
+request from a fork has no secrets and skips the check with a notice.
 
 ## License
 

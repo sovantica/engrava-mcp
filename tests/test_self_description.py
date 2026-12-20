@@ -10,9 +10,9 @@ Four classes of false self-description are covered:
 * The README's ``ENGRAVA_DB_PATH`` row says that route builds no journal;
   neither configuration row nor the no-provider startup warning's text
   calls anything an audit trail.
-* ``server.json`` describes only what the MCP surface actually exposes —
-  MindQL, search, and the thought graph — not audit verification or Action
-  Records, which live in the library and the CLI only.
+* ``server.json``'s registry description is pinned exactly: it promises
+  storing, searching, and querying memory, each backed by a registered tool,
+  and it does not claim audit verification or Action Records.
 * ``list_memory`` describes its order honestly: highest cognitive cycle
   first, then descending ``thought_id``, and since every MCP-created thought
   ties at cycle 0, that identifier order says nothing about when a thought
@@ -375,6 +375,23 @@ class TestStartupWarningDoesNotClaimTheAuditTrail:
         assert "mindql" in _NO_PROVIDER_WARNING.lower()
 
 
+#: The registry rejects a ``server.json`` description longer than this many characters.
+_REGISTRY_DESCRIPTION_LIMIT = 100
+
+#: The approved registry description, pinned verbatim. Changing the text of ``server.json``
+#: takes a deliberate edit of this constant, so no promise is added to it unnoticed.
+_APPROVED_REGISTRY_DESCRIPTION = (
+    "The memory database for AI agents. Store, search, and query across sessions."
+)
+
+#: The operations that pinned text promises. Each must be a whole word of the description
+#: and must remain the leading word of at least one registered tool name (today
+#: ``store_thought`` and ``store_action``, ``search_memory`` and ``search_keywords``,
+#: ``query_memory``). The check fails only when the last tool with that leading word is
+#: renamed or removed; it does not pin any single tool.
+_REGISTRY_DESCRIPTION_OPERATIONS = ("store", "search", "query")
+
+
 class TestServerJsonDescribesTheMcpSurfaceOnly:
     """``server.json``'s registry description matches the MCP surface, not the library."""
 
@@ -389,10 +406,38 @@ class TestServerJsonDescribesTheMcpSurfaceOnly:
         assert "action record" not in lowered
         assert "tamper-evident" not in lowered
 
-    def test_description_names_a_capability_the_surface_actually_has(self) -> None:
+    def test_description_is_the_approved_text(self) -> None:
+        assert self._server_json()["description"] == _APPROVED_REGISTRY_DESCRIPTION
+
+    def test_description_is_one_ascii_line_within_the_registry_limit(self) -> None:
         description = self._server_json()["description"]
         assert isinstance(description, str)
-        assert "MindQL" in description
+        assert description == description.strip()
+        assert description.isascii()
+        assert description.isprintable()
+        assert "\n" not in description
+        assert 0 < len(description) <= _REGISTRY_DESCRIPTION_LIMIT
+
+    async def test_description_operations_are_ones_the_registered_tools_perform(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "registry_description.db"))
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
+
+        server = build_server()
+        async with connect_client(server) as client:
+            tools = await client.list_tools()
+
+        description = self._server_json()["description"]
+        assert isinstance(description, str)
+        words = set(re.findall(r"\w+", description.lower()))
+        tool_verbs = {tool.name.split("_", 1)[0] for tool in tools.tools}
+        for operation in _REGISTRY_DESCRIPTION_OPERATIONS:
+            assert operation in words, f"the description does not name {operation!r}"
+            assert operation in tool_verbs, f"no registered tool performs {operation!r}"
 
     def test_version_fields_are_untouched_by_the_description_change(self) -> None:
         # The guard job (release.yml) compares the tag against these two

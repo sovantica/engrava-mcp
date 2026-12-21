@@ -146,7 +146,7 @@ Coming from `engrava[mcp]`: since Engrava 0.5 the server lives in this package. 
 
 ## Questions
 
-Ask in [GitHub Discussions](https://github.com/sovantica/engrava-mcp/discussions). Report bugs as [issues](https://github.com/sovantica/engrava-mcp/issues). Full guide: [docs.engrava.ai/guides/mcp](https://docs.engrava.ai/guides/mcp/).
+Ask in [GitHub Discussions](https://github.com/sovantica/engrava-mcp/discussions). Report bugs as [issues](https://github.com/sovantica/engrava-mcp/issues). We answer within two working days. Full guide: [docs.engrava.ai/guides/mcp](https://docs.engrava.ai/guides/mcp/).
 
 ## Development
 

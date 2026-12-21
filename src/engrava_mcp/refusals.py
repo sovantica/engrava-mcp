@@ -521,6 +521,8 @@ class CuratedMCPServer(MCPServer[None]):
         title: str | None = None,
         description: str | None = None,
         icons: list[Icon] | None = None,
+        *args: Any,  # noqa: ANN401 -- forwarded to the SDK unchanged
+        **kwargs: Any,  # noqa: ANN401 -- forwarded to the SDK unchanged
     ) -> Callable[[_CallableT], _CallableT]:
         """Register a prompt, and remember how its arguments are checked.
 
@@ -529,12 +531,17 @@ class CuratedMCPServer(MCPServer[None]):
             title: The prompt's title.
             description: The prompt's description.
             icons: The prompt's icons.
+            *args: Any further positional argument the installed SDK's ``prompt``
+                accepts, passed to the SDK unchanged.
+            **kwargs: Any other keyword argument the installed SDK's ``prompt``
+                accepts (``meta`` on mcp 2.4), passed to the SDK unchanged; one
+                the SDK does not accept is refused by the SDK.
 
         Returns:
             The SDK's decorator, which also records the prompt's argument check.
 
         """
-        register = super().prompt(name, title, description, icons)
+        register = super().prompt(name, title, description, icons, *args, **kwargs)
 
         def record(function: _CallableT) -> _CallableT:
             self._prompt_checks[name or function.__name__] = _argument_check(function)

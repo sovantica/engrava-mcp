@@ -53,7 +53,7 @@ import sys
 import textwrap
 import time
 import warnings
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -69,6 +69,7 @@ from engrava import (
     open_read_only,
     open_store,
 )
+from mcp.server.mcpserver import server as mcpserver
 
 from engrava_mcp import config, server
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
@@ -76,9 +77,13 @@ from engrava_mcp.provider import DEBUG_ENV_VAR, READ_ONLY_ENV_VAR
 from tests.deadline import WATCHDOG, bounded_by
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from contextlib import AbstractAsyncContextManager
     from typing import TextIO
+
+    import anyio
+    from mcp.shared._context_streams import ContextReceiveStream, ContextSendStream
+    from mcp.shared.message import SessionMessage
 
 #: Carried by the directory that holds every file a test creates.
 PATH_MARK = "PATHMARK"
@@ -1087,6 +1092,39 @@ def bounded(capfd: pytest.CaptureFixture[str]) -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True)
+def sdk_streams_are_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Close the two streams the SDK's stdio server yields, which it leaves open on a failed start.
+
+    ``mcp.server.stdio.stdio_server`` yields a read and a write stream and closes neither when
+    the server's startup fails inside the lifespan, so each real ``main()`` these tests start on
+    a failing configuration would leave two anyio memory streams to the garbage collector, and
+    anyio warns when it collects them.  The binding the server uses is wrapped here so that both
+    streams are closed when the block ends, however it ends; nothing else about the transport
+    changes, and no warning is ignored.
+
+    Args:
+        monkeypatch: Replaces the binding for the test.
+
+    """
+    real = mcpserver.stdio_server
+
+    @asynccontextmanager
+    async def closing_stdio_server(
+        stdin: anyio.AsyncFile[str] | None = None, stdout: anyio.AsyncFile[str] | None = None
+    ) -> AsyncIterator[
+        tuple[ContextReceiveStream[SessionMessage | Exception], ContextSendStream[SessionMessage]]
+    ]:
+        async with real(stdin, stdout) as (read_stream, write_stream):
+            try:
+                yield read_stream, write_stream
+            finally:
+                await read_stream.aclose()
+                await write_stream.aclose()
+
+    monkeypatch.setattr(mcpserver, "stdio_server", closing_stdio_server)
+
+
 def wait_for_file(path: Path, process: subprocess.Popen[bytes], output: Path) -> None:
     """Wait for a process to create a file, failing at once if the process ends without it.
 
@@ -1963,7 +2001,11 @@ class TestSqliteReasons:
         hook = ws.hook(
             """
             import sqlite3
-            sqlite3.connect(":memory:").execute("SELECT * FROM missing_table")
+            connection = sqlite3.connect(":memory:")
+            try:
+                connection.execute("SELECT * FROM missing_table")
+            finally:
+                connection.close()
             """
         )
         cause = sqlite_error_text(":memory:", "SELECT * FROM missing_table")

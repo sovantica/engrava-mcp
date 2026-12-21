@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "ai.sovantica/engrava",
-  "description": "MindQL queries, hybrid search, and a thought graph - read/write memory for AI agents.",
+  "description": "The memory database for AI agents. Store, search, and query across sessions.",
   "repository": {
     "url": "https://github.com/sovantica/engrava-mcp",
     "source": "github"
   },
-  "version": "0.8.0",
+  "version": "0.8.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "engrava-mcp",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "transport": {
         "type": "stdio"
       },

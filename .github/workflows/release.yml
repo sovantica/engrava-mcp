@@ -5,11 +5,17 @@
 # workflow. There is NO semantic-release here — the version mirrors the engrava
 # library it wraps and is not computed from commit history.
 #
-# The jobs run STRICTLY IN SEQUENCE (guard -> build -> pypi-publish -> verify
-# -> registry-publish). This ordering is load-bearing: the MCP Registry
+# The jobs run STRICTLY IN SEQUENCE (guard -> denylist -> build -> pypi-publish
+# -> verify -> registry-publish). This ordering is load-bearing: the MCP Registry
 # validates that the referenced PyPI package version actually exists, so the
 # registry entry must not be published until the PyPI package is live and
 # visible. Running the two publishes off the same tag in parallel would race.
+#
+# Nothing is published until the tag is on `main` (guard) and the tracked tree,
+# the history, the build output and the generated changelog are free of the
+# private terms held in the PUBLISH_DENYLIST repository secret (denylist, build).
+# Without the secret the scan fails: no secret, no publish. No job in the chain
+# may carry an `if:` or `continue-on-error`.
 #
 # The GitHub Release is published by github-release.yml, called once `verify` has
 # passed, so a Release never announces a version that is not installable. It runs next to
@@ -37,24 +43,68 @@ jobs:
     name: Verify tag is on main
     runs-on: ubuntu-latest
     steps:
+      # Provenance first. Nothing from the tagged tree runs (no pip, no Python) until the
+      # tagged commit is known to be on `main`, and the checkout keeps no credentials.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+      # The ref is spelled in full, so a tag named like a branch cannot change which commit
+      # `main` means here.
+      - name: Assert the tagged commit is reachable from main
+        run: |
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          if git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "OK: $GITHUB_SHA is reachable from origin/main."
+          else
+            echo "::error::Tagged commit $GITHUB_SHA is not on origin/main; refusing to release."
+            exit 1
+          fi
       - name: Assert tag version matches pyproject.toml and server.json
         run: |
           TAG_VERSION="${GITHUB_REF#refs/tags/v}"
           PYPROJECT_VERSION="$(grep -E '^version = ' pyproject.toml | head -1 | sed -E 's/^version = "(.*)"/\1/')"
-          SERVER_VERSION="$(jq -r '.version' server.json)"
-          echo "tag=${TAG_VERSION} pyproject=${PYPROJECT_VERSION} server.json=${SERVER_VERSION}"
+          echo "tag=${TAG_VERSION} pyproject=${PYPROJECT_VERSION}"
           if [ "$TAG_VERSION" != "$PYPROJECT_VERSION" ]; then
             echo "::error::tag v${TAG_VERSION} != pyproject ${PYPROJECT_VERSION}"
             exit 1
           fi
-          if [ "$TAG_VERSION" != "$SERVER_VERSION" ]; then
-            echo "::error::tag v${TAG_VERSION} != server.json ${SERVER_VERSION}"
+          # The registry reads the decoded values of server.json, so every version in it
+          # must be the tag's, and there must be at least one package to carry one. jq -e
+          # reports only the last value it prints, so the file is slurped and must hold
+          # exactly one document: a second document cannot then decide the outcome.
+          if ! jq -e -s --arg v "$TAG_VERSION" '
+              length == 1 and (.[0] | type == "object" and .version == $v
+                and (.packages | type) == "array" and (.packages | length) > 0
+                and all(.packages[]; .version == $v))
+            ' server.json > /dev/null; then
+            echo "::error::server.json is not one document whose version and package versions are ${TAG_VERSION}"
             exit 1
           fi
           echo "OK: tag, pyproject.toml, and server.json all agree on ${TAG_VERSION}."
+      # The scanner reads a file with a NUL or an undecodable byte as binary and checks only
+      # its name, while the Release body and the registry still take the text. A JSON escape
+      # matches only once decoded, and the raw scan cannot see it: server.json has no
+      # backslash, so none is allowed. The UTF-8 check converts to UTF-32: glibc's
+      # UTF-8 to UTF-8 conversion lets a code point above U+10FFFF through, which a
+      # strict decoder (the scanner's) refuses.
+      - name: Assert CHANGELOG.md and server.json are plain text
+        run: |
+          if grep -qF -- '\' server.json; then
+            echo "::error::server.json contains a backslash; escapes are not allowed in it"
+            exit 1
+          fi
+          for file in CHANGELOG.md server.json; do
+            if [ "$(tr -cd '\000' < "$file" | wc -c)" -ne 0 ]; then
+              echo "::error::${file} contains a NUL byte"
+              exit 1
+            fi
+            if ! iconv -f UTF-8 -t UTF-32LE "$file" > /dev/null; then
+              echo "::error::${file} is not valid UTF-8"
+              exit 1
+            fi
+          done
+          echo "OK: CHANGELOG.md and server.json are plain UTF-8 text."
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -139,23 +189,39 @@ jobs:
               sys.exit(1)
           print(f"OK: release minor {tag_minor} matches the engrava range lower bound {range_lower}.")
           PY
-      - name: Fetch main
-        run: git fetch origin refs/heads/main:refs/remotes/origin/main
-      - name: Assert the tagged commit is reachable from main
-        run: |
-          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "OK: $GITHUB_SHA is reachable from origin/main."
-          else
-            echo "::error::Tagged commit $GITHUB_SHA is not on origin/main; refusing to release."
-            exit 1
-          fi
 
   # ---------------------------------------------------------------------------
-  # 2. Build sdist + wheel. Does not need engrava installed.
+  # 2. Private-name scan of the tracked tree and of every commit message,
+  #    against the terms in the PUBLISH_DENYLIST repository secret. It needs
+  #    `guard`, so that a tag outside `main` is rejected before any copy of the
+  #    scanner it carries runs with the secret. The scan is the only step after
+  #    the checkout, and a missing or empty secret fails it.
+  # ---------------------------------------------------------------------------
+  denylist:
+    name: Scan for private names
+    needs: [guard]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan the tree and the history
+        env:
+          PUBLISH_DENYLIST: ${{ secrets.PUBLISH_DENYLIST }}
+        run: python3 scripts/check_publish_denylist.py --tree --history
+
+  # ---------------------------------------------------------------------------
+  # 3. Build sdist + wheel. Does not need engrava installed. Both commands run
+  #    through the scanner's wrapper, which scans what the build generated and
+  #    its output before printing it. The wrapper takes the list out of the
+  #    child's environment, so a build backend fetched by pip never sees it.
   # ---------------------------------------------------------------------------
   build:
     name: Build sdist + wheel
-    needs: [guard]
+    needs: [guard, denylist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -163,9 +229,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build backend
-        run: python -m pip install --upgrade build
+        env:
+          PUBLISH_DENYLIST: ${{ secrets.PUBLISH_DENYLIST }}
+        run: python3 scripts/check_publish_denylist.py --run -- python -m pip install --upgrade build
       - name: Build distributions
-        run: python -m build
+        env:
+          PUBLISH_DENYLIST: ${{ secrets.PUBLISH_DENYLIST }}
+        run: python3 scripts/check_publish_denylist.py --run -- python -m build
       - name: Upload distributions
         uses: actions/upload-artifact@v7
         with:
@@ -174,7 +244,7 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 3. Publish to PyPI via OIDC Trusted Publishing (no API token).
+  # 4. Publish to PyPI via OIDC Trusted Publishing (no API token).
   #    `environment: pypi` + `id-token: write` are both mandatory: the PyPI
   #    pending Trusted Publisher is bound to workflow `release.yml` + env `pypi`.
   # ---------------------------------------------------------------------------
@@ -195,7 +265,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
 
   # ---------------------------------------------------------------------------
-  # 4. Verify the package is actually visible on PyPI before touching the
+  # 5. Verify the package is actually visible on PyPI before touching the
   #    registry. Poll the JSON API with a capped backoff.
   # ---------------------------------------------------------------------------
   verify:
@@ -225,11 +295,13 @@ jobs:
           exit 1
 
   # ---------------------------------------------------------------------------
-  # 5. Publish the server entry to the MCP Registry (DNS auth). Only runs once
+  # 6. Publish the server entry to the MCP Registry (DNS auth). Only runs once
   #    the PyPI package is confirmed live, so the registry's package-existence
   #    validation always passes. The namespace ai.sovantica/* is verified by a
   #    TXT record on the apex of sovantica.ai; the Ed25519 private key is the
-  #    repo secret MCP_DNS_PRIVATE_KEY.
+  #    repo secret MCP_DNS_PRIVATE_KEY. The committed server.json is published
+  #    as it is: `guard` has checked that every version in it is the tag's and
+  #    that it is plain text, and the private-name scan has read the same bytes.
   # ---------------------------------------------------------------------------
   registry-publish:
     name: Publish to MCP Registry
@@ -240,11 +312,6 @@ jobs:
       - name: Install mcp-publisher
         run: |
           curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
-      - name: Sync server.json version to the release tag
-        run: |
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          jq --arg v "$VERSION" '.version = $v | (.packages[] | .version) = $v' server.json > server.tmp
-          mv server.tmp server.json
       - name: Authenticate to MCP Registry (DNS)
         run: ./mcp-publisher login dns --domain sovantica.ai --private-key "$MCP_DNS_PRIVATE_KEY"
         env:
@@ -253,7 +320,7 @@ jobs:
         run: ./mcp-publisher publish
 
   # ---------------------------------------------------------------------------
-  # 6. Publish the GitHub Release. Needs only `verify`: the version is on PyPI.
+  # 7. Publish the GitHub Release. Needs only `verify`: the version is on PyPI.
   # ---------------------------------------------------------------------------
   github-release:
     name: Publish the GitHub Release
@@ -263,3 +330,4 @@ jobs:
       tag: ${{ github.ref_name }}
     secrets:
       ENGRAVA_RELEASE_APP_PRIVATE_KEY: ${{ secrets.ENGRAVA_RELEASE_APP_PRIVATE_KEY }}
+      PUBLISH_DENYLIST: ${{ secrets.PUBLISH_DENYLIST }}

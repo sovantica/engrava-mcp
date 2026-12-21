@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "engrava-mcp"
-version = "0.8.0"
+version = "0.8.1"
 description = "Model Context Protocol server for Engrava - expose an agent memory database to any MCP client over stdio."
 readme = "README.md"
 # SPDX license expression (PEP 639), not the deprecated {text = "MIT"} table: setuptools marks
@@ -146,6 +146,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004", "D", "SLF001", "PT011", "B017", "FBT", "PLC0415", "ARG001", "ARG002"]
+# A standalone command line tool, run as `python scripts/check_publish_denylist.py`, not part of an
+# importable package (INP001), whose sanitized output is written with print (T201).
+"scripts/check_publish_denylist.py" = ["INP001", "T201"]
 
 [tool.mypy]
 strict = true
@@ -192,4 +195,12 @@ markers = [
     "slow: over 5 seconds of wall clock; orthogonal to level",
     "docs_release: needs the release tags and Node; runs in the release-notes job",
     "installer: runs installers against a local index and the PyTorch and PyPI hosts",
+]
+# A resource a test leaves open is a failed run, not a line in the warnings summary. The
+# interpreter finalises an unclosed object from its destructor, where an exception cannot
+# propagate, so pytest reports a ResourceWarning raised there as an unraisable-exception
+# warning and not as the original; both are turned into errors.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
 ]

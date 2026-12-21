@@ -120,7 +120,7 @@ def sequence_defs(wh: Wheelhouse) -> dict[str, SequenceDef]:
             0,
             {"initial": {**initial, "engrava": (wh.engrava_old.name,)}},
         ),
-        "m1-paired": SequenceDef(0, {"initial": initial}),
+        "m1_paired": SequenceDef(0, {"initial": initial}),
         "m2": SequenceDef(
             0,
             {"initial": {**initial, "engrava": (wh.engrava_0_7.name, wh.paired_engrava.name)}},

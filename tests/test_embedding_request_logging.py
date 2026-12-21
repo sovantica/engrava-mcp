@@ -149,6 +149,7 @@ def fake_embeddings_server() -> Iterator[int]:
     finally:
         server.shutdown()
         thread.join()
+        server.server_close()
 
 
 def _embeddings_config(*, db_path: Path, port: int) -> str:

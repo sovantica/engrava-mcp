@@ -12,6 +12,13 @@
 # same entries as the notes regenerated from the commits.
 #
 # Only the release app token can write. The workflow itself holds `contents: read`.
+#
+# The job carries its own private-name gate, because a manual run has no `release.yml`
+# upstream of it. Before the release app token exists, it takes the tag through a pattern,
+# checks out exactly that tag, checks with inline steps (trusted workflow code, not a script
+# from the tag) that the checkout is the tag's commit, is on `main` and has a plain-text
+# CHANGELOG.md, and only then runs the scanner from that tree with the PUBLISH_DENYLIST
+# secret. A missing or empty secret fails the scan.
 name: GitHub Release
 
 on:
@@ -23,6 +30,8 @@ on:
         type: string
     secrets:
       ENGRAVA_RELEASE_APP_PRIVATE_KEY:
+        required: true
+      PUBLISH_DENYLIST:
         required: true
   workflow_dispatch:
     inputs:
@@ -43,11 +52,51 @@ jobs:
     name: Publish the GitHub Release
     runs-on: ubuntu-latest
     steps:
+      # The tag is data. It reaches the shell through the environment and is matched before
+      # anything is checked out.
+      - name: Check the tag has the form of a release
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the tag is not of the form vX.Y.Z"
+            exit 1
+          fi
+      # Exactly the requested tag, with every tag and branch visible: the scanner reads local
+      # refs, and the provenance step compares against `origin/main`.
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Check the tag is a release commit on main with a plain-text changelog
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          head_commit="$(git rev-parse --verify HEAD)"
+          if [ "$tag_commit" != "$head_commit" ]; then
+            echo "::error::the checkout is not the commit of the requested tag"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$head_commit" refs/remotes/origin/main; then
+            echo "::error::the tagged commit is not on origin/main; refusing to release"
+            exit 1
+          fi
+          if [ "$(tr -cd '\000' < CHANGELOG.md | wc -c)" -ne 0 ]; then
+            echo "::error::CHANGELOG.md contains a NUL byte"
+            exit 1
+          fi
+          # UTF-32 as the target: UTF-8 to UTF-8 lets a code point above U+10FFFF through.
+          if ! iconv -f UTF-8 -t UTF-32LE CHANGELOG.md > /dev/null; then
+            echo "::error::CHANGELOG.md is not valid UTF-8"
+            exit 1
+          fi
+      - name: Scan the tree and the history for private names
+        env:
+          PUBLISH_DENYLIST: ${{ secrets.PUBLISH_DENYLIST }}
+        run: python3 scripts/check_publish_denylist.py --tree --history
       - name: Setup Node
         uses: actions/setup-node@v7
         with:

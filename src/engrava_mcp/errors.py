@@ -1098,7 +1098,10 @@ async def _post_write_read_back(
 
     Returns:
         The outcome that applies. A read that raises is an outcome, not an
-        exception, except cancellation, which propagates.
+        exception, except cancellation, which propagates. So is a stored
+        ``metadata_json`` that decodes but is nested too deeply to encode again for
+        the comparison: :data:`_PostWriteOutcome.READ_FAILED`, as for one that
+        cannot be decoded.
 
     """
     try:
@@ -1115,7 +1118,13 @@ async def _post_write_read_back(
             decoded = _decode_metadata_column(stored["metadata_json"])
             if decoded is None:
                 return _PostWriteOutcome.READ_FAILED
-            holds.append(_same_json(decoded, value))
+            try:
+                holds.append(_same_json(decoded, value))
+            except RecursionError:
+                # Decoded, but nested too deeply to encode again (CPython 3.14 decodes
+                # deeper than it encodes): the stored value cannot be compared, which is
+                # a read that failed, the same as one that cannot be decoded.
+                return _PostWriteOutcome.READ_FAILED
         else:
             holds.append(_holds(stored[field], value))
     return _PostWriteOutcome.MATCHES if all(holds) else _PostWriteOutcome.MISMATCH
@@ -1183,6 +1192,10 @@ def _same_json(stored: object, requested: object) -> bool:
 
     Returns:
         ``True`` when both serialise to the same canonical JSON text.
+
+    Raises:
+        RecursionError: If a value is nested too deeply to serialise.  A stored value
+            can be: CPython 3.14 decodes a document nested deeper than it encodes.
 
     """
     return json.dumps(stored, sort_keys=True) == json.dumps(requested, sort_keys=True)

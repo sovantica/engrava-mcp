@@ -117,7 +117,7 @@ def launch_work_is_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
         return stub
 
     monkeypatch.setattr(signal, "signal", forbidden("signal.signal"))
-    monkeypatch.setattr(server._sigint_state, "reset", forbidden("_sigint_state.reset"))
+    monkeypatch.setattr(server._signal_state, "reset", forbidden("_signal_state.reset"))
     monkeypatch.setattr(
         server, "warn_if_engrava_out_of_range", forbidden("warn_if_engrava_out_of_range")
     )

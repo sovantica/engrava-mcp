@@ -739,7 +739,7 @@ class TestImportsMatchTheServer:
         ("old", "new"),
         [
             pytest.param("import traceback\n", "", id="removed"),
-            pytest.param("import os\nimport signal\n", "import signal\nimport os\n", id="swapped"),
+            pytest.param("import os\nimport queue\n", "import queue\nimport os\n", id="swapped"),
             pytest.param("import traceback\n", "import traceback\nimport json\n", id="added"),
         ],
     )

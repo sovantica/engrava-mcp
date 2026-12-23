@@ -654,6 +654,80 @@ async def _shutdown_on_sigint(provider: StoreProvider, resolved: ResolvedStore) 
         os._exit(_SIGINT_EXIT_CODE)
 
 
+#: How the instructions open in both modes: what the store is and when to search it.  A
+#: client may cut long instructions, so when to use the memory comes before the reference.
+_WHEN_TO_SEARCH = (
+    "This server is a memory store that later sessions on the same database can "
+    "search. Unless the user or the project says this store is for something else, "
+    "use it as the user's memory. Before your first answer in a conversation, also "
+    "to a coding question, call search_memory for the user's preferences and the "
+    "topic, and again before answering what the user prefers, decided or said. If "
+    "nothing relevant turns up, try a keyword prefix like invoice* for Invoices. "
+)
+
+
+#: What follows :data:`_WHEN_TO_SEARCH` when the write tools are registered: when to store,
+#: and what to do when a fact changes.
+_WHEN_TO_STORE = (
+    "When the user states a preference, a decision or a fact worth keeping, store it "
+    "with store_thought as one short note, without waiting to be asked, and prefer "
+    "this store to the client's own memory files. Never store passwords, API keys or "
+    "other credentials. When a fact changes, store a new "
+    "thought that says what it replaces, then close the old one with "
+    "invalidate_thought; giving update_thought a new text replaces the old one. "
+)
+
+
+#: The reference on the read tools.  Collapse is in the description of ``search_memory``.
+_READ_REFERENCE = (
+    "Access to an engrava agent-memory store: fetch thoughts, run "
+    "hybrid and keyword search, list thoughts with structured filters "
+    "and pagination, run structured MindQL FIND queries, and read "
+    "store statistics. Hybrid search (search_memory) can also be "
+    "narrowed by thought type, lifecycle status, priority, visibility, "
+    "scope or metadata, and every filter is applied before ranking; "
+    "for an exhaustive unranked listing by "
+    "those fields use list_memory. A scope is a label for organising "
+    "memory, not access control. Read the edges of the memory graph "
+    "with get_edges (the edges connected to a thought) and list_edges "
+    "(browse edges filtered by type, source, metadata or scope). "
+)
+
+
+#: The reference on what else the write tools do, for a server that registers them.
+_WRITE_REFERENCE = "You can also link thoughts with typed edges, and delete thoughts or edges. "
+
+
+#: The reference on the resources and the prompts, which both modes offer.
+_CONTEXT_REFERENCE = (
+    "Read-only resources are also available as attachable "
+    "context: a single thought (engrava://thought/{thought_id}), store "
+    "statistics (engrava://stats), and the most recently written or "
+    "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
+    "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
+    "workflows: summarize_recent_memory, find_related, and "
+    "reflect_on_topic."
+)
+
+
+def _instructions(*, read_only: bool) -> str:
+    """Return the instructions every client receives when it connects.
+
+    Args:
+        read_only: Whether the server registers no write tools.  The text then says
+            nothing about storing or changing a thought.
+
+    Returns:
+        When to use the memory, followed by the reference on what the server offers.
+
+    """
+    if read_only:
+        return _WHEN_TO_SEARCH + _READ_REFERENCE + _CONTEXT_REFERENCE
+    return (
+        _WHEN_TO_SEARCH + _WHEN_TO_STORE + _READ_REFERENCE + _WRITE_REFERENCE + _CONTEXT_REFERENCE
+    )
+
+
 def build_server(
     *,
     handle_sigint: bool = False,
@@ -818,38 +892,7 @@ def build_server(
     server: MCPServer = CuratedMCPServer(
         SERVER_NAME,
         version=_server_version(),
-        instructions=(
-            "Access to an engrava agent-memory store: fetch thoughts, run "
-            "hybrid and keyword search, list thoughts with structured filters "
-            "and pagination, run structured MindQL FIND queries, and read "
-            "store statistics. Hybrid search (search_memory) can also be "
-            "narrowed by thought type, lifecycle status, priority, visibility, "
-            "scope or metadata, and every filter is applied before ranking; "
-            "collapse_key keeps only the best-ranked rows of each unit, after "
-            "every filter, where a thought missing or null at any path of the "
-            'key is its own unit, true and 1 are one unit, "1" is another, '
-            "an object is compared by the compact JSON text SQLite extracts, "
-            "member order kept, so it groups with a string holding exactly "
-            "that compact text, not a spaced one; collapse widens the "
-            "candidate pool and can change the order among units, and a "
-            "bounded pool can return fewer than top_k results while more "
-            "matching units exist; "
-            "for an exhaustive unranked listing by "
-            "those fields use list_memory. A scope is a label for organising "
-            "memory, not access control. Read the edges of the memory graph "
-            "with get_edges (the edges connected to a thought) and list_edges "
-            "(browse edges filtered by type, source, metadata or scope). Unless the "
-            "server is started in "
-            "read-only mode, you can also store new thoughts, update existing "
-            "thoughts, link thoughts with typed edges, and delete thoughts or "
-            "edges. Read-only resources are also available as attachable "
-            "context: a single thought (engrava://thought/{thought_id}), store "
-            "statistics (engrava://stats), and the most recently written or "
-            "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
-            "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
-            "workflows: summarize_recent_memory, find_related, and "
-            "reflect_on_topic."
-        ),
+        instructions=_instructions(read_only=read_only),
         lifespan=lifespan,
     )
     register_resources(server, provider)

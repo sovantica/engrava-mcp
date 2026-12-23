@@ -228,7 +228,10 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         name="search_memory",
         description=(
             "Hybrid ranked search (lexical + vector + recency) over stored "
-            "memory. Returns ranked thought identifiers with scores, each hit's "
+            "memory. Keyword matching has no stemming: invoice does not match "
+            "invoices. If nothing relevant turns up, search again with a keyword "
+            "prefix: invoice* matches invoices and invoiced. "
+            "Returns ranked thought identifiers with scores, each hit's "
             "essence (null when the thought was deleted after ranking or its "
             "record could not be read) and the search backends that were "
             "available. Optionally narrow it by thought type, lifecycle status, "
@@ -251,7 +254,8 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             "a unit's representative is chosen among matching thoughts only, and "
             "a response with collapse_key carries a collapse block with the key "
             "you sent and the depth that ran. A thought missing any path of the "
-            "key is its own unit and is never collapsed with another. Values are "
+            "key is its own unit and is never collapsed with another. A thought "
+            "with null at any path of the key is its own unit too. Values are "
             'compared as SQLite reads them: true and 1 are one unit, "1" is '
             "another, and an object is compared by the compact JSON text SQLite "
             "returns when it extracts it (insignificant whitespace removed, "
@@ -580,6 +584,10 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     @server.tool(
         name="store_thought",
         description=(
+            "Save a preference, decision, fact or other note to the memory store. "
+            "For a preference or a decision leave thought_type out. "
+            "Do not store passwords, API keys, tokens or other credentials: the "
+            "store is an unencrypted file. Store where they are kept instead. "
             "Create a new thought node. Provide its essence (short canonical "
             "text) and full content; optionally set the thought type, "
             "priority, source, confidence, an expiry, metadata, a visibility "
@@ -689,7 +697,11 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
     @server.tool(
         name="update_thought",
         description=(
-            "Update fields of an existing thought by identifier. Only the "
+            "Update fields of an existing thought by identifier. The supplied "
+            "fields replace the stored ones, and no earlier version stays "
+            "searchable. Use it to fix a mistake in a note, in essence and "
+            "content alike. When the fact itself changed, store a new thought "
+            "that says what it replaces. Only the "
             "fields you supply change; omit the rest, or send null, to leave "
             "a field as it is. Can change essence, content, priority, "
             "lifecycle status, confidence, visibility and metadata. metadata "
@@ -848,7 +860,9 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
         description=(
             "Closes the thought's validity window at valid_until, an ISO-8601 "
             "timestamp that you must give (a value without an offset is read as "
-            "UTC). Not a delete: the thought stays stored and readable. No other "
+            "UTC). Not a delete: the thought stays stored and readable. "
+            "search_memory can still return the thought, and the hit does not "
+            "show that it is closed. No other "
             "record's validity is changed (no cascade). A store configured to run "
             "its expiry cleanup on writes may run it during this call. "
             "An earlier valid_until is overwritten. "

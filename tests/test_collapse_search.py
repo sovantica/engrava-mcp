@@ -703,7 +703,7 @@ FILE_CALLS: list[dict[str, Any]] = [
 ]
 
 
-#: Facts the server instructions and the implementation docstring must both state.
+#: Facts the implementation docstring must state, and a client must be able to read.
 UNIT_FACTS = [
     "keeps only the best-ranked rows of each unit",
     "after every filter",
@@ -716,20 +716,55 @@ UNIT_FACTS = [
 ]
 
 
+#: Each fact of :data:`UNIT_FACTS`, and how the description of ``search_memory`` states it.
+DESCRIPTION_FACTS = {
+    "keeps only the best-ranked rows of each unit": (
+        "Set collapse_key to keep only the best-ranked rows of each unit"
+    ),
+    "after every filter": "Collapse runs after every filter",
+    "a thought missing or null at any path of the key is its own unit": (
+        "A thought missing any path of the key is its own unit and is never collapsed with "
+        "another. A thought with null at any path of the key is its own unit too."
+    ),
+    'true and 1 are one unit, "1" is another': 'true and 1 are one unit, "1" is another',
+    "an object is compared by the compact JSON text SQLite extracts, member order kept": (
+        "an object is compared by the compact JSON text SQLite returns when it extracts it "
+        "(insignificant whitespace removed, member order kept)"
+    ),
+    "groups with a string holding exactly that compact text, not a spaced one": (
+        "an object is one unit with a string equal to that compact text but not with a string "
+        "holding the text with spaces"
+    ),
+    "widens the candidate pool and can change the order among units": (
+        "setting it widens the candidate pool, which can rescale the keyword scores and change "
+        "the order among units"
+    ),
+    "a bounded pool can return fewer than top_k results while more matching units exist": (
+        "Collapse fills freed slots only from that bounded pool, so a collapsed search can "
+        "return fewer than top_k results while more matching thoughts or distinct units exist"
+    ),
+}
+
+
 def _flat(text: str) -> str:
     """Collapse whitespace and drop Markdown and reST backticks."""
     return " ".join(text.replace("`", "").split())
 
 
-@pytest.mark.parametrize("fact", UNIT_FACTS)
-def test_the_server_instructions_state_each_collapse_fact(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fact: str
-) -> None:
-    """The instructions every client receives say what collapse does and where it stops."""
-    monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "instructions.db"))
-    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
-    monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
-    assert fact in _flat(build_server().instructions or "")
+def test_the_description_covers_every_collapse_fact() -> None:
+    """No fact is left out of the wordings checked below."""
+    assert list(DESCRIPTION_FACTS) == UNIT_FACTS
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["read-write", "read-only"])
+@pytest.mark.parametrize("fact", DESCRIPTION_FACTS)
+async def test_the_description_states_each_collapse_fact(fact: str, read_only: bool) -> None:
+    """The description of ``search_memory`` says it, in both modes."""
+    from tests.scope_support import client_for
+
+    async with open_memory_store() as store, client_for(store, read_only=read_only) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+    assert DESCRIPTION_FACTS[fact] in _flat(tools["search_memory"].description or "")
 
 
 @pytest.mark.parametrize("fact", UNIT_FACTS)

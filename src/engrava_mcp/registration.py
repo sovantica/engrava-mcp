@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
 from engrava import (
     ActionStatus,
@@ -187,12 +187,268 @@ _WRITE_DESTRUCTIVE_REPEATED = ToolAnnotations(
 )
 
 
+# Two sets of texts are kept because a user can turn the unprompted use of the memory off
+# (``ENGRAVA_MCP_PROACTIVE``).  The first set, with the instructions that go with it, asks an
+# assistant to use the memory by itself.  The second is what release 0.8.1 served, word for word,
+# and does not ask.  A set is served whole: how an assistant behaves with a mixture of the two is
+# not known.
+class _ToolTexts(NamedTuple):
+    """The descriptions of the tools whose text depends on ``ENGRAVA_MCP_PROACTIVE``."""
+
+    search_memory: str
+    store_thought: str
+    update_thought: str
+    invalidate_thought: str
+
+
+#: What the tools say when the server asks the assistant to use the memory by itself.
+_PROACTIVE_TEXTS = _ToolTexts(
+    search_memory=(
+        "Hybrid ranked search (lexical + vector + recency) over stored "
+        "memory. Keyword matching has no stemming: invoice does not match "
+        "invoices. If nothing relevant turns up, search again with a keyword "
+        "prefix: invoice* matches invoices and invoiced. "
+        "Returns ranked thought identifiers with scores, each hit's "
+        "essence (null when the thought was deleted after ranking or its "
+        "record could not be read) and the search backends that were "
+        "available. Optionally narrow it by thought type, lifecycle status, "
+        "priority, visibility, scopes, or metadata (metadata_equals and "
+        "metadata_in, which map a field path such as source.kind to a value "
+        "or a list of values). Every filter is applied before ranking, so "
+        "top_k returns up to that many matching thoughts, and without "
+        "collapse a short list means fewer matching thoughts ranked; a "
+        "filtered response carries a "
+        "filtered block that repeats the filters you sent. One limit: "
+        "keyword (BM25) scores are computed over the whole store, so a "
+        "thought a filter excludes can still change an included thought's "
+        "keyword score, and with it which included thoughts are returned and "
+        "in what order; it never appears in the results. "
+        f"{_SCOPE_IS_A_LABEL} "
+        "Set collapse_key to keep only the best-ranked rows of each unit, a "
+        "unit being the thoughts that hold the same value at every path of "
+        "the key, and collapse_max_per_unit to keep more than one row per "
+        "unit (it needs collapse_key). Collapse runs after every filter, so "
+        "a unit's representative is chosen among matching thoughts only, and "
+        "a response with collapse_key carries a collapse block with the key "
+        "you sent and the depth that ran. A thought missing any path of the "
+        "key is its own unit and is never collapsed with another. A thought "
+        "with null at any path of the key is its own unit too. Values are "
+        'compared as SQLite reads them: true and 1 are one unit, "1" is '
+        "another, and an object is compared by the compact JSON text SQLite "
+        "returns when it extracts it (insignificant whitespace removed, "
+        "member order kept), so the same keys in another order are two "
+        "units, and an object is one unit with a string equal to that "
+        "compact text but not with a string holding the text with spaces. "
+        "Collapse is not a filter: it never changes which thoughts are "
+        "eligible, but setting it widens the candidate pool, which can "
+        "rescale the keyword scores and change the order among units, so a "
+        "collapsed result is not always a subset of the uncollapsed one in "
+        "the same order. Collapse fills freed slots only from that bounded "
+        "pool, so a collapsed search can return fewer than top_k results "
+        "while more matching thoughts or distinct units exist. Archived "
+        "thoughts are excluded from ranking by "
+        "default; set include_archived=true to admit them alongside the "
+        "others, or set lifecycle_status=ARCHIVED to search them instead. "
+        "For an exhaustive, unranked, paginated listing by "
+        "those same fields, use list_memory instead. Recency takes part in "
+        "the ranking only when you pass recency_now: an ISO-8601 timestamp "
+        "giving the moment to measure age against (transaction time). "
+        "With recency_now, search also judges expiry at that instant: a "
+        "thought whose expiry falls after it is not excluded by expiry "
+        "(the other filters, such as archived exclusion and the window, "
+        "still apply), and one whose expiry falls before it is hidden. "
+        "Without recency_now, expiry is judged on the server's clock."
+    ),
+    store_thought=(
+        "Save a preference, decision, fact or other note to the memory store. "
+        "For a preference or a decision leave thought_type out. "
+        "Do not store passwords, API keys, tokens or other credentials: the "
+        "store is an unencrypted file. Store where they are kept instead. "
+        "Create a new thought node. Provide its essence (short canonical "
+        "text) and full content; optionally set the thought type, "
+        "priority, source, confidence, an expiry, metadata, a visibility "
+        "and a scope. metadata is a mapping of field names to JSON scalars "
+        "or objects of the same shape, with no lists, and it cannot hold the "
+        "key scope; visibility is private, selective or public, and "
+        "selective when omitted; scope sets the memory scope, the default "
+        "scope when omitted. "
+        f"{_SCOPE_IS_A_LABEL} Returns the created "
+        "thought's identifier, key fields, expires_at (null when the "
+        "thought has no expiry), scope (null for the default scope) and "
+        "visibility. Without expires_after_seconds the thought "
+        "gets the store's configured default expiry, if it has one. With "
+        "deduplicate, an existing thought "
+        "with the same content in the same scope may be returned unchanged, its expiry "
+        "included, and expires_after_seconds is then ignored; its metadata "
+        "and visibility are returned as they are, and the metadata and "
+        "visibility you send are ignored too. The same content in two "
+        "scopes is two thoughts. An expired "
+        "thought is hidden from search_memory, which judges expiry at "
+        "its recency_now when one is given and otherwise on the server's "
+        "clock, and, by default, from list_memory, which judges it on the "
+        "server's clock (include_expired shows it). It is still returned by "
+        "get_thought and by query_memory FIND. It stays stored until "
+        "delete_thought removes it, or until the cleanup pass of the "
+        "memory engine acts on it. That pass runs when the host that "
+        "operates the server calls it, or automatically on writes when "
+        "the store's configuration sets ttl.check_every_n_operations. It "
+        "follows the store's ttl.strategy: delete removes the thought; "
+        "archive, the default, keeps it with lifecycle_status ARCHIVED "
+        "and its expiry cleared, so it no longer counts as expired. No "
+        "tool of this server runs the cleanup pass."
+    ),
+    update_thought=(
+        "Update fields of an existing thought by identifier. The supplied "
+        "fields replace the stored ones, and no earlier version stays "
+        "searchable. Use it to fix a mistake in a note, in essence and "
+        "content alike. When the fact itself changed, store a new thought "
+        "that says what it replaces. Only the "
+        "fields you supply change; omit the rest, or send null, to leave "
+        "a field as it is. Can change essence, content, priority, "
+        "lifecycle status, confidence, visibility and metadata. metadata "
+        "replaces the stored metadata whole and cannot hold the key scope. "
+        "This tool takes no scope argument and keeps the scope the thought "
+        "has, so a metadata change or a clear of metadata leaves the scope "
+        "in place. To remove the confidence or the metadata, name it in "
+        "clear."
+    ),
+    invalidate_thought=(
+        "Closes the thought's validity window at valid_until, an ISO-8601 "
+        "timestamp that you must give (a value without an offset is read as "
+        "UTC). Not a delete: the thought stays stored and readable. "
+        "search_memory can still return the thought, and the hit does not "
+        "show that it is closed. No other "
+        "record's validity is changed (no cascade). A store configured to run "
+        "its expiry cleanup on writes may run it during this call. "
+        "An earlier valid_until is overwritten. "
+        "Calling this again with the earlier value sets it back, but a window "
+        "that was open (no valid_until) cannot be reopened through this "
+        "server. Returns the thought's identifier, valid_from and valid_until."
+    ),
+)
+
+
+#: What the tools say when it does not ask: the texts of release 0.8.1.
+_ON_REQUEST_TEXTS = _ToolTexts(
+    search_memory=(
+        "Hybrid ranked search (lexical + vector + recency) over stored "
+        "memory. Returns ranked thought identifiers with scores, each hit's "
+        "essence (null when the thought was deleted after ranking or its "
+        "record could not be read) and the search backends that were "
+        "available. Optionally narrow it by thought type, lifecycle status, "
+        "priority, visibility, scopes, or metadata (metadata_equals and "
+        "metadata_in, which map a field path such as source.kind to a value "
+        "or a list of values). Every filter is applied before ranking, so "
+        "top_k returns up to that many matching thoughts, and without "
+        "collapse a short list means fewer matching thoughts ranked; a "
+        "filtered response carries a "
+        "filtered block that repeats the filters you sent. One limit: "
+        "keyword (BM25) scores are computed over the whole store, so a "
+        "thought a filter excludes can still change an included thought's "
+        "keyword score, and with it which included thoughts are returned and "
+        "in what order; it never appears in the results. "
+        f"{_SCOPE_IS_A_LABEL} "
+        "Set collapse_key to keep only the best-ranked rows of each unit, a "
+        "unit being the thoughts that hold the same value at every path of "
+        "the key, and collapse_max_per_unit to keep more than one row per "
+        "unit (it needs collapse_key). Collapse runs after every filter, so "
+        "a unit's representative is chosen among matching thoughts only, and "
+        "a response with collapse_key carries a collapse block with the key "
+        "you sent and the depth that ran. A thought missing any path of the "
+        "key is its own unit and is never collapsed with another. Values are "
+        'compared as SQLite reads them: true and 1 are one unit, "1" is '
+        "another, and an object is compared by the compact JSON text SQLite "
+        "returns when it extracts it (insignificant whitespace removed, "
+        "member order kept), so the same keys in another order are two "
+        "units, and an object is one unit with a string equal to that "
+        "compact text but not with a string holding the text with spaces. "
+        "Collapse is not a filter: it never changes which thoughts are "
+        "eligible, but setting it widens the candidate pool, which can "
+        "rescale the keyword scores and change the order among units, so a "
+        "collapsed result is not always a subset of the uncollapsed one in "
+        "the same order. Collapse fills freed slots only from that bounded "
+        "pool, so a collapsed search can return fewer than top_k results "
+        "while more matching thoughts or distinct units exist. Archived "
+        "thoughts are excluded from ranking by "
+        "default; set include_archived=true to admit them alongside the "
+        "others, or set lifecycle_status=ARCHIVED to search them instead. "
+        "For an exhaustive, unranked, paginated listing by "
+        "those same fields, use list_memory instead. Recency takes part in "
+        "the ranking only when you pass recency_now: an ISO-8601 timestamp "
+        "giving the moment to measure age against (transaction time). "
+        "With recency_now, search also judges expiry at that instant: a "
+        "thought whose expiry falls after it is not excluded by expiry "
+        "(the other filters, such as archived exclusion and the window, "
+        "still apply), and one whose expiry falls before it is hidden. "
+        "Without recency_now, expiry is judged on the server's clock."
+    ),
+    store_thought=(
+        "Create a new thought node. Provide its essence (short canonical "
+        "text) and full content; optionally set the thought type, "
+        "priority, source, confidence, an expiry, metadata, a visibility "
+        "and a scope. metadata is a mapping of field names to JSON scalars "
+        "or objects of the same shape, with no lists, and it cannot hold the "
+        "key scope; visibility is private, selective or public, and "
+        "selective when omitted; scope sets the memory scope, the default "
+        "scope when omitted. "
+        f"{_SCOPE_IS_A_LABEL} Returns the created "
+        "thought's identifier, key fields, expires_at (null when the "
+        "thought has no expiry), scope (null for the default scope) and "
+        "visibility. Without expires_after_seconds the thought "
+        "gets the store's configured default expiry, if it has one. With "
+        "deduplicate, an existing thought "
+        "with the same content in the same scope may be returned unchanged, its expiry "
+        "included, and expires_after_seconds is then ignored; its metadata "
+        "and visibility are returned as they are, and the metadata and "
+        "visibility you send are ignored too. The same content in two "
+        "scopes is two thoughts. An expired "
+        "thought is hidden from search_memory, which judges expiry at "
+        "its recency_now when one is given and otherwise on the server's "
+        "clock, and, by default, from list_memory, which judges it on the "
+        "server's clock (include_expired shows it). It is still returned by "
+        "get_thought and by query_memory FIND. It stays stored until "
+        "delete_thought removes it, or until the cleanup pass of the "
+        "memory engine acts on it. That pass runs when the host that "
+        "operates the server calls it, or automatically on writes when "
+        "the store's configuration sets ttl.check_every_n_operations. It "
+        "follows the store's ttl.strategy: delete removes the thought; "
+        "archive, the default, keeps it with lifecycle_status ARCHIVED "
+        "and its expiry cleared, so it no longer counts as expired. No "
+        "tool of this server runs the cleanup pass."
+    ),
+    update_thought=(
+        "Update fields of an existing thought by identifier. Only the "
+        "fields you supply change; omit the rest, or send null, to leave "
+        "a field as it is. Can change essence, content, priority, "
+        "lifecycle status, confidence, visibility and metadata. metadata "
+        "replaces the stored metadata whole and cannot hold the key scope. "
+        "This tool takes no scope argument and keeps the scope the thought "
+        "has, so a metadata change or a clear of metadata leaves the scope "
+        "in place. To remove the confidence or the metadata, name it in "
+        "clear."
+    ),
+    invalidate_thought=(
+        "Closes the thought's validity window at valid_until, an ISO-8601 "
+        "timestamp that you must give (a value without an offset is read as "
+        "UTC). Not a delete: the thought stays stored and readable. No other "
+        "record's validity is changed (no cascade). A store configured to run "
+        "its expiry cleanup on writes may run it during this call. "
+        "An earlier valid_until is overwritten. "
+        "Calling this again with the earlier value sets it back, but a window "
+        "that was open (no valid_until) cannot be reopened through this "
+        "server. Returns the thought's identifier, valid_from and valid_until."
+    ),
+)
+
+
 # C901: the mccabe count is inflated by the nested ``@server.tool`` handler
 # definitions (one trivial delegating wrapper per tool), not by branching logic
 # — this function has a single branch, the read-only guard. Splitting the flat
 # registration list would hurt readability, so the complexity cap is waived here
 # deliberately.
-def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: bool) -> None:  # noqa: C901
+def register_tools(  # noqa: C901
+    server: MCPServer, provider: StoreProvider, *, read_only: bool, proactive: bool = True
+) -> None:
     """Register the MCP tools on a server.
 
     The nine read tools (``get_thought``, ``search_memory``,
@@ -212,8 +468,13 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
             :func:`_read_only_enabled` independently — reading it twice
             lets registration and store-wrapping disagree if the
             environment changes in between.
+        proactive: Whether the server asks the assistant to use the memory by
+            itself.  It selects the text of ``search_memory``, ``store_thought``,
+            ``update_thought`` and ``invalidate_thought`` and changes nothing else.
+            Callers should pass the value the server's instructions were chosen with.
 
     """
+    texts = _PROACTIVE_TEXTS if proactive else _ON_REQUEST_TEXTS
 
     @server.tool(
         name="get_thought",
@@ -226,62 +487,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
 
     @server.tool(
         name="search_memory",
-        description=(
-            "Hybrid ranked search (lexical + vector + recency) over stored "
-            "memory. Keyword matching has no stemming: invoice does not match "
-            "invoices. If nothing relevant turns up, search again with a keyword "
-            "prefix: invoice* matches invoices and invoiced. "
-            "Returns ranked thought identifiers with scores, each hit's "
-            "essence (null when the thought was deleted after ranking or its "
-            "record could not be read) and the search backends that were "
-            "available. Optionally narrow it by thought type, lifecycle status, "
-            "priority, visibility, scopes, or metadata (metadata_equals and "
-            "metadata_in, which map a field path such as source.kind to a value "
-            "or a list of values). Every filter is applied before ranking, so "
-            "top_k returns up to that many matching thoughts, and without "
-            "collapse a short list means fewer matching thoughts ranked; a "
-            "filtered response carries a "
-            "filtered block that repeats the filters you sent. One limit: "
-            "keyword (BM25) scores are computed over the whole store, so a "
-            "thought a filter excludes can still change an included thought's "
-            "keyword score, and with it which included thoughts are returned and "
-            "in what order; it never appears in the results. "
-            f"{_SCOPE_IS_A_LABEL} "
-            "Set collapse_key to keep only the best-ranked rows of each unit, a "
-            "unit being the thoughts that hold the same value at every path of "
-            "the key, and collapse_max_per_unit to keep more than one row per "
-            "unit (it needs collapse_key). Collapse runs after every filter, so "
-            "a unit's representative is chosen among matching thoughts only, and "
-            "a response with collapse_key carries a collapse block with the key "
-            "you sent and the depth that ran. A thought missing any path of the "
-            "key is its own unit and is never collapsed with another. A thought "
-            "with null at any path of the key is its own unit too. Values are "
-            'compared as SQLite reads them: true and 1 are one unit, "1" is '
-            "another, and an object is compared by the compact JSON text SQLite "
-            "returns when it extracts it (insignificant whitespace removed, "
-            "member order kept), so the same keys in another order are two "
-            "units, and an object is one unit with a string equal to that "
-            "compact text but not with a string holding the text with spaces. "
-            "Collapse is not a filter: it never changes which thoughts are "
-            "eligible, but setting it widens the candidate pool, which can "
-            "rescale the keyword scores and change the order among units, so a "
-            "collapsed result is not always a subset of the uncollapsed one in "
-            "the same order. Collapse fills freed slots only from that bounded "
-            "pool, so a collapsed search can return fewer than top_k results "
-            "while more matching thoughts or distinct units exist. Archived "
-            "thoughts are excluded from ranking by "
-            "default; set include_archived=true to admit them alongside the "
-            "others, or set lifecycle_status=ARCHIVED to search them instead. "
-            "For an exhaustive, unranked, paginated listing by "
-            "those same fields, use list_memory instead. Recency takes part in "
-            "the ranking only when you pass recency_now: an ISO-8601 timestamp "
-            "giving the moment to measure age against (transaction time). "
-            "With recency_now, search also judges expiry at that instant: a "
-            "thought whose expiry falls after it is not excluded by expiry "
-            "(the other filters, such as archived exclusion and the window, "
-            "still apply), and one whose expiry falls before it is hidden. "
-            "Without recency_now, expiry is judged on the server's clock."
-        ),
+        description=texts.search_memory,
         annotations=_READ_ONLY,
     )
     async def search_memory(
@@ -583,44 +789,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
 
     @server.tool(
         name="store_thought",
-        description=(
-            "Save a preference, decision, fact or other note to the memory store. "
-            "For a preference or a decision leave thought_type out. "
-            "Do not store passwords, API keys, tokens or other credentials: the "
-            "store is an unencrypted file. Store where they are kept instead. "
-            "Create a new thought node. Provide its essence (short canonical "
-            "text) and full content; optionally set the thought type, "
-            "priority, source, confidence, an expiry, metadata, a visibility "
-            "and a scope. metadata is a mapping of field names to JSON scalars "
-            "or objects of the same shape, with no lists, and it cannot hold the "
-            "key scope; visibility is private, selective or public, and "
-            "selective when omitted; scope sets the memory scope, the default "
-            "scope when omitted. "
-            f"{_SCOPE_IS_A_LABEL} Returns the created "
-            "thought's identifier, key fields, expires_at (null when the "
-            "thought has no expiry), scope (null for the default scope) and "
-            "visibility. Without expires_after_seconds the thought "
-            "gets the store's configured default expiry, if it has one. With "
-            "deduplicate, an existing thought "
-            "with the same content in the same scope may be returned unchanged, its expiry "
-            "included, and expires_after_seconds is then ignored; its metadata "
-            "and visibility are returned as they are, and the metadata and "
-            "visibility you send are ignored too. The same content in two "
-            "scopes is two thoughts. An expired "
-            "thought is hidden from search_memory, which judges expiry at "
-            "its recency_now when one is given and otherwise on the server's "
-            "clock, and, by default, from list_memory, which judges it on the "
-            "server's clock (include_expired shows it). It is still returned by "
-            "get_thought and by query_memory FIND. It stays stored until "
-            "delete_thought removes it, or until the cleanup pass of the "
-            "memory engine acts on it. That pass runs when the host that "
-            "operates the server calls it, or automatically on writes when "
-            "the store's configuration sets ttl.check_every_n_operations. It "
-            "follows the store's ttl.strategy: delete removes the thought; "
-            "archive, the default, keeps it with lifecycle_status ARCHIVED "
-            "and its expiry cleared, so it no longer counts as expired. No "
-            "tool of this server runs the cleanup pass."
-        ),
+        description=texts.store_thought,
         annotations=_WRITE,
     )
     async def store_thought(
@@ -696,21 +865,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
 
     @server.tool(
         name="update_thought",
-        description=(
-            "Update fields of an existing thought by identifier. The supplied "
-            "fields replace the stored ones, and no earlier version stays "
-            "searchable. Use it to fix a mistake in a note, in essence and "
-            "content alike. When the fact itself changed, store a new thought "
-            "that says what it replaces. Only the "
-            "fields you supply change; omit the rest, or send null, to leave "
-            "a field as it is. Can change essence, content, priority, "
-            "lifecycle status, confidence, visibility and metadata. metadata "
-            "replaces the stored metadata whole and cannot hold the key scope. "
-            "This tool takes no scope argument and keeps the scope the thought "
-            "has, so a metadata change or a clear of metadata leaves the scope "
-            "in place. To remove the confidence or the metadata, name it in "
-            "clear."
-        ),
+        description=texts.update_thought,
         annotations=_WRITE,
     )
     async def update_thought(
@@ -857,19 +1012,7 @@ def register_tools(server: MCPServer, provider: StoreProvider, *, read_only: boo
 
     @server.tool(
         name="invalidate_thought",
-        description=(
-            "Closes the thought's validity window at valid_until, an ISO-8601 "
-            "timestamp that you must give (a value without an offset is read as "
-            "UTC). Not a delete: the thought stays stored and readable. "
-            "search_memory can still return the thought, and the hit does not "
-            "show that it is closed. No other "
-            "record's validity is changed (no cascade). A store configured to run "
-            "its expiry cleanup on writes may run it during this call. "
-            "An earlier valid_until is overwritten. "
-            "Calling this again with the earlier value sets it back, but a window "
-            "that was open (no valid_until) cannot be reopened through this "
-            "server. Returns the thought's identifier, valid_from and valid_until."
-        ),
+        description=texts.invalidate_thought,
         annotations=_WRITE_DESTRUCTIVE_REPEATED,
     )
     async def invalidate_thought(thought_id: str, valid_until: str) -> dict[str, Any]:

@@ -21,7 +21,7 @@ from mcp import Client
 
 from engrava_mcp import build_server
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
-from engrava_mcp.server import READ_ONLY_ENV_VAR
+from engrava_mcp.server import PROACTIVE_ENV_VAR, READ_ONLY_ENV_VAR
 from tests.inprocess_client import connect_client
 from tests.test_gating import JOURNAL_TOOL_NAMES, WRITE_TOOL_NAMES
 
@@ -116,7 +116,8 @@ PREVIOUS_DESCRIPTIONS: dict[str, str] = json.loads(
 async def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Point the server at an existing empty database.
 
-    ``ENGRAVA_MCP_CONFIG`` and ``ENGRAVA_MCP_READ_ONLY`` are cleared; no other setting is.
+    ``ENGRAVA_MCP_CONFIG``, ``ENGRAVA_MCP_READ_ONLY`` and ``ENGRAVA_MCP_PROACTIVE``, which
+    selects other texts, are cleared; no other setting is.
     """
     path = tmp_path / "memory.db"
     async with open_store(path):
@@ -124,6 +125,7 @@ async def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv(DB_PATH_ENV_VAR, str(path))
     monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
     monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
+    monkeypatch.delenv(PROACTIVE_ENV_VAR, raising=False)
     return path
 
 

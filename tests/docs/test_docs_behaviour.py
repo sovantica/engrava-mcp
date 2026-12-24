@@ -27,6 +27,7 @@ from tests.docs.harness import (
     hermetic_env,
     resolve_in_environment,
     resolve_system_tool,
+    run_to_exit,
 )
 from tests.docs.registry import example, repo_discoveries
 from tests.docs.support import READ_TOOLS, WRITE_TOOLS, thought_count
@@ -36,6 +37,16 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 pytestmark = pytest.mark.integration
+
+#: The instructions of a server that does not ask, as release 0.8.1 sent them.
+OFF_INSTRUCTIONS = (
+    Path(__file__).resolve().parents[1]
+    / "data"
+    / "served_texts"
+    / "proactive_off"
+    / "read_write"
+    / "instructions.txt"
+).read_text(encoding="utf-8")
 
 ADVERTISED_RESOURCE_TEMPLATES = "resources/templates/list"
 
@@ -128,6 +139,35 @@ def test_the_database_variable_alone_gives_text_search_the_graph_and_find_but_no
         }
         assert _found(process, "search_memory", "query_text", "espresso") == [first]
         assert _found(process, "search_memory", "query_text", "caffeinated beverage") == []
+        assert process.close() == 0
+
+
+def test_other_forms_of_a_word_are_not_matched_and_a_prefix_finds_them(
+    tmp_path: Path,
+) -> None:
+    """Without a provider "deploy" misses "deploys" and "deployments"; ``deploy*`` finds both.
+
+    A word of the same meaning finds nothing either: that needs an embedding provider, and none is
+    configured here.
+    """
+    assert (
+        'Other forms of a word are not matched: "deploy" does not find a note that says "deploys" '
+        'or "deployments". The prefix `deploy*` does, and so can search by meaning, which needs an '
+        "embedding provider."
+    ) in example("I15a.db.file.cell").text
+    prefix = example("I15a.db.prefix").text
+    assert prefix == "deploy*"
+    variables = {example("I15a.db").text: str(tmp_path / "memory.db")}
+    with _server(tmp_path, "forms", variables) as process:
+        process.initialize()
+        verb = _store(process, "the team deploys on friday")
+        noun = _store(process, "two deployments last week")
+        for tool, key in (("search_memory", "query_text"), ("search_keywords", "query")):
+            assert _found(process, tool, key, "deploy") == [], tool
+            assert _found(process, tool, key, "deploys") == [verb], tool
+            assert _found(process, tool, key, "deployments") == [noun], tool
+            assert set(_found(process, tool, key, prefix)) == {verb, noun}, tool
+            assert _found(process, tool, key, "release") == [], tool
         assert process.close() == 0
 
 
@@ -368,6 +408,107 @@ def test_auto_embed_is_off_by_default_so_search_by_meaning_cannot_find_a_stored_
 # ----- what the assistant is asked to do on its own ----------------------------------------------
 
 
+def _section_links(text: str) -> list[str]:
+    """The sections of the README a text links to; each must be one of its headings."""
+    headings = [item for item in repo_discoveries()["README.md"].items if "heading" in item.key]
+    anchors = {re.sub(r"[^a-z0-9 -]", "", h.text.lower()).replace(" ", "-") for h in headings}
+    links = re.findall(r"\]\(#([^)]+)\)", text)
+    assert set(links) <= anchors
+    return links
+
+
+def _asks(instructions: str) -> bool:
+    """Whether the instructions ask for the memory to be used; they are one text or the other."""
+    if instructions.startswith(f"{SEARCH_PART} {STORE_PART} "):
+        return True
+    assert instructions == OFF_INSTRUCTIONS
+    return False
+
+
+def test_the_option_added_to_the_claude_code_command_stops_the_server_asking(
+    tmp_path: Path,
+) -> None:
+    """The documented option, put before the ``--`` of the one-liner, reaches the server.
+
+    The commands are not run, as that needs the Claude Code CLI.  The one that removes a server
+    has the scope and the name of the one that adds it; the variables are read from the one that
+    adds it, and the server is started with them, on a database of the case.
+    """
+    bullet = example("A1.off").text
+    assert _section_links(bullet) == ["connect-your-client"]
+    assert (
+        " If Claude Code already has the server, first remove it, with the scope it was added with "
+        "(`claude mcp remove --scope user engrava`), then add it again. "
+    ) in bullet
+    variable, value = example("A1.off.var").text, example("A1.off.value").text
+    command = example("R10.c1").argv
+    separator = command.index("--")
+    added = example("A1.off.option").text.split()
+    options = [*command[3:separator], *added]
+    scope_and_name = options[:3]
+    assert example("A1.off.remove").text.split() == ["claude", "mcp", "remove", *scope_and_name]
+    given = [options[at + 1] for at, word in enumerate(options) if word == "-e"]
+    variables = dict(assignment.split("=", 1) for assignment in given)
+    assert variables == {
+        example("I15a.db").text: example("R11.path").text,
+        variable: value,
+    }
+    variables[example("I15a.db").text] = str(tmp_path / "memory.db")
+    with _server(tmp_path, "off", variables) as process:
+        assert not _asks(process.initialize()["instructions"])
+        assert set(process.list_tool_names()) == READ_TOOLS | WRITE_TOOLS
+        assert process.close() == 0
+
+
+def test_with_the_setting_off_the_server_says_nothing_about_credentials(tmp_path: Path) -> None:
+    """The bullet says what else is lost: the texts no longer forbid storing credentials."""
+    assert (
+        " The server then does not ask your assistant to use the memory by itself, and no longer "
+        "tells it not to store credentials. "
+    ) in example("A1.off").text
+    variables = {example("I15a.db").text: str(tmp_path / "memory.db")}
+    said = {}
+    for name, extra in (
+        ("on", {}),
+        ("off", {example("A1.off.var").text: example("A1.off.value").text}),
+    ):
+        with _server(tmp_path, name, {**variables, **extra}) as process:
+            instructions = process.initialize()["instructions"]
+            tools = process.request("tools/list")["result"]["tools"]
+            texts = " ".join([instructions, *(tool["description"] for tool in tools)])
+            said[name] = "credentials" in texts
+            assert process.close() == 0
+    assert said == {"on": True, "off": False}
+
+
+@pytest.mark.parametrize("ref", ["I15.pro.0", "I15.pro.false", "I15.pro.no"])
+def test_each_documented_value_stops_the_server_asking(ref: str, tmp_path: Path) -> None:
+    """Every value of the table's row does, and without the variable the server asks."""
+    cell = example("I15.pro.0.cell").text
+    assert ": the server does not ask your assistant to use the memory by itself. " in cell
+    assert "On when not set; " in cell
+    variables = {example("I15a.db").text: str(tmp_path / "memory.db")}
+    chosen = {example("I15a.proactive").text: example(ref).text}
+    for name, extra, asks in (("unset", {}, True), ("set", chosen, False)):
+        with _server(tmp_path, name, {**variables, **extra}) as process:
+            assert _asks(process.initialize()["instructions"]) is asks
+            assert process.close() == 0
+
+
+def test_a_value_the_server_does_not_know_stops_the_start(tmp_path: Path) -> None:
+    """``off`` is not one of the values: status 1, the variable named and no database created."""
+    assert example("I15.pro.0.cell").text.endswith(
+        " a value the server does not know stops the start."
+    )
+    variable = example("I15a.proactive").text
+    database = tmp_path / "memory.db"
+    env = hermetic_env(tmp_path / "home", {example("I15a.db").text: str(database), variable: "off"})
+    ended = run_to_exit([resolve_in_environment("engrava-mcp", env)], env, tmp_path / "cwd")
+    assert not database.exists()
+    assert ended.stderr.startswith(f"engrava-mcp: {variable} is set to a value it does not accept.")
+    assert ended.returncode == 1
+
+
 def test_the_server_asks_for_a_search_and_for_notes_and_to_be_preferred(tmp_path: Path) -> None:
     """The section says what a client receives when it connects, whole sentences compared.
 
@@ -388,11 +529,8 @@ def test_the_server_asks_for_a_search_and_for_notes_and_to_be_preferred(tmp_path
         "from 0.8.2 the server asks your assistant to search this memory and store in it without "
         "waiting to be asked"
     ) in upgrade
-    headings = [item for item in repo_discoveries()["README.md"].items if "heading" in item.key]
-    anchors = {re.sub(r"[^a-z0-9 -]", "", h.text.lower()).replace(" ", "-") for h in headings}
-    links = re.findall(r"\]\(#([^)]+)\)", upgrade)
-    assert links == ["what-your-assistant-does-on-its-own"]
-    assert set(links) <= anchors
+    assert " Set `ENGRAVA_MCP_PROACTIVE` to `false` if you do not want that " in upgrade
+    assert _section_links(upgrade) == ["what-your-assistant-does-on-its-own"]
     variables = {example("I15a.db").text: str(tmp_path / "memory.db")}
     with _server(tmp_path, "asks", variables) as process:
         instructions = process.initialize()["instructions"]

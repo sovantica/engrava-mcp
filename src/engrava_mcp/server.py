@@ -106,6 +106,12 @@ read-only view of it, so a read never stages a write of its own either, includin
 a deferred access-count update a store with access tracking on would otherwise
 buffer and flush on close.
 
+The instructions ask the assistant to use the memory by itself.  With
+:data:`PROACTIVE_ENV_VAR` set to ``0``, ``false`` or ``no`` the server sends the
+instructions of release 0.8.1 instead, which do not ask, and the descriptions of four
+tools change with them to those of that release; the tools and everything they do stay
+the same.
+
 Four read-only *resources* round out the surface.  Where tools are
 *invoked*, resources are addressable ``engrava://`` URIs that clients
 surface as attachable context:
@@ -175,6 +181,7 @@ from engrava import ReadOnlyEngrava
 
 from engrava_mcp._compat import warn_if_engrava_out_of_range
 from engrava_mcp.config import (
+    _PROACTIVE_VALUE_NOT_ACCEPTED,
     _READ_ONLY_VALUE_NOT_ACCEPTED,
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
@@ -183,6 +190,7 @@ from engrava_mcp.config import (
     _active_route,
     _describe_resolution_failure,
     _known_database_path,
+    _proactive_enabled,
     _read_only_enabled,
     _resolve_route,
     _startup_failure_marker,
@@ -245,6 +253,7 @@ from engrava_mcp.prompts import (
 )
 from engrava_mcp.provider import (
     DEBUG_ENV_VAR,
+    PROACTIVE_ENV_VAR,
     READ_ONLY_ENV_VAR,
     READ_ONLY_TRUTHY_VALUES,
     StoreProvider,
@@ -315,6 +324,7 @@ __all__ = [
     "MAX_PAGE_LIMIT",
     "MAX_TOP_K",
     "METADATA_FIELD_NAME_PATTERN",
+    "PROACTIVE_ENV_VAR",
     "READ_ONLY_ENV_VAR",
     "READ_ONLY_TRUTHY_VALUES",
     "RESOURCE_MIME_TYPE",
@@ -370,6 +380,7 @@ __all__ = [
     "_metadata_filter",
     "_metadata_path",
     "_on_signal",
+    "_proactive_enabled",
     "_query_declares_find",
     "_quiet_http_client_logging",
     "_read_only_enabled",
@@ -786,17 +797,58 @@ _CONTEXT_REFERENCE = (
 )
 
 
-def _instructions(*, read_only: bool) -> str:
+#: The instructions of a server that does not ask the assistant to use the memory by itself:
+#: the text of release 0.8.1, the same in both modes.  It goes with the tool descriptions in
+#: ``engrava_mcp.registration._ON_REQUEST_TEXTS``; the comment there says why both are kept.
+_ON_REQUEST_INSTRUCTIONS = (
+    "Access to an engrava agent-memory store: fetch thoughts, run "
+    "hybrid and keyword search, list thoughts with structured filters "
+    "and pagination, run structured MindQL FIND queries, and read "
+    "store statistics. Hybrid search (search_memory) can also be "
+    "narrowed by thought type, lifecycle status, priority, visibility, "
+    "scope or metadata, and every filter is applied before ranking; "
+    "collapse_key keeps only the best-ranked rows of each unit, after "
+    "every filter, where a thought missing or null at any path of the "
+    'key is its own unit, true and 1 are one unit, "1" is another, '
+    "an object is compared by the compact JSON text SQLite extracts, "
+    "member order kept, so it groups with a string holding exactly "
+    "that compact text, not a spaced one; collapse widens the "
+    "candidate pool and can change the order among units, and a "
+    "bounded pool can return fewer than top_k results while more "
+    "matching units exist; "
+    "for an exhaustive unranked listing by "
+    "those fields use list_memory. A scope is a label for organising "
+    "memory, not access control. Read the edges of the memory graph "
+    "with get_edges (the edges connected to a thought) and list_edges "
+    "(browse edges filtered by type, source, metadata or scope). Unless the "
+    "server is started in "
+    "read-only mode, you can also store new thoughts, update existing "
+    "thoughts, link thoughts with typed edges, and delete thoughts or "
+    "edges. Read-only resources are also available as attachable "
+    "context: a single thought (engrava://thought/{thought_id}), store "
+    "statistics (engrava://stats), and the most recently written or "
+    "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
+    "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
+    "workflows: summarize_recent_memory, find_related, and "
+    "reflect_on_topic."
+)
+
+
+def _instructions(*, read_only: bool, proactive: bool) -> str:
     """Return the instructions every client receives when it connects.
 
     Args:
-        read_only: Whether the server registers no write tools.  The text then says
-            nothing about storing or changing a thought.
+        read_only: Whether the server registers no write tools.  The proactive text then
+            says nothing about storing or changing a thought.
+        proactive: Whether the text asks the assistant to use the memory by itself.
 
     Returns:
-        When to use the memory, followed by the reference on what the server offers.
+        When to use the memory, followed by the reference on what the server offers; or
+        :data:`_ON_REQUEST_INSTRUCTIONS`, the reference alone, when ``proactive`` is false.
 
     """
+    if not proactive:
+        return _ON_REQUEST_INSTRUCTIONS
     if read_only:
         return _WHEN_TO_SEARCH + _READ_REFERENCE + _CONTEXT_REFERENCE
     return (
@@ -820,8 +872,12 @@ def build_server(
     :meth:`~engrava_mcp.config.ResolvedStore.aclose` for what that bound is
     on every launch route. The read tools, the resources, and the prompts
     are always registered; the write tools are registered unless
-    :func:`_read_only_enabled` reports a read-only deployment. Also quiets
-    the ``httpx`` and ``httpcore`` loggers (see
+    :func:`_read_only_enabled` reports a read-only deployment. The instructions
+    ask the assistant to use the memory by itself unless
+    :func:`_proactive_enabled` reports that this is turned off, and the
+    descriptions of four tools change with them; the value is read here, so a
+    later change of the variable does not affect the server that was built. Also
+    quiets the ``httpx`` and ``httpcore`` loggers (see
     :func:`_quiet_http_client_logging`), so an embedding provider's own
     request logging does not reach stderr.
 
@@ -854,9 +910,11 @@ def build_server(
         A configured :class:`MCPServer` server ready to ``run()``.
 
     Raises:
-        StoreResolutionError: If :data:`READ_ONLY_ENV_VAR` holds a value that is not
-            understood (see :func:`engrava_mcp.config._read_only_enabled`).  Nothing
-            has been set up and no store is resolved.
+        StoreResolutionError: If :data:`READ_ONLY_ENV_VAR` or
+            :data:`PROACTIVE_ENV_VAR` holds a value that is not understood (see
+            :func:`engrava_mcp.config._read_only_enabled` and
+            :func:`engrava_mcp.config._proactive_enabled`).  Nothing has been set up
+            and no store is resolved.
 
     """
     # Read once and reuse: this decides both how the store is opened (in
@@ -867,6 +925,9 @@ def build_server(
     # first, so a value that is not understood stops the build before anything is
     # set up.
     read_only = _read_only_enabled()
+    # Read once, like read_only, so that the instructions and the descriptions always come
+    # from the same set of texts.
+    proactive = _proactive_enabled()
     _quiet_http_client_logging()
     provider = StoreProvider()
     redactor = log_redactor if log_redactor is not None else PathRedactor()
@@ -968,12 +1029,12 @@ def build_server(
     server: MCPServer = CuratedMCPServer(
         SERVER_NAME,
         version=_server_version(),
-        instructions=_instructions(read_only=read_only),
+        instructions=_instructions(read_only=read_only, proactive=proactive),
         lifespan=lifespan,
     )
     register_resources(server, provider)
     register_prompts(server, provider)
-    register_tools(server, provider, read_only=read_only)
+    register_tools(server, provider, read_only=read_only, proactive=proactive)
     return server
 
 
@@ -996,6 +1057,10 @@ _HELP_ENVIRONMENT = (
     (DB_PATH_ENV_VAR, "the SQLite database file; use an absolute path"),
     (CONFIG_ENV_VAR, f"an engrava.yaml; takes precedence over {DB_PATH_ENV_VAR}"),
     (READ_ONLY_ENV_VAR, "1, true or yes: no write tools; opens the database read-only"),
+    (
+        PROACTIVE_ENV_VAR,
+        "0, false or no: does not ask the assistant to use the memory by itself",
+    ),
     (DEBUG_ENV_VAR, "1, true or yes: detailed startup diagnostics; logs show paths"),
 )
 
@@ -1089,10 +1154,11 @@ def main() -> None:
     a usage line and an error message on standard error.  In those cases no signal
     handler is installed, no store is resolved, no configuration file or database is
     opened and standard input is not read.  With no argument it checks
-    :data:`READ_ONLY_ENV_VAR` next: a value that is not understood (anything but 1, true or
-    yes, or 0, false, no or empty, surrounding whitespace and case ignored) ends the process
-    with status 1 and, by default, one line on standard error, which does not repeat the
-    value; with :data:`DEBUG_ENV_VAR` on, the traceback follows that line.  This is done
+    :data:`READ_ONLY_ENV_VAR` and then :data:`PROACTIVE_ENV_VAR` next: a value that is not
+    understood (anything but 1, true or yes, or 0, false, no or empty, surrounding whitespace
+    and case ignored) ends the process with status 1 and, by default, one line on standard
+    error, which does not repeat the value; with :data:`DEBUG_ENV_VAR` on, the traceback
+    follows that line.  This is done
     before anything else, the engrava compatibility warning included.  With a value that is
     understood it serves, as described next.
 
@@ -1137,7 +1203,7 @@ def main() -> None:
     rather than being silently flattened into a misleading one-liner.
     """
     _answer_command_line(sys.argv[1:])
-    _refuse_unaccepted_read_only_value()
+    _refuse_unaccepted_values()
     _signal_state.reset()
     entries, endings = _signal_state.deadline, _signal_state.endings
     deadline = threading.Thread(
@@ -1217,8 +1283,11 @@ def _write_start_failure(summary: str, exc: BaseException) -> None:
         traceback.print_exception(exc, file=sys.stderr)
 
 
-def _refuse_unaccepted_read_only_value() -> None:
-    """Stop the start, by default with one line and status 1, if the read-only value is refused.
+def _refuse_unaccepted_values() -> None:
+    """Stop the start, by default with one line and status 1, if a variable's value is refused.
+
+    Checks :data:`READ_ONLY_ENV_VAR` and then :data:`PROACTIVE_ENV_VAR`, and stops at the
+    first value that is not understood, so there is one line also when both are wrong.
 
     It runs before anything else is done for a launch: no signal handler is installed,
     nothing is resolved, no configuration file or database is opened or created and
@@ -1227,14 +1296,18 @@ def _refuse_unaccepted_read_only_value() -> None:
 
     Raises:
         SystemExit: With status 1, after the line was written to standard error, when
-            :data:`READ_ONLY_ENV_VAR` holds a value that is not understood.
+            either variable holds a value that is not understood.
 
     """
-    try:
-        _read_only_enabled()
-    except StoreResolutionError as exc:
-        _write_start_failure(f"engrava-mcp: {_READ_ONLY_VALUE_NOT_ACCEPTED}", exc)
-        raise SystemExit(1) from exc
+    for check, refusal in (
+        (_read_only_enabled, _READ_ONLY_VALUE_NOT_ACCEPTED),
+        (_proactive_enabled, _PROACTIVE_VALUE_NOT_ACCEPTED),
+    ):
+        try:
+            check()
+        except StoreResolutionError as exc:
+            _write_start_failure(f"engrava-mcp: {refusal}", exc)
+            raise SystemExit(1) from exc
 
 
 def _run_server(redactor: PathRedactor) -> None:

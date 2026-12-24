@@ -1,13 +1,16 @@
 """Holds the active store for a running server, and its environment switches.
 
-Two independent environment switches live here, both read the same way (surrounding
+Three independent environment switches live here, all read the same way (surrounding
 whitespace removed, case ignored; :func:`_normalised_value`): :data:`READ_ONLY_ENV_VAR`,
-which governs which tools register and how the store opens, and :data:`DEBUG_ENV_VAR`,
-which governs how much detail a startup failure prints (see :mod:`engrava_mcp.config`).
+which governs which tools register and how the store opens, :data:`PROACTIVE_ENV_VAR`,
+which governs whether the server asks the assistant to use the memory by itself, and
+:data:`DEBUG_ENV_VAR`, which governs how much detail a startup failure prints (see
+:mod:`engrava_mcp.config`).
 The read-only switch is a safety switch, so a value it does not understand is not
 read as "off": :func:`_read_only_setting` reports it, and the start stops for it (see
-:func:`engrava_mcp.config._read_only_enabled`).  The debug switch fails closed, so a value
-it does not understand means off.
+:func:`engrava_mcp.config._read_only_enabled`).  The proactive switch is on by default, and
+a value it does not understand stops the start in the same way.  The debug switch fails
+closed, so a value it does not understand means off.
 """
 
 from __future__ import annotations
@@ -27,6 +30,12 @@ if TYPE_CHECKING:
 READ_ONLY_ENV_VAR = "ENGRAVA_MCP_READ_ONLY"
 
 
+#: Environment variable that, when set to ``0``, ``false`` or ``no``, makes the server send
+#: instructions and tool descriptions that do not ask the assistant to use the memory by
+#: itself.  Unset or empty means on.  It changes texts only.
+PROACTIVE_ENV_VAR = "ENGRAVA_MCP_PROACTIVE"
+
+
 #: Environment variable that, when truthy, adds the resolved path and the
 #: full traceback to a configuration-resolution failure's startup message
 #: (see :mod:`engrava_mcp.config`).  Unset or falsy by default, so a path that
@@ -34,11 +43,11 @@ READ_ONLY_ENV_VAR = "ENGRAVA_MCP_READ_ONLY"
 DEBUG_ENV_VAR = "ENGRAVA_MCP_DEBUG"
 
 
-#: Values that enable read-only mode or debug mode (compared
+#: Values that turn a switch on: read-only mode, debug mode or the proactive texts (compared
 #: case-insensitively after stripping surrounding whitespace).  For debug mode any
 #: other value, including unset or empty, leaves the switch off.  For read-only mode
 #: only :data:`_READ_ONLY_FALSY_VALUES` leave it off, and any value outside both sets is
-#: not understood.
+#: not understood.  The proactive switch takes the same values, except that empty means on.
 READ_ONLY_TRUTHY_VALUES = frozenset({"1", "true", "yes"})
 
 #: Values that leave read-only mode off, compared like the truthy values.  The empty
@@ -129,7 +138,7 @@ class StoreProvider:
 
 
 def _normalised_value(name: str) -> str:
-    """Read the environment variable ``name`` the way both switches read theirs.
+    """Read the environment variable ``name`` the way every switch reads its own.
 
     Args:
         name: The environment variable to read.
@@ -174,6 +183,23 @@ def _read_only_setting() -> bool | None:
     """
     value = _normalised_value(READ_ONLY_ENV_VAR)
     if value in READ_ONLY_TRUTHY_VALUES:
+        return True
+    if value in _READ_ONLY_FALSY_VALUES:
+        return False
+    return None
+
+
+def _proactive_setting() -> bool | None:
+    """Report what :data:`PROACTIVE_ENV_VAR` asks for, or that it is not understood.
+
+    Returns:
+        ``True`` for an unset variable, an empty value or a value in
+        :data:`READ_ONLY_TRUTHY_VALUES`, ``False`` for ``0``, ``false`` or ``no``, and
+        ``None`` for any other value.
+
+    """
+    value = _normalised_value(PROACTIVE_ENV_VAR)
+    if not value or value in READ_ONLY_TRUTHY_VALUES:
         return True
     if value in _READ_ONLY_FALSY_VALUES:
         return False

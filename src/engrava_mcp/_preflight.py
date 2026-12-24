@@ -37,6 +37,7 @@ from engrava import ReadOnlyEngrava
 
 from engrava_mcp._compat import warn_if_engrava_out_of_range
 from engrava_mcp.config import (
+    _PROACTIVE_VALUE_NOT_ACCEPTED,
     _READ_ONLY_VALUE_NOT_ACCEPTED,
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
@@ -45,6 +46,7 @@ from engrava_mcp.config import (
     _active_route,
     _describe_resolution_failure,
     _known_database_path,
+    _proactive_enabled,
     _read_only_enabled,
     _resolve_route,
     _startup_failure_marker,
@@ -107,6 +109,7 @@ from engrava_mcp.prompts import (
 )
 from engrava_mcp.provider import (
     DEBUG_ENV_VAR,
+    PROACTIVE_ENV_VAR,
     READ_ONLY_ENV_VAR,
     READ_ONLY_TRUTHY_VALUES,
     StoreProvider,

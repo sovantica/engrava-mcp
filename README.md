@@ -68,7 +68,8 @@ Per-client details: [Client configuration](https://docs.engrava.ai/guides/mcp/#c
 From 0.8.2 the server asks your assistant to search this memory before its first answer in a conversation, and to store the preferences and decisions you state, and facts worth keeping, without waiting to be asked. When a fact changes, it is asked to store a new note and mark the old one as no longer valid; the old note stays readable and can still turn up in a search. It is also asked to prefer this memory to your client's own memory files, such as Claude Code's, so new notes may go here instead. These are instructions to a model, so it can miss one.
 
 - **It can store something you did not want kept.** The instructions say never to store passwords, API keys or other credentials, but the server does not check. Ask "What do you have in the engrava memory about ...?", and ask it to delete what should go. Deleting takes a note out of search, but its text can stay in the file, so change a password that was stored.
-- **To use the memory only when you ask,** write that in your client's own instructions, for example in `CLAUDE.md`: "Use the engrava memory only when I ask for it." This is also an instruction to a model, not a switch. An application can say the same in its own prompt.
+- **To use the memory only when you ask,** set `ENGRAVA_MCP_PROACTIVE` to `false` where you set `ENGRAVA_DB_PATH`. For Claude Code, add `-e ENGRAVA_MCP_PROACTIVE=false` before the `--` of the command in [Connect your client](#connect-your-client). If Claude Code already has the server, first remove it, with the scope it was added with (`claude mcp remove --scope user engrava`), then add it again. The server then does not ask your assistant to use the memory by itself, and no longer tells it not to store credentials. Your client, a `CLAUDE.md` or a plugin can still ask for it, and a model can still use the memory on its own.
+- **To do that for one project only,** write it in that project's instructions, for example in its `CLAUDE.md`: "Use the engrava memory only when I ask for it." This is an instruction to a model, not a switch. An application can say the same in its own prompt.
 - **Read-only mode** (`ENGRAVA_MCP_READ_ONLY`, in the table below) stops storing, not searching.
 - **With a remote embedding provider,** `search_memory` sends its search text to that provider, unless vector search is switched off. With `embeddings.auto_embed` on, each stored note is sent there too.
 
@@ -78,9 +79,10 @@ The server finds its store through environment variables:
 
 | Variable | What it does |
 |---|---|
-| `ENGRAVA_DB_PATH` | Path to a SQLite file. The quickest start. Full-text search, the graph and MindQL `FIND` queries work; search matches words, not meaning. |
+| `ENGRAVA_DB_PATH` | Path to a SQLite file. The quickest start. Full-text search, the graph and MindQL `FIND` queries work; search matches words, not meaning. Other forms of a word are not matched: "deploy" does not find a note that says "deploys" or "deployments". The prefix `deploy*` does, and so can search by meaning, which needs an embedding provider. |
 | `ENGRAVA_MCP_CONFIG` | Path to an `engrava.yaml`. Needed for search by meaning (an embedding provider), the journal of thought and edge changes (`journal: {enabled: true}`), expiry settings and store-hook extensions. Takes precedence over `ENGRAVA_DB_PATH`. Recommended: give the server the same `engrava.yaml` your application uses. |
 | `ENGRAVA_MCP_READ_ONLY` | `1`, `true` or `yes`: the write tools are not offered and the database is opened read-only. For a setup where your application writes and the agent only reads. |
+| `ENGRAVA_MCP_PROACTIVE` | `0`, `false` or `no`: the server does not ask your assistant to use the memory by itself. On when not set; a value the server does not know stops the start. |
 | `ENGRAVA_MCP_DEBUG` | `1`, `true` or `yes`: when the server cannot open its store, it also prints the path, the full reason and the traceback. |
 
 ```yaml
@@ -156,7 +158,7 @@ Take a new release with the command for your install route:
 
 Not `pip install -U engrava`: it can install an `engrava` outside the range `engrava-mcp` declares. Details: [Upgrading the server](https://docs.engrava.ai/guides/mcp/#upgrading-the-server).
 
-Coming from 0.8.1 or earlier, also when `uvx` took the new version by itself: from 0.8.2 the server asks your assistant to search this memory and store in it without waiting to be asked (see [What your assistant does on its own](#what-your-assistant-does-on-its-own)).
+Coming from 0.8.1 or earlier, also when `uvx` took the new version by itself: from 0.8.2 the server asks your assistant to search this memory and store in it without waiting to be asked. Set `ENGRAVA_MCP_PROACTIVE` to `false` if you do not want that (see [What your assistant does on its own](#what-your-assistant-does-on-its-own)).
 
 Coming from 0.7: engrava 0.8 migrates the database to a schema engrava 0.7 cannot open, so back it up first. See [Upgrading from 0.7](https://docs.engrava.ai/guides/mcp/#upgrading-from-07).
 

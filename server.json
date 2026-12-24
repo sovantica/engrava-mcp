@@ -35,6 +35,12 @@
           "format": "boolean"
         },
         {
+          "name": "ENGRAVA_MCP_PROACTIVE",
+          "description": "Set to false so that the server does not ask the assistant to use the memory by itself. When unset, it asks the assistant to search the memory before its first answer and, unless read-only, to store preferences, decisions and facts without waiting to be asked.",
+          "isRequired": false,
+          "format": "boolean"
+        },
+        {
           "name": "ENGRAVA_MCP_DEBUG",
           "description": "Set to true for detailed store startup diagnostics and to turn off path redaction in the server's logs. Off by default, since paths and configuration values can contain secrets.",
           "isRequired": false,

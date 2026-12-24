@@ -63,6 +63,15 @@ engrava-mcp                                      # spawned by your MCP client ov
 
 Per-client details: [Client configuration](https://docs.engrava.ai/guides/mcp/#client-configuration).
 
+## What your assistant does on its own
+
+From 0.8.2 the server asks your assistant to search this memory before its first answer in a conversation, and to store the preferences and decisions you state, and facts worth keeping, without waiting to be asked. When a fact changes, it is asked to store a new note and mark the old one as no longer valid; the old note stays readable and can still turn up in a search. It is also asked to prefer this memory to your client's own memory files, such as Claude Code's, so new notes may go here instead. These are instructions to a model, so it can miss one.
+
+- **It can store something you did not want kept.** The instructions say never to store passwords, API keys or other credentials, but the server does not check. Ask "What do you have in the engrava memory about ...?", and ask it to delete what should go. Deleting takes a note out of search, but its text can stay in the file, so change a password that was stored.
+- **To use the memory only when you ask,** write that in your client's own instructions, for example in `CLAUDE.md`: "Use the engrava memory only when I ask for it." This is also an instruction to a model, not a switch. An application can say the same in its own prompt.
+- **Read-only mode** (`ENGRAVA_MCP_READ_ONLY`, in the table below) stops storing, not searching.
+- **With a remote embedding provider,** `search_memory` sends its search text to that provider, unless vector search is switched off. With `embeddings.auto_embed` on, each stored note is sent there too.
+
 ## Search by meaning, read-only mode and other settings
 
 The server finds its store through environment variables:
@@ -92,6 +101,13 @@ Three things to know:
 For search by meaning, prefer a provider that runs outside the server process: Ollama (`provider: ollama`) or an OpenAI-compatible endpoint (`provider: openai-compatible`). The default install covers both. A sentence-transformers model inside the server needs the `[local]` extra, which installs PyTorch (the download can exceed 2 GB): `uvx --from "engrava-mcp[local]" engrava-mcp`.
 
 Details: [Pointing the server at a store](https://docs.engrava.ai/guides/mcp/#pointing-the-server-at-a-store), [Read-only mode](https://docs.engrava.ai/guides/mcp/#read-only-mode), [Optional vector search](https://docs.engrava.ai/guides/mcp/#optional-vector-search).
+
+## Your memory file: backup and privacy
+
+The database is an ordinary SQLite file and is not encrypted. With the default settings, SQLite keeps recent changes beside it while a server runs, in side files with the same name plus `-wal` and `-shm`. In both steps below, `memory.db` stands for the name of your own database file. If your configured path is a symbolic link, use the file it points to: the side files stand beside that one.
+
+- **To back up,** close every session that uses the database. Copy `memory.db`, and any of `memory.db-wal`, `memory.db-shm` and `memory.db-journal` that exist, together into a new, empty folder. Restore the same way, into a folder without old side files: one left from an older copy can bring back old data. The newest notes can be in the `-wal` file alone: up to 0.8.1 after an ordinary session, from 0.8.2 still after a read-only session, a killed process or a crash.
+- **On Linux and macOS,** with the sessions closed, `chmod 600 /absolute/path/to/memory.db` makes the file readable for your user only. Do the same for any side file that is there; SQLite gives the ones it creates later the same permissions.
 
 ## What your agent can do
 
@@ -139,6 +155,8 @@ Take a new release with the command for your install route:
 | `uvx` | `uvx --refresh engrava-mcp` |
 
 Not `pip install -U engrava`: it can install an `engrava` outside the range `engrava-mcp` declares. Details: [Upgrading the server](https://docs.engrava.ai/guides/mcp/#upgrading-the-server).
+
+Coming from 0.8.1 or earlier, also when `uvx` took the new version by itself: from 0.8.2 the server asks your assistant to search this memory and store in it without waiting to be asked (see [What your assistant does on its own](#what-your-assistant-does-on-its-own)).
 
 Coming from 0.7: engrava 0.8 migrates the database to a schema engrava 0.7 cannot open, so back it up first. See [Upgrading from 0.7](https://docs.engrava.ai/guides/mcp/#upgrading-from-07).
 

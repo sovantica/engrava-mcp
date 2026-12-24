@@ -8,7 +8,7 @@ environment or not at all, and a variable of the developer's shell cannot change
 
 The server speaks newline-delimited JSON-RPC on stdio. :class:`McpProcess` is a small client
 for it: it answers ``initialize``, lists and calls tools, and ends the server through stdin EOF
-with a bounded wait.
+or a signal, with a bounded wait.
 """
 
 from __future__ import annotations
@@ -377,6 +377,24 @@ class McpProcess:
         result = response["result"]
         assert isinstance(result, dict)
         return result
+
+    def end_by_signal(self, signum: int) -> int:
+        """Send the server one signal, with its stdin still open, and wait for it to end.
+
+        Args:
+            signum: The signal to send.
+
+        Returns:
+            The exit status.
+
+        Raises:
+            subprocess.TimeoutExpired: When the server is still running after
+                :data:`EXIT_TIMEOUT_SECONDS`; leaving the context then kills it.
+
+        """
+        assert self._process is not None
+        self._process.send_signal(signum)
+        return self._process.wait(timeout=EXIT_TIMEOUT_SECONDS)
 
     def close(self) -> int | None:
         """Close stdin and wait a bounded time for the server to exit; kill it otherwise.

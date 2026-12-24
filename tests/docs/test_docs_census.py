@@ -306,7 +306,7 @@ def test_an_entry_that_carries_the_removed_installer_reason_is_refused_at_its_ke
     the one failure of the unchanged entry is the diagnostic for an unknown ``EXEMPT`` reason, at
     the entry's own key.
     """
-    key = "prose|README.md|1.5|body/b6"
+    key = "prose|README.md|1.7|body/b6"
     item = repo_discoveries()["README.md"].by_key()[key]
     former = Entry.from_json(
         {

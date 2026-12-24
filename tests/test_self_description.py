@@ -48,7 +48,7 @@ import pytest
 
 from engrava_mcp import build_server
 from engrava_mcp.config import _NO_PROVIDER_WARNING, CONFIG_ENV_VAR, DB_PATH_ENV_VAR
-from engrava_mcp.server import READ_ONLY_ENV_VAR
+from engrava_mcp.server import PROACTIVE_ENV_VAR, READ_ONLY_ENV_VAR
 from tests.inprocess_client import connect_client
 
 #: Repository root, located from this test file's path (never hardcoded).
@@ -159,6 +159,7 @@ async def _wire_descriptions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setenv(DB_PATH_ENV_VAR, str(tmp_path / "ordering.db"))
     monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
     monkeypatch.delenv(READ_ONLY_ENV_VAR, raising=False)
+    monkeypatch.delenv(PROACTIVE_ENV_VAR, raising=False)
 
     server = build_server()
     async with connect_client(server) as client:

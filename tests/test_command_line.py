@@ -52,6 +52,7 @@ environment variables:
   ENGRAVA_DB_PATH        the SQLite database file; use an absolute path
   ENGRAVA_MCP_CONFIG     an engrava.yaml; takes precedence over ENGRAVA_DB_PATH
   ENGRAVA_MCP_READ_ONLY  1, true or yes: no write tools; opens the database read-only
+  ENGRAVA_MCP_PROACTIVE  0, false or no: does not ask the assistant to use the memory by itself
   ENGRAVA_MCP_DEBUG      1, true or yes: detailed startup diagnostics; logs show paths
 
 Documentation: https://docs.engrava.ai/guides/mcp/
@@ -117,7 +118,7 @@ def launch_work_is_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
         return stub
 
     monkeypatch.setattr(signal, "signal", forbidden("signal.signal"))
-    monkeypatch.setattr(server._sigint_state, "reset", forbidden("_sigint_state.reset"))
+    monkeypatch.setattr(server._signal_state, "reset", forbidden("_signal_state.reset"))
     monkeypatch.setattr(
         server, "warn_if_engrava_out_of_range", forbidden("warn_if_engrava_out_of_range")
     )
@@ -350,8 +351,9 @@ def test_every_launch_command_answers_without_starting_the_server(
 
 
 #: Run in a child interpreter: records every ``sqlite3.connect`` and every ``open`` of the watched
-#: file or its ``-wal``, ``-shm`` and ``-journal`` sidecars, then calls ``main`` with one argument.
-#: The record is written whatever way ``main`` ends, ``SystemExit`` included, to a file that is not
+#: file or its ``-wal``, ``-shm`` and ``-journal`` sidecars, then calls the named function of
+#: ``server``, ``main`` for example, with one command-line argument, or none when it is empty.
+#: The record is written whatever way the call ends, ``SystemExit`` included, to a file that is not
 #: watched. ``preliminary`` makes the script touch the watched file itself first, which shows the
 #: hook sees what it is meant to see.
 WATCH_SCRIPT = """
@@ -360,7 +362,7 @@ import os
 import sqlite3
 import sys
 
-record_path, watched, argument, preliminary = sys.argv[1:5]
+record_path, watched, call, argument, preliminary = sys.argv[1:6]
 watched_paths = {
     os.path.realpath(watched + suffix) for suffix in ("", "-wal", "-shm", "-journal")
 }
@@ -393,11 +395,11 @@ elif preliminary == "read-database":
         handle.read(16)
     sqlite3.connect(watched).close()
 
-sys.argv = ["engrava-mcp", argument]
+sys.argv = ["engrava-mcp", *([argument] if argument else [])]
 try:
     from engrava_mcp import server
 
-    server.main()
+    getattr(server, call)()
 finally:
     with open(record_path, "w", encoding="utf-8") as handle:
         json.dump(events, handle)
@@ -460,15 +462,23 @@ class WatchedRun:
 
 
 def run_watched(
-    tmp_path: Path, route: Route, argument: str, *, preliminary: str = "none"
+    tmp_path: Path,
+    route: Route,
+    argument: str = "",
+    *,
+    preliminary: str = "none",
+    call: str = "main",
+    extra: Mapping[str, str] | None = None,
 ) -> WatchedRun:
-    """Run ``main`` with one argument in a child that watches the route's watched file.
+    """Run ``main``, or ``call``, in a child that watches the route's watched file.
 
     Args:
         tmp_path: The case's directory.
         route: The store the child is configured with.
-        argument: The one command-line argument ``main`` is given.
-        preliminary: What the script does to the watched file before it calls ``main``.
+        argument: The one command-line argument of the child, or an empty string for none.
+        preliminary: What the script does to the watched file before the call.
+        call: The function of ``engrava_mcp.server`` to call.
+        extra: Further variables of the child.
 
     Returns:
         What the child recorded and wrote.
@@ -478,7 +488,9 @@ def run_watched(
     record.parent.mkdir()
     working_directory = tmp_path / "cwd"
     working_directory.mkdir()
-    env = hermetic_env(tmp_path / "home", {"NO_COLOR": "1", route.variable: str(route.watched)})
+    env = hermetic_env(
+        tmp_path / "home", {"NO_COLOR": "1", route.variable: str(route.watched), **(extra or {})}
+    )
     finished = run_with_open_stdin(
         [
             sys.executable,
@@ -486,12 +498,13 @@ def run_watched(
             WATCH_SCRIPT,
             str(record),
             str(route.watched),
+            call,
             argument,
             preliminary,
         ],
         env,
         working_directory,
-        label=f"{route.variable} route, {argument}",
+        label=f"{route.variable} route, {call} {argument}",
     )
     assert record.is_file(), f"the child wrote no record: {finished.stderr}"
     return WatchedRun(json.loads(record.read_text(encoding="utf-8")), finished)

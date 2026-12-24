@@ -9,6 +9,31 @@ and this project follows a one-way version mirror of [Engrava](https://github.co
 Sections from 0.8.0 on are generated from the commit messages by `scripts/release_notes.py`
 at release prep; earlier sections were written by hand.
 
+## [0.8.2](https://github.com/sovantica/engrava-mcp/compare/v0.8.1...v0.8.2) (2026-12-24)
+
+### ⚠ BREAKING CHANGES
+
+* **server:** on Linux and macOS, a server started from the command line that gets SIGTERM now
+closes its open store before it ends, and normally exits with status 143. It used to end at once,
+reported as killed by signal 15; a shell shows 143 for both. A first SIGINT while the server is
+already closing the store no longer interrupts that close. A second signal of the same kind ends
+the process at once, and a shutdown still running about 10 seconds after the first signal is cut
+off.
+* **server:** after the update your assistant is asked to search this memory at the start of a
+conversation, to store preferences, decisions and facts without being told, and to prefer this
+memory to the client's own memory files. Set ENGRAVA_MCP_PROACTIVE=false to go back to the
+instructions of 0.8.1. The server does not check what is stored, so a password can end up in the
+unencrypted file.
+
+### Added
+
+* **config:** turn the unprompted use of the memory off with ENGRAVA_MCP_PROACTIVE=false ([4343914](https://github.com/sovantica/engrava-mcp/commit/4343914d79a4567f2f10309e627e91c0926024df))
+* **server:** ask the assistant to search the memory and to store notes without being told ([4de186e](https://github.com/sovantica/engrava-mcp/commit/4de186e461e9ace0ec3411d8f0968219f37d35ff))
+
+### Fixed
+
+* **server:** close the store on SIGTERM, so the database file holds every note after a session ([c598bc1](https://github.com/sovantica/engrava-mcp/commit/c598bc10aaa339a4b687213ce588b933e63517c7))
+
 ## [0.8.1](https://github.com/sovantica/engrava-mcp/compare/v0.8.0...v0.8.1) (2026-12-19)
 
 ### Fixed

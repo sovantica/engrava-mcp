@@ -106,6 +106,12 @@ read-only view of it, so a read never stages a write of its own either, includin
 a deferred access-count update a store with access tracking on would otherwise
 buffer and flush on close.
 
+The instructions ask the assistant to use the memory by itself.  With
+:data:`PROACTIVE_ENV_VAR` set to ``0``, ``false`` or ``no`` the server sends the
+instructions of release 0.8.1 instead, which do not ask, and the descriptions of four
+tools change with them to those of that release; the tools and everything they do stay
+the same.
+
 Four read-only *resources* round out the surface.  Where tools are
 *invoked*, resources are addressable ``engrava://`` URIs that clients
 surface as attachable context:
@@ -161,8 +167,11 @@ import importlib.metadata
 import itertools
 import logging
 import os
+import queue
 import signal
 import sys
+import threading
+import time
 import traceback
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
@@ -172,6 +181,7 @@ from engrava import ReadOnlyEngrava
 
 from engrava_mcp._compat import warn_if_engrava_out_of_range
 from engrava_mcp.config import (
+    _PROACTIVE_VALUE_NOT_ACCEPTED,
     _READ_ONLY_VALUE_NOT_ACCEPTED,
     CONFIG_ENV_VAR,
     DB_PATH_ENV_VAR,
@@ -180,6 +190,7 @@ from engrava_mcp.config import (
     _active_route,
     _describe_resolution_failure,
     _known_database_path,
+    _proactive_enabled,
     _read_only_enabled,
     _resolve_route,
     _startup_failure_marker,
@@ -242,6 +253,7 @@ from engrava_mcp.prompts import (
 )
 from engrava_mcp.provider import (
     DEBUG_ENV_VAR,
+    PROACTIVE_ENV_VAR,
     READ_ONLY_ENV_VAR,
     READ_ONLY_TRUTHY_VALUES,
     StoreProvider,
@@ -292,7 +304,7 @@ from engrava_mcp.tools.thoughts import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from types import FrameType
 
     from mcp.server.mcpserver import MCPServer
@@ -312,6 +324,7 @@ __all__ = [
     "MAX_PAGE_LIMIT",
     "MAX_TOP_K",
     "METADATA_FIELD_NAME_PATTERN",
+    "PROACTIVE_ENV_VAR",
     "READ_ONLY_ENV_VAR",
     "READ_ONLY_TRUTHY_VALUES",
     "RESOURCE_MIME_TYPE",
@@ -330,8 +343,9 @@ __all__ = [
     "_METADATA_SIZE_PATTERN",
     "_READ_ONLY",
     "_RECENT_ORDERING_NOTE",
-    "_SIGINT_CLOSE_FAILED_WARNING",
-    "_SIGINT_EXIT_CODE",
+    "_SIGNAL_CLOSE_FAILED_WARNING",
+    "_SIGNAL_DEADLINE_SECONDS",
+    "_SIGNAL_EXIT_BASE",
     "_SQLITE_CONSTRAINT_PRIMARYKEY",
     "_UNKNOWN_VERSION",
     "_WRITE",
@@ -353,26 +367,28 @@ __all__ = [
     "UnsupportedQueryError",
     "_PromptBoundError",
     "_ResidualWriteError",
-    "_SigintState",
+    "_SignalState",
     "_busy_guard",
     "_check_bound",
     "_check_prompt_bound",
     "_debug_enabled",
+    "_enforce_deadline",
     "_filter_criteria",
     "_find_related_prompt",
     "_forced_exit_is_warranted",
     "_is_busy_error",
     "_metadata_filter",
     "_metadata_path",
-    "_on_sigint",
+    "_on_signal",
+    "_proactive_enabled",
     "_query_declares_find",
     "_quiet_http_client_logging",
     "_read_only_enabled",
     "_reflect_on_topic_prompt",
     "_residual_write_guard",
     "_server_version",
-    "_shutdown_on_sigint",
-    "_sigint_state",
+    "_shutdown_on_signal",
+    "_signal_state",
     "_store_thought_busy_message",
     "_summarize_recent_prompt",
     "_tool_errors",
@@ -471,16 +487,21 @@ _FORCED_EXIT_WARNING = (
 )
 
 
-#: Exit code of a process ended by a SIGINT this module answers (see
-#: :func:`_on_sigint` and :func:`_shutdown_on_sigint`): the POSIX convention
-#: for a process a signal ended, 128 plus the signal number.  Distinct from
+#: Added to a signal's number to get the exit code of a process that signal ended:
+#: the POSIX convention, 130 for SIGINT and 143 for SIGTERM.  Distinct from
 #: :data:`_FORCED_EXIT_CODE`, which marks an abandoned, wedged worker thread.
-_SIGINT_EXIT_CODE = 128 + signal.SIGINT
+_SIGNAL_EXIT_BASE = 128
 
 
-#: Logged when the store's own close raises while a SIGINT shutdown is
-#: closing it.  The process exits either way -- see :func:`_shutdown_on_sigint`.
-_SIGINT_CLOSE_FAILED_WARNING = "Closing the store during a SIGINT shutdown raised; exiting anyway."
+#: How long, in seconds, after the first entry in the deadline queue
+#: :func:`_enforce_deadline` waits before it ends a process that is not yet leaving
+#: :func:`main`.
+_SIGNAL_DEADLINE_SECONDS = 10.0
+
+
+#: Logged, with the signal's name, when the store's own close raises while a signal
+#: shutdown is closing it.  The process exits either way -- see :func:`_shutdown_on_signal`.
+_SIGNAL_CLOSE_FAILED_WARNING = "Closing the store during a %s shutdown raised; exiting anyway."
 
 
 def _forced_exit_is_warranted(*, connection_close_hit_its_bound: bool) -> bool:
@@ -492,12 +513,12 @@ def _forced_exit_is_warranted(*, connection_close_hit_its_bound: bool) -> bool:
     single line at ``lifespan``'s own outermost point, untested by
     construction -- so this decision, including the warning it logs, is
     exercised by a test directly, without the process actually exiting.
-    The SIGINT exits (:func:`_on_sigint` and :func:`_shutdown_on_sigint`) are
-    separate ``os._exit`` calls that run only after a SIGINT.  A test that
-    calls this function, or that calls
+    The signal exits (:func:`_on_signal`, :func:`_shutdown_on_signal` and
+    :func:`_enforce_deadline`) are separate ``os._exit`` calls that run only
+    after a SIGINT or a SIGTERM.  A test that calls this function, or that calls
     :meth:`~engrava_mcp.config.ResolvedStore.aclose` directly the way every
     existing shutdown test in ``tests/test_shutdown.py`` does, can never
-    trigger either.
+    trigger any of them.
 
     Args:
         connection_close_hit_its_bound: What
@@ -544,94 +565,159 @@ def _quiet_http_client_logging() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-class _SigintState:
-    """The SIGINT counters and the open store, shared by the handler and ``lifespan``.
+class _SignalState:
+    """What the signal handler, the deadline thread and ``lifespan`` share.
 
-    One instance (:data:`_sigint_state`) is shared by the plain signal handler
-    :func:`main` installs and the lifespan of a server built with
-    ``handle_sigint=True``.
+    One instance (:data:`_signal_state`) is shared by the plain signal handler
+    :func:`main` installs, the deadline thread it starts and the lifespan of a
+    server built with ``handle_sigint=True``.
 
-    ``signals`` counts the SIGINTs the handler has received and ``closes``
-    counts claims on the store's one close; each is an :class:`itertools.count`
-    advanced with ``next``, which is a single C call, so Python cannot run the
+    ``signals`` counts the handler's runs for each signal and ``closes`` counts
+    claims on the store's one close; each count is an :class:`itertools.count`
+    advanced with ``next``, which is a single C call, so Python cannot run a
     handler in the middle of it.  ``store`` is the lifespan's record of the
     open store, assigned in one statement.
+
+    ``deadline`` carries what :func:`_enforce_deadline` waits for: a signal's
+    number and the :func:`time.monotonic` at which its handler ran, or ``None``
+    to stop.  The handler needs the C implementation of
+    :class:`queue.SimpleQueue`, whose ``put`` another handler's ``put`` may
+    interrupt; the pure Python fallback can deadlock there.
+
+    ``endings`` counts claims on ending the launch, in the same way: :func:`main`
+    makes one when it begins to leave, and the deadline thread makes one just
+    before it ends the process.  Only the first one counts.
     """
 
-    signals: Iterator[int]
+    signals: dict[int, Iterator[int]]
     closes: Iterator[int]
     store: tuple[asyncio.AbstractEventLoop, StoreProvider, ResolvedStore] | None
-    #: Strong reference to the SIGINT close task, which the loop holds only weakly.
+    deadline: queue.SimpleQueue[tuple[int, float] | None]
+    endings: Iterator[int]
+    #: Strong reference to the signal's close task, which the loop holds only weakly.
     close_task: asyncio.Task[None] | None
 
     def __init__(self) -> None:
         self.reset()
 
     def reset(self) -> None:
-        """Return to the state of a launch that has received no SIGINT and has no store."""
-        self.signals = itertools.count()
+        """Return to the state of a launch that has received no signal and has no store."""
+        self.signals = {signal.SIGINT: itertools.count(), signal.SIGTERM: itertools.count()}
         self.closes = itertools.count()
         self.store = None
+        self.deadline = queue.SimpleQueue()
+        self.endings = itertools.count()
         self.close_task = None
 
     def start_close(
-        self, loop: asyncio.AbstractEventLoop, provider: StoreProvider, resolved: ResolvedStore
+        self,
+        loop: asyncio.AbstractEventLoop,
+        provider: StoreProvider,
+        resolved: ResolvedStore,
+        signum: int,
     ) -> None:
         """Start the bounded close as a task on ``loop``; runs on ``loop``."""
-        self.close_task = loop.create_task(_shutdown_on_sigint(provider, resolved))
+        self.close_task = loop.create_task(_shutdown_on_signal(provider, resolved, signum))
 
 
-_sigint_state = _SigintState()
+_signal_state = _SignalState()
 
 
-def _on_sigint(_signum: int, _frame: FrameType | None) -> None:
-    """End the process on the second SIGINT, or close the store once on the first.
+def _on_signal(signum: int, _frame: FrameType | None) -> None:
+    """Let the store's one close run on the first SIGINT and SIGTERM; exit on a repeat.
 
-    Installed by :func:`main` as a plain ``signal.signal`` handler, the way
-    :class:`asyncio.Runner` installs its own.  Python runs such a handler in
-    the main thread between bytecodes, so it runs even while the event loop
-    is blocked inside a synchronous step of store resolution.
+    Installed by :func:`main` for both signals as a plain ``signal.signal``
+    handler, the way :class:`asyncio.Runner` installs its own.  Python runs such
+    a handler in the main thread between bytecodes, so it runs even while the
+    event loop is blocked inside a synchronous step of store resolution, and one
+    signal's run can interrupt the other's at any point.
 
-    The process ends at once with :data:`_SIGINT_EXIT_CODE` through
-    ``os._exit``, which needs no lock, no I/O and no cooperation from
-    whatever was interrupted, when any of these holds:
+    The process ends at once with 128 plus the signal's number through
+    ``os._exit``, which needs no lock, no I/O and no cooperation from whatever
+    was interrupted, when either of these holds:
 
-    * this is the second or a later SIGINT;
+    * the handler has already run for this signal;
     * the lifespan has not yet recorded a store (``resolve_store`` is still
-      running, or has returned and the record is not yet assigned);
-    * the store's close has already been claimed: by an earlier SIGINT, or
-      by ordinary shutdown, which is already closing it.
+      running, or has returned and the record is not yet assigned).
 
-    Otherwise this is the first SIGINT and a store is recorded with no close
-    started: it claims the close and hands the bounded close
-    (:func:`_shutdown_on_sigint`) to the event loop with
-    ``call_soon_threadsafe``, which ends the process when that close finishes
-    or its bound expires.  No close is attempted when the process ends at
-    once; an abandoned connection leaves SQLite's database consistent.
+    No close is attempted then; an abandoned connection leaves SQLite's database
+    consistent.
+
+    Otherwise the signal is put in the deadline queue, whose first entry limits
+    how long the process may still take (:func:`_enforce_deadline`).  If the
+    store's close is not yet claimed, this run claims it and hands the close
+    (:func:`_shutdown_on_signal`) to the event loop with
+    ``call_soon_threadsafe``.  If it is, by the other signal or by ordinary
+    shutdown, that close goes on and this run returns.
 
     Args:
-        _signum: Unused; required by :func:`signal.signal`'s handler shape.
+        signum: The signal being handled, SIGINT or SIGTERM.
         _frame: Unused; required by :func:`signal.signal`'s handler shape.
 
     """
-    state = _sigint_state
+    state = _signal_state
     store = state.store
-    if next(state.signals) > 0 or store is None or next(state.closes) > 0:
-        os._exit(_SIGINT_EXIT_CODE)
+    if next(state.signals[signum]) > 0 or store is None:
+        os._exit(_SIGNAL_EXIT_BASE + signum)
         return  # pragma: no cover - os._exit never returns
+    state.deadline.put((signum, time.monotonic()))
+    if next(state.closes) > 0:
+        return
     loop, provider, resolved = store
-    loop.call_soon_threadsafe(state.start_close, loop, provider, resolved)
+    loop.call_soon_threadsafe(state.start_close, loop, provider, resolved, signum)
 
 
-async def _shutdown_on_sigint(provider: StoreProvider, resolved: ResolvedStore) -> None:
-    """Close the store and end the process; run as a task by :func:`_on_sigint`.
+def _enforce_deadline(
+    entries: queue.SimpleQueue[tuple[int, float] | None], endings: Iterator[int]
+) -> None:
+    """End the process when a signal's shutdown takes too long; run by :func:`main`'s thread.
+
+    The first entry sets the deadline, :data:`_SIGNAL_DEADLINE_SECONDS` after its
+    own time stamp, and the exit status, 128 plus its signal's number.  Later
+    entries change neither.  At the deadline the thread claims the ending of the
+    launch and, if :func:`main` has not claimed it first, ends the process.
+    ``None`` wakes the thread so that it returns, before or after a signal; it is
+    the claim, and not this entry, that keeps the deadline from firing.
+
+    The thread runs when the system schedules it and needs the interpreter lock,
+    so native code that keeps the lock delays the deadline, and a close that
+    finishes at the same moment may end the process first.
+
+    Args:
+        entries: The launch's deadline queue (see :class:`_SignalState`).
+        endings: The launch's claims on its ending (see :class:`_SignalState`).
+
+    """
+    first = entries.get()
+    if first is None:
+        return
+    signum, received = first
+    ends = received + _SIGNAL_DEADLINE_SECONDS
+    while True:
+        try:
+            # Never negative, which the queue refuses.
+            entry = entries.get(timeout=max(0.0, ends - time.monotonic()))
+        except queue.Empty:
+            # The wait can time out while main() is already leaving, even with a None
+            # in the queue by the time this runs, so the claim decides.
+            if next(endings) == 0:
+                os._exit(_SIGNAL_EXIT_BASE + signum)
+            return
+        if entry is None:
+            return
+
+
+async def _shutdown_on_signal(
+    provider: StoreProvider, resolved: ResolvedStore, signum: int
+) -> None:
+    """Close the store and end the process; run as a task by :func:`_on_signal`.
 
     The stdio transport's stdin reader blocks on a worker thread that
-    :mod:`anyio` does not interrupt while it is in flight, so a SIGINT
+    :mod:`anyio` does not interrupt while it is in flight, so a signal
     answered only by cancelling tasks would leave the process alive until the
     client's stdin produced a line or closed.  This runs the bounded store
     close (:meth:`~engrava_mcp.config.ResolvedStore.aclose`) on the running
-    event loop and then ends the process with :data:`_SIGINT_EXIT_CODE`,
+    event loop and then ends the process with 128 plus the signal's number,
     bypassing the reader.
 
     Nothing awaits this task, so it reports a failing close best-effort
@@ -643,15 +729,131 @@ async def _shutdown_on_sigint(provider: StoreProvider, resolved: ResolvedStore) 
         provider: Cleared before the close, matching the ordinary shutdown's
             own ordering (see ``lifespan``'s ``finally`` block).
         resolved: The store this launch resolved.
+        signum: The signal that claimed the close.
 
     """
     provider.clear()
     try:
         await resolved.aclose()
     except Exception:  # noqa: BLE001 - best-effort warning below; the exit is guaranteed either way
-        _warn_softly(_SIGINT_CLOSE_FAILED_WARNING, exc_info=True)
+        _warn_softly(_SIGNAL_CLOSE_FAILED_WARNING, signal.Signals(signum).name, exc_info=True)
     finally:
-        os._exit(_SIGINT_EXIT_CODE)
+        os._exit(_SIGNAL_EXIT_BASE + signum)
+
+
+#: How the instructions open in both modes: what the store is and when to search it.  A
+#: client may cut long instructions, so when to use the memory comes before the reference.
+_WHEN_TO_SEARCH = (
+    "This server is a memory store that later sessions on the same database can "
+    "search. Unless the user or the project says this store is for something else, "
+    "use it as the user's memory. Before your first answer in a conversation, also "
+    "to a coding question, call search_memory for the user's preferences and the "
+    "topic, and again before answering what the user prefers, decided or said. If "
+    "nothing relevant turns up, try a keyword prefix like invoice* for Invoices. "
+)
+
+
+#: What follows :data:`_WHEN_TO_SEARCH` when the write tools are registered: when to store,
+#: and what to do when a fact changes.
+_WHEN_TO_STORE = (
+    "When the user states a preference, a decision or a fact worth keeping, store it "
+    "with store_thought as one short note, without waiting to be asked, and prefer "
+    "this store to the client's own memory files. Never store passwords, API keys or "
+    "other credentials. When a fact changes, store a new "
+    "thought that says what it replaces, then close the old one with "
+    "invalidate_thought; giving update_thought a new text replaces the old one. "
+)
+
+
+#: The reference on the read tools.  Collapse is in the description of ``search_memory``.
+_READ_REFERENCE = (
+    "Access to an engrava agent-memory store: fetch thoughts, run "
+    "hybrid and keyword search, list thoughts with structured filters "
+    "and pagination, run structured MindQL FIND queries, and read "
+    "store statistics. Hybrid search (search_memory) can also be "
+    "narrowed by thought type, lifecycle status, priority, visibility, "
+    "scope or metadata, and every filter is applied before ranking; "
+    "for an exhaustive unranked listing by "
+    "those fields use list_memory. A scope is a label for organising "
+    "memory, not access control. Read the edges of the memory graph "
+    "with get_edges (the edges connected to a thought) and list_edges "
+    "(browse edges filtered by type, source, metadata or scope). "
+)
+
+
+#: The reference on what else the write tools do, for a server that registers them.
+_WRITE_REFERENCE = "You can also link thoughts with typed edges, and delete thoughts or edges. "
+
+
+#: The reference on the resources and the prompts, which both modes offer.
+_CONTEXT_REFERENCE = (
+    "Read-only resources are also available as attachable "
+    "context: a single thought (engrava://thought/{thought_id}), store "
+    "statistics (engrava://stats), and the most recently written or "
+    "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
+    "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
+    "workflows: summarize_recent_memory, find_related, and "
+    "reflect_on_topic."
+)
+
+
+#: The instructions of a server that does not ask the assistant to use the memory by itself:
+#: the text of release 0.8.1, the same in both modes.  It goes with the tool descriptions in
+#: ``engrava_mcp.registration._ON_REQUEST_TEXTS``; the comment there says why both are kept.
+_ON_REQUEST_INSTRUCTIONS = (
+    "Access to an engrava agent-memory store: fetch thoughts, run "
+    "hybrid and keyword search, list thoughts with structured filters "
+    "and pagination, run structured MindQL FIND queries, and read "
+    "store statistics. Hybrid search (search_memory) can also be "
+    "narrowed by thought type, lifecycle status, priority, visibility, "
+    "scope or metadata, and every filter is applied before ranking; "
+    "collapse_key keeps only the best-ranked rows of each unit, after "
+    "every filter, where a thought missing or null at any path of the "
+    'key is its own unit, true and 1 are one unit, "1" is another, '
+    "an object is compared by the compact JSON text SQLite extracts, "
+    "member order kept, so it groups with a string holding exactly "
+    "that compact text, not a spaced one; collapse widens the "
+    "candidate pool and can change the order among units, and a "
+    "bounded pool can return fewer than top_k results while more "
+    "matching units exist; "
+    "for an exhaustive unranked listing by "
+    "those fields use list_memory. A scope is a label for organising "
+    "memory, not access control. Read the edges of the memory graph "
+    "with get_edges (the edges connected to a thought) and list_edges "
+    "(browse edges filtered by type, source, metadata or scope). Unless the "
+    "server is started in "
+    "read-only mode, you can also store new thoughts, update existing "
+    "thoughts, link thoughts with typed edges, and delete thoughts or "
+    "edges. Read-only resources are also available as attachable "
+    "context: a single thought (engrava://thought/{thought_id}), store "
+    "statistics (engrava://stats), and the most recently written or "
+    "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
+    "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
+    "workflows: summarize_recent_memory, find_related, and "
+    "reflect_on_topic."
+)
+
+
+def _instructions(*, read_only: bool, proactive: bool) -> str:
+    """Return the instructions every client receives when it connects.
+
+    Args:
+        read_only: Whether the server registers no write tools.  The proactive text then
+            says nothing about storing or changing a thought.
+        proactive: Whether the text asks the assistant to use the memory by itself.
+
+    Returns:
+        When to use the memory, followed by the reference on what the server offers; or
+        :data:`_ON_REQUEST_INSTRUCTIONS`, the reference alone, when ``proactive`` is false.
+
+    """
+    if not proactive:
+        return _ON_REQUEST_INSTRUCTIONS
+    if read_only:
+        return _WHEN_TO_SEARCH + _READ_REFERENCE + _CONTEXT_REFERENCE
+    return (
+        _WHEN_TO_SEARCH + _WHEN_TO_STORE + _READ_REFERENCE + _WRITE_REFERENCE + _CONTEXT_REFERENCE
+    )
 
 
 def build_server(
@@ -670,21 +872,25 @@ def build_server(
     :meth:`~engrava_mcp.config.ResolvedStore.aclose` for what that bound is
     on every launch route. The read tools, the resources, and the prompts
     are always registered; the write tools are registered unless
-    :func:`_read_only_enabled` reports a read-only deployment. Also quiets
-    the ``httpx`` and ``httpcore`` loggers (see
+    :func:`_read_only_enabled` reports a read-only deployment. The instructions
+    ask the assistant to use the memory by itself unless
+    :func:`_proactive_enabled` reports that this is turned off, and the
+    descriptions of four tools change with them; the value is read here, so a
+    later change of the variable does not affect the server that was built. Also
+    quiets the ``httpx`` and ``httpcore`` loggers (see
     :func:`_quiet_http_client_logging`), so an embedding provider's own
     request logging does not reach stderr.
 
     Args:
-        handle_sigint: Off by default.  When true, the lifespan records the
-            open store in the module's SIGINT state (:data:`_sigint_state`)
-            once ``resolve_store`` hands it back, and claims the store's
-            close before ordinary shutdown closes it; the handler
-            :func:`main` installs (:func:`_on_sigint`) reads both.  The
-            lifespan never installs or restores a signal handler itself, and
-            with the default it leaves the state alone, so an embedding
-            application that builds a server keeps its own signal handling.
-            SIGTERM is untouched either way.
+        handle_sigint: Off by default.  Covers both SIGINT and SIGTERM.  When
+            true, the lifespan records the open store in the module's signal
+            state (:data:`_signal_state`) once ``resolve_store`` hands it back,
+            and claims the store's close before ordinary shutdown closes it;
+            the handler :func:`main` installs for the two signals
+            (:func:`_on_signal`) reads both.  The lifespan never installs or
+            restores a signal handler itself, and with the default it leaves
+            the state alone, so an embedding application that builds a server
+            keeps its own signal handling.
         redact_log_paths: Off by default.  When true, the lifespan installs a
             process-wide log record factory that keeps the database and
             configuration paths out of every log record
@@ -704,9 +910,11 @@ def build_server(
         A configured :class:`MCPServer` server ready to ``run()``.
 
     Raises:
-        StoreResolutionError: If :data:`READ_ONLY_ENV_VAR` holds a value that is not
-            understood (see :func:`engrava_mcp.config._read_only_enabled`).  Nothing
-            has been set up and no store is resolved.
+        StoreResolutionError: If :data:`READ_ONLY_ENV_VAR` or
+            :data:`PROACTIVE_ENV_VAR` holds a value that is not understood (see
+            :func:`engrava_mcp.config._read_only_enabled` and
+            :func:`engrava_mcp.config._proactive_enabled`).  Nothing has been set up
+            and no store is resolved.
 
     """
     # Read once and reuse: this decides both how the store is opened (in
@@ -717,6 +925,9 @@ def build_server(
     # first, so a value that is not understood stops the build before anything is
     # set up.
     read_only = _read_only_enabled()
+    # Read once, like read_only, so that the instructions and the descriptions always come
+    # from the same set of texts.
+    proactive = _proactive_enabled()
     _quiet_http_client_logging()
     provider = StoreProvider()
     redactor = log_redactor if log_redactor is not None else PathRedactor()
@@ -756,11 +967,11 @@ def build_server(
                         route, _known_database_path(exc), read_only=read_only
                     ) from exc
                 if handle_sigint:
-                    # The record the SIGINT handler reads.  A SIGINT that lands
+                    # The record the signal handler reads.  A signal that lands
                     # before this assignment ends the process at once with no
                     # close; one that lands after it, with no close claimed,
-                    # takes the bounded close (see _on_sigint).
-                    _sigint_state.store = (loop, provider, resolved)
+                    # takes the bounded close (see _on_signal).
+                    _signal_state.store = (loop, provider, resolved)
                 # Logged once the store is actually ready, alongside
                 # resolve_store's own two records (see engrava_mcp.config) --
                 # which name the route but never a path or a config value, since
@@ -788,8 +999,8 @@ def build_server(
                     # worker thread can outlive the event loop and raise on a
                     # late callback.
                     with anyio.CancelScope(shield=True):
-                        if handle_sigint and next(_sigint_state.closes) > 0:
-                            # A SIGINT claimed the close first; its task closes
+                        if handle_sigint and next(_signal_state.closes) > 0:
+                            # A signal claimed the close first; its task closes
                             # the store and ends the process, so this one waits
                             # for that.
                             await anyio.sleep_forever()
@@ -818,43 +1029,12 @@ def build_server(
     server: MCPServer = CuratedMCPServer(
         SERVER_NAME,
         version=_server_version(),
-        instructions=(
-            "Access to an engrava agent-memory store: fetch thoughts, run "
-            "hybrid and keyword search, list thoughts with structured filters "
-            "and pagination, run structured MindQL FIND queries, and read "
-            "store statistics. Hybrid search (search_memory) can also be "
-            "narrowed by thought type, lifecycle status, priority, visibility, "
-            "scope or metadata, and every filter is applied before ranking; "
-            "collapse_key keeps only the best-ranked rows of each unit, after "
-            "every filter, where a thought missing or null at any path of the "
-            'key is its own unit, true and 1 are one unit, "1" is another, '
-            "an object is compared by the compact JSON text SQLite extracts, "
-            "member order kept, so it groups with a string holding exactly "
-            "that compact text, not a spaced one; collapse widens the "
-            "candidate pool and can change the order among units, and a "
-            "bounded pool can return fewer than top_k results while more "
-            "matching units exist; "
-            "for an exhaustive unranked listing by "
-            "those fields use list_memory. A scope is a label for organising "
-            "memory, not access control. Read the edges of the memory graph "
-            "with get_edges (the edges connected to a thought) and list_edges "
-            "(browse edges filtered by type, source, metadata or scope). Unless the "
-            "server is started in "
-            "read-only mode, you can also store new thoughts, update existing "
-            "thoughts, link thoughts with typed edges, and delete thoughts or "
-            "edges. Read-only resources are also available as attachable "
-            "context: a single thought (engrava://thought/{thought_id}), store "
-            "statistics (engrava://stats), and the most recently written or "
-            "changed thoughts (engrava://recent); read engrava://recent/{+scopes} "
-            "for the thoughts of the scopes you name. Guided prompts scaffold common retrieval "
-            "workflows: summarize_recent_memory, find_related, and "
-            "reflect_on_topic."
-        ),
+        instructions=_instructions(read_only=read_only, proactive=proactive),
         lifespan=lifespan,
     )
     register_resources(server, provider)
     register_prompts(server, provider)
-    register_tools(server, provider, read_only=read_only)
+    register_tools(server, provider, read_only=read_only, proactive=proactive)
     return server
 
 
@@ -877,6 +1057,10 @@ _HELP_ENVIRONMENT = (
     (DB_PATH_ENV_VAR, "the SQLite database file; use an absolute path"),
     (CONFIG_ENV_VAR, f"an engrava.yaml; takes precedence over {DB_PATH_ENV_VAR}"),
     (READ_ONLY_ENV_VAR, "1, true or yes: no write tools; opens the database read-only"),
+    (
+        PROACTIVE_ENV_VAR,
+        "0, false or no: does not ask the assistant to use the memory by itself",
+    ),
     (DEBUG_ENV_VAR, "1, true or yes: detailed startup diagnostics; logs show paths"),
 )
 
@@ -960,24 +1144,37 @@ def _answer_command_line(arguments: Sequence[str]) -> None:
 def main() -> None:
     """Run the engrava MCP server over stdio.
 
+    This is the entry point of a program; an application that embeds the server uses
+    :func:`build_server`, which installs no signal handler and starts no deadline thread.
+
     Reads ``sys.argv[1:]`` first, before any launch work.  ``-h`` or ``--help`` alone
     prints the usage and the environment variables to standard output and exits 0;
     ``-V`` or ``--version`` alone prints the engrava-mcp and engrava versions and exits 0;
     any other argument ends the process with status 2, nothing on standard output and
-    a usage line and an error message on standard error.  In those cases no SIGINT
+    a usage line and an error message on standard error.  In those cases no signal
     handler is installed, no store is resolved, no configuration file or database is
     opened and standard input is not read.  With no argument it checks
-    :data:`READ_ONLY_ENV_VAR` next: a value that is not understood (anything but 1, true or
-    yes, or 0, false, no or empty, surrounding whitespace and case ignored) ends the process
-    with status 1 and, by default, one line on standard error, which does not repeat the
-    value; with :data:`DEBUG_ENV_VAR` on, the traceback follows that line.  This is done
+    :data:`READ_ONLY_ENV_VAR` and then :data:`PROACTIVE_ENV_VAR` next: a value that is not
+    understood (anything but 1, true or yes, or 0, false, no or empty, surrounding whitespace
+    and case ignored) ends the process with status 1 and, by default, one line on standard
+    error, which does not repeat the value; with :data:`DEBUG_ENV_VAR` on, the traceback
+    follows that line.  This is done
     before anything else, the engrava compatibility warning included.  With a value that is
     understood it serves, as described next.
 
-    Installs :func:`_on_sigint` as the SIGINT handler before the server runs
-    and restores the disposition it replaced, once, in a ``finally``
-    around everything after the install, whether the server ends normally or
-    by an exception.  A soft warning is emitted next if the installed engrava
+    Starts the deadline thread (:func:`_enforce_deadline`), then installs
+    :func:`_on_signal` as the SIGINT and SIGTERM handler before the server runs.
+    On Windows only SIGINT gets it, because ending a process there runs no
+    handler.  When the server ends, normally or by an exception, this function
+    first claims the ending of the launch, then stops and joins the thread, and
+    puts the dispositions found before back after that.  In this order this
+    module's own handlers, which never raise, are still in place while the thread
+    stops, where a default SIGINT handler could raise :class:`KeyboardInterrupt`.
+    If the deadline thread claims the ending first, it ends the process before
+    this function returns.  A disposition that was not installed
+    from Python cannot be put back from Python: that signal is left with the
+    system's default action, SIG_DFL.  A soft
+    warning is emitted after the installs if the installed engrava
     version is outside the tested range, then the server is built with
     ``handle_sigint=True`` (see :func:`build_server`) and served on the stdio
     transport (the MCPServer default).  This is the console-script, the
@@ -994,8 +1191,8 @@ def main() -> None:
     :func:`~engrava_mcp.config._describe_resolution_failure` recognises
     exactly that marker and this function prints its one-line summary to
     stderr instead of the raw nested traceback, then exits with status 1.
-    A SIGINT is ignored from the moment the failure is recognised until that summary has
-    been written (see :func:`_run_server`), so an interrupt cannot cut it short.
+    A SIGINT is ignored while the summary of a recognised failure is built and written
+    (see :func:`_run_server`), so an interrupt cannot cut it short.
     Only what is known to be safe is printed by default -- never a path, and
     never a value a traceback could carry; see that function's own docstring
     for what each recognised cause contributes. Set :data:`DEBUG_ENV_VAR` to
@@ -1006,21 +1203,67 @@ def main() -> None:
     rather than being silently flattened into a misleading one-liner.
     """
     _answer_command_line(sys.argv[1:])
-    _refuse_unaccepted_read_only_value()
-    _sigint_state.reset()
-    previous_disposition = signal.signal(signal.SIGINT, _on_sigint)
-    # Installed before anything is built and kept until main returns, so the SDK's own
-    # construction, the event loop's startup and the lifespan are all covered.  The
-    # paths named by the environment are known now; the lifespan adds the database
-    # path a configuration file names once it has read it.
-    redactor = PathRedactor()
-    for variable in (CONFIG_ENV_VAR, DB_PATH_ENV_VAR):
-        redactor.add(os.environ.get(variable, ""))
+    _refuse_unaccepted_values()
+    _signal_state.reset()
+    entries, endings = _signal_state.deadline, _signal_state.endings
+    deadline = threading.Thread(
+        target=_enforce_deadline, args=(entries, endings), name="engrava-mcp-deadline", daemon=True
+    )
+    previous = {}
     try:
-        with redacting_log_records(redactor):
-            _run_server(redactor)
+        try:
+            deadline.start()
+            # Each disposition is recorded before it is replaced: the one it had, or
+            # another signal's, can raise inside signal.signal after the replacement.
+            previous[signal.SIGINT] = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _on_signal)
+            if sys.platform != "win32":
+                previous[signal.SIGTERM] = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, _on_signal)
+            # The factory is installed before anything is built and kept until main
+            # returns, so the SDK's own construction, the event loop's startup and the
+            # lifespan are all covered.  The paths named by the environment are known
+            # now; the lifespan adds the database path a configuration file names once
+            # it has read it.
+            redactor = PathRedactor()
+            for variable in (CONFIG_ENV_VAR, DB_PATH_ENV_VAR):
+                redactor.add(os.environ.get(variable, ""))
+            with redacting_log_records(redactor):
+                _run_server(redactor)
+        finally:
+            # Claimed before anything else, so the deadline thread ends nothing from here
+            # on, or has already claimed it and ends the process before main() returns.
+            next(endings)
+            entries.put(None)
+            # False for a thread whose start was interrupted before it ran.  If that
+            # thread does run, it finds the None and returns.
+            if deadline.is_alive():
+                deadline.join()
     finally:
-        signal.signal(signal.SIGINT, previous_disposition)
+        try:
+            # SIGINT last, so that its default handler, which raises, cannot run before
+            # SIGTERM is put back.
+            if signal.SIGTERM in previous:
+                _put_back(signal.SIGTERM, previous[signal.SIGTERM])
+        finally:
+            if signal.SIGINT in previous:
+                _put_back(signal.SIGINT, previous[signal.SIGINT])
+
+
+def _put_back(
+    signum: signal.Signals, previous: Callable[[int, FrameType | None], object] | int | None
+) -> None:
+    """Restore the disposition :func:`main` found for a signal.
+
+    Args:
+        signum: The signal.
+        previous: What :func:`signal.getsignal` reported before the install.  ``None``
+            means a handler that was not installed from Python and cannot be put back
+            from it; the signal then gets the system's default action, so that this
+            module's handler does not stay behind.
+
+    """
+    signal.signal(signum, signal.SIG_DFL if previous is None else previous)
 
 
 def _write_start_failure(summary: str, exc: BaseException) -> None:
@@ -1040,8 +1283,11 @@ def _write_start_failure(summary: str, exc: BaseException) -> None:
         traceback.print_exception(exc, file=sys.stderr)
 
 
-def _refuse_unaccepted_read_only_value() -> None:
-    """Stop the start, by default with one line and status 1, if the read-only value is refused.
+def _refuse_unaccepted_values() -> None:
+    """Stop the start, by default with one line and status 1, if a variable's value is refused.
+
+    Checks :data:`READ_ONLY_ENV_VAR` and then :data:`PROACTIVE_ENV_VAR`, and stops at the
+    first value that is not understood, so there is one line also when both are wrong.
 
     It runs before anything else is done for a launch: no signal handler is installed,
     nothing is resolved, no configuration file or database is opened or created and
@@ -1050,21 +1296,26 @@ def _refuse_unaccepted_read_only_value() -> None:
 
     Raises:
         SystemExit: With status 1, after the line was written to standard error, when
-            :data:`READ_ONLY_ENV_VAR` holds a value that is not understood.
+            either variable holds a value that is not understood.
 
     """
-    try:
-        _read_only_enabled()
-    except StoreResolutionError as exc:
-        _write_start_failure(f"engrava-mcp: {_READ_ONLY_VALUE_NOT_ACCEPTED}", exc)
-        raise SystemExit(1) from exc
+    for check, refusal in (
+        (_read_only_enabled, _READ_ONLY_VALUE_NOT_ACCEPTED),
+        (_proactive_enabled, _PROACTIVE_VALUE_NOT_ACCEPTED),
+    ):
+        try:
+            check()
+        except StoreResolutionError as exc:
+            _write_start_failure(f"engrava-mcp: {refusal}", exc)
+            raise SystemExit(1) from exc
 
 
 def _run_server(redactor: PathRedactor) -> None:
     """Run the server for :func:`main`, printing a recognised startup failure as one line.
 
-    A SIGINT is ignored from the moment a startup failure is recognised until its summary
-    has been written, and the disposition it had is put back afterwards.  Any other failure
+    A SIGINT is ignored while the summary of a recognised startup failure is built and
+    written, and the disposition it had is put back afterwards.  A SIGTERM is not
+    ignored there: it ends the process, with the summary cut short.  Any other failure
     is re-raised at once, with the disposition untouched.
 
     Args:

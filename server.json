@@ -6,12 +6,12 @@
     "url": "https://github.com/sovantica/engrava-mcp",
     "source": "github"
   },
-  "version": "0.8.1",
+  "version": "0.8.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "engrava-mcp",
-      "version": "0.8.1",
+      "version": "0.8.2",
       "transport": {
         "type": "stdio"
       },
@@ -31,6 +31,12 @@
         {
           "name": "ENGRAVA_MCP_READ_ONLY",
           "description": "Set to true to register no write tools and open the database read-only: it is never created or migrated, and a database behind this version's schema is refused.",
+          "isRequired": false,
+          "format": "boolean"
+        },
+        {
+          "name": "ENGRAVA_MCP_PROACTIVE",
+          "description": "Set to false so that the server does not ask the assistant to use the memory by itself. When unset, it asks the assistant to search the memory before its first answer and, unless read-only, to store preferences, decisions and facts without waiting to be asked.",
           "isRequired": false,
           "format": "boolean"
         },

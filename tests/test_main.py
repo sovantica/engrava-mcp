@@ -67,7 +67,7 @@ class TestMainStartupGuard:
             del handle_sigint, log_redactor  # asserted elsewhere, not here
             return _FakeServer()
 
-        # main() installs a SIGINT handler before the server runs, after it has read
+        # main() installs its signal handler before the server runs, after it has read
         # its arguments; stubbed here so this real main() call does not touch this
         # test process's own signal disposition (test_sigint_shutdown.py pins the install).
         monkeypatch.setattr(signal, "signal", lambda *_args: None)

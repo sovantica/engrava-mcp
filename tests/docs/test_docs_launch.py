@@ -22,7 +22,12 @@ import pytest
 from engrava import open_store
 
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR, resolve_store
-from engrava_mcp.provider import DEBUG_ENV_VAR, READ_ONLY_ENV_VAR, READ_ONLY_TRUTHY_VALUES
+from engrava_mcp.provider import (
+    DEBUG_ENV_VAR,
+    PROACTIVE_ENV_VAR,
+    READ_ONLY_ENV_VAR,
+    READ_ONLY_TRUTHY_VALUES,
+)
 from tests.conftest import make_thought
 from tests.docs.harness import (
     McpProcess,
@@ -446,19 +451,32 @@ async def test_the_read_only_cell_says_the_database_is_opened_read_only(
     assert _query_fields(urlsplit(uris[0]).query) == [("mode", "ro")]
 
 
+#: The variable of each row of the configuration table.
+VARIABLE_REFS = ("I15a.config", "I15a.db", "I15a.readonly", "I15a.proactive", "I15a.debug")
+
+#: The documented values that turn the unprompted use of the memory off.
+PROACTIVE_OFF_REFS = ("I15.pro.0", "I15.pro.false", "I15.pro.no")
+
+
 def test_the_configuration_table_labels_its_columns_and_pairs_each_variable_with_its_values() -> (
     None
 ):
     """Variable and What it does head their columns; every value stands in its variable's row.
 
-    The four names are the constants the server reads and the environment variables ``server.json``
+    The five names are the constants the server reads and the environment variables ``server.json``
     declares; the spellings of each switch, as a set, are the ones the server accepts.
     """
     headers = [example("I15a.h1"), example("I15a.h2")]
     assert [found.text for found in headers] == ["Variable", "What it does"]
     assert [found.entry.approved for found in headers] == ["Variable", "What it does"]
-    names = {example(ref).text for ref in ("I15a.config", "I15a.db", "I15a.readonly", "I15a.debug")}
-    assert names == {CONFIG_ENV_VAR, DB_PATH_ENV_VAR, READ_ONLY_ENV_VAR, DEBUG_ENV_VAR}
+    names = {example(ref).text for ref in VARIABLE_REFS}
+    assert names == {
+        CONFIG_ENV_VAR,
+        DB_PATH_ENV_VAR,
+        READ_ONLY_ENV_VAR,
+        PROACTIVE_ENV_VAR,
+        DEBUG_ENV_VAR,
+    }
     declared = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
     server_json = {
         variable["name"]
@@ -473,10 +491,14 @@ def test_the_configuration_table_labels_its_columns_and_pairs_each_variable_with
         spellings = [example(ref).text for ref in refs]
         assert spellings == ["1", "true", "yes"], refs
         assert set(spellings) == READ_ONLY_TRUTHY_VALUES, refs
-    assert_column(1, "I15a.h1", "I15a.config", "I15a.db", "I15a.readonly", "I15a.debug")
+    off = [example(ref).text for ref in PROACTIVE_OFF_REFS]
+    assert off == ["0", "false", "no"]
+    assert_column(1, "I15a.h1", *VARIABLE_REFS)
     assert_column(2, "I15a.h2", "I15.ro.1", "I15.ro.true", "I15.ro.yes", "I15.dbg.1", "I14")
+    assert_column(2, "I15a.h2", *PROACTIVE_OFF_REFS)
     assert_column(2, "I15.dbg.true", "I15.dbg.yes", "I15a.config.file", "I15b.new")
     assert_same_row("I15a.readonly", "I15.ro.1", "I15.ro.true", "I15.ro.yes")
+    assert_same_row("I15a.proactive", *PROACTIVE_OFF_REFS)
     assert_same_row("I15a.debug", "I15.dbg.1", "I15.dbg.true", "I15.dbg.yes")
     assert_same_row("I15a.config", "I14", "I15a.config.file", "I15b.new")
     config_file = example("I15a.config.file")

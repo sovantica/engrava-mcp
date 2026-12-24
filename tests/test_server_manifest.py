@@ -19,7 +19,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from engrava_mcp.config import CONFIG_ENV_VAR, DB_PATH_ENV_VAR
-from engrava_mcp.provider import DEBUG_ENV_VAR
+from engrava_mcp.provider import DEBUG_ENV_VAR, PROACTIVE_ENV_VAR
 from engrava_mcp.server import READ_ONLY_ENV_VAR
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ EXPECTED_DECLARATIONS: Mapping[str, Mapping[str, object]] = {
     DB_PATH_ENV_VAR: {"isRequired": True, "format": "filepath"},
     CONFIG_ENV_VAR: {"isRequired": False, "format": "filepath"},
     READ_ONLY_ENV_VAR: {"isRequired": False, "format": "boolean"},
+    PROACTIVE_ENV_VAR: {"isRequired": False, "format": "boolean"},
     DEBUG_ENV_VAR: {"isRequired": False, "format": "boolean"},
 }
 

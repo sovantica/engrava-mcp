@@ -65,8 +65,10 @@ from engrava import (
 
 from engrava_mcp.provider import (
     DEBUG_ENV_VAR,
+    PROACTIVE_ENV_VAR,
     READ_ONLY_ENV_VAR,
     _debug_enabled,
+    _proactive_setting,
     _read_only_setting,
 )
 
@@ -173,7 +175,9 @@ class StoreResolutionError(RuntimeError):
     """Raised when no store can be resolved from the environment.
 
     Also raised when :data:`~engrava_mcp.provider.READ_ONLY_ENV_VAR` holds a value that
-    is not understood, because the store cannot be opened in a mode nobody chose.
+    is not understood, because the store cannot be opened in a mode nobody chose, or when
+    :data:`~engrava_mcp.provider.PROACTIVE_ENV_VAR` does, because a mistyped value must not
+    leave the server asking for what the user meant to turn off.
 
     Args:
         message: Human-readable description of the resolution failure.
@@ -186,6 +190,15 @@ class StoreResolutionError(RuntimeError):
 _READ_ONLY_VALUE_NOT_ACCEPTED = (
     f"{READ_ONLY_ENV_VAR} is set to a value it does not accept. Set it to 1, true or yes to "
     "open the store read-only, or to 0, false or no, or leave it empty, to open it read-write."
+)
+
+
+#: What :func:`_proactive_enabled` raises, and what a start that stops for it writes after
+#: the program name.  The value is not repeated here either.
+_PROACTIVE_VALUE_NOT_ACCEPTED = (
+    f"{PROACTIVE_ENV_VAR} is set to a value it does not accept. Set it to 0, false or no so that "
+    "the server does not ask the assistant to use the memory by itself, or to 1, true or yes, or "
+    "leave it empty, so that it asks."
 )
 
 
@@ -303,6 +316,28 @@ def _read_only_enabled() -> bool:
     setting = _read_only_setting()
     if setting is None:
         raise StoreResolutionError(_READ_ONLY_VALUE_NOT_ACCEPTED)
+    return setting
+
+
+def _proactive_enabled() -> bool:
+    """Report whether the server asks the assistant to use the memory by itself.
+
+    Surrounding whitespace and case are ignored: ``0``, ``false`` or ``no`` turns it off;
+    an unset variable, an empty value (or only whitespace), ``1``, ``true`` or ``yes`` is
+    on.  Any other value is refused, because a user who set it and mistyped it would
+    otherwise get notes stored that they did not want.
+
+    Returns:
+        ``True`` when the server asks, ``False`` when it does not.
+
+    Raises:
+        StoreResolutionError: If the variable is set to a value that is not understood.
+            The message does not repeat the value.
+
+    """
+    setting = _proactive_setting()
+    if setting is None:
+        raise StoreResolutionError(_PROACTIVE_VALUE_NOT_ACCEPTED)
     return setting
 
 
